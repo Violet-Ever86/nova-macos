@@ -138,6 +138,16 @@ int main(int, char** v) {
       api->set_property(sid, "nova_hooks", "");
     }
   } else std::puts("SKIP 没找到 english-complete 插件，补全没测");
+  // 停在词头时给前面的词选字，再接着打：选过的字还在，词块树和关掉中英混输一样。
+  for (const char* in : {"woysexpen", "nihcexpen"}) {
+    string seen[2];
+    for (int on = 0; on < 2; on++) {
+      use("flypy"); api->set_option(sid, "english", on ? True : False); type(in); key(0xff09); key('1');
+      if (on) check(top().find("expen") != string::npos, string(in) + " 选字后词头还在", top());
+      key(0xff09); if (string(in) == "nihcexpen") key(0xff09); key('n'); seen[on] = top() + prop("nova_tree");
+    }
+    check(seen[0] == seen[1], string(in) + " 选字后接着打", seen[0] + " / " + seen[1]);
+  }
   use("flypy"); type("woyspytho1"); check(top() == "我用葡糖", "词头上选改错键的备选", top());
   // 纯中文每一步的首选和关掉中英混输一样；撞上生僻三字母词的错键不当英文。
   for (auto& c : {Case{"flypy", "jbtmtmqivfbucoo", ""}, Case{"flypy", "kjleyixxwfdhhlhuibudsle", ""}, Case{"zrm", "womfmytmyiqiquigdijx", ""},

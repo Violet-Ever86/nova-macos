@@ -1037,7 +1037,8 @@ local function func(input, env)
             elseif second then second = second.text end
             if mixed_parts then
                 -- 半截英文词只给这一步看：下一键接着用上游这一步的树（nova_sentences 的 nova_tree_base），中文不跟着它变。
-                if mixed_parts[#mixed_parts].pending and ctx:get_property("nova_tree_base_for") ~= ctx.input then
+                -- 选字不改输入串，所以每次都重存；末尾单键简拼（nova_qp_tail）存的是猜字之前的树，不覆盖。
+                if mixed_parts[#mixed_parts].pending and ctx:get_property("nova_qp_tail") ~= ctx.input then
                     ctx:set_property("nova_tree_base", tree)
                     ctx:set_property("nova_tree_base_for", ctx.input)
                 end
