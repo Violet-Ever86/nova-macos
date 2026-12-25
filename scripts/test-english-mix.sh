@@ -124,6 +124,20 @@ int main(int, char** v) {
     for (int on = 0; on < 2; on++) { use(c.layout); api->set_option(sid, "english", on ? True : False); type(c.in); seen[on] = top() + prop("nova_tree"); }
     check(seen[0] == seen[1], string(c.in) + " 过了词头不留痕迹", seen[0] + " / " + seen[1]);
   }
+  // 装着市场插件「英文词头补全」：双拼的词头也有补全，首选不变，数字键选中直接上屏。
+  if (v[4] && *v[4]) {
+    for (auto& c : {Case{"flypy", "woyspytho", "我用python"}, Case{"flypy", "woysjavasc", "我用javascript"}, Case{"flypy", "becau", "because"},
+                    Case{"zrm", "woysgithu", "我用github"}, Case{"mspy", "woysgithu", "我用github"}, Case{"sogou", "woysgithu", "我用github"}}) {
+      use(c.layout); type(c.in); const string plain = top();
+      bool same = true, got = false;
+      for (char d = '1'; d <= '9' && !got; d++) {
+        use(c.layout); api->set_property(sid, "nova_hooks", v[4]); api->set_property(sid, "nova_plugins_gen", "2"); type(c.in);
+        same = same && top() == plain; key(d); got = committed == c.want;
+      }
+      check(same && got, string(c.layout) + " " + c.in + " 插件补全", committed);
+      api->set_property(sid, "nova_hooks", "");
+    }
+  } else std::puts("SKIP 没找到 english-complete 插件，补全没测");
   use("flypy"); type("woyspytho1"); check(top() == "我用葡糖", "词头上选改错键的备选", top());
   // 纯中文每一步的首选和关掉中英混输一样；撞上生僻三字母词的错键不当英文。
   for (auto& c : {Case{"flypy", "jbtmtmqivfbucoo", ""}, Case{"flypy", "kjleyixxwfdhhlhuibudsle", ""}, Case{"zrm", "womfmytmyiqiquigdijx", ""},
@@ -139,5 +153,6 @@ int main(int, char** v) {
   api->destroy_session(sid); api->finalize(); return failures ? 1 : 0;
 }
 EOF
+HOOK="${NOVA_PLUGINS_DIR:-$ROOT/../nova-plugins/plugins}/english-complete"; [ -f "$HOOK/hook.lua" ] || HOOK=""
 clang++ -std=c++17 -O2 "$T/t.cc" -I"$ROOT" -L"$FW" -lrime.1 -Wl,-rpath,"$FW" -o "$T/t"
-(cd "$APP/Contents/MacOS" && "$T/t" "$T/shared" "$T/user" "$T/log")
+(cd "$APP/Contents/MacOS" && "$T/t" "$T/shared" "$T/user" "$T/log" "$HOOK")
