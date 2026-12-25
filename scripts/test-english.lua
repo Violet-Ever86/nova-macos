@@ -238,6 +238,18 @@ do
         assert(cands[1].text == "这个api很好", "flypy vegeapihfhc: " .. cands[1].text)
         cands = run_sp("flypy", "vegedeehk", "vegedeehk", "0a0\t0\t9\tvegedeehk\t中文首选\31")
         assert(cands[1].text == "中文首选", "flypy dee is not english")
+        -- 末尾只打了一半的英文词：满 5 个字母、上游判成打错键时成英文块，改错键的备选（自带编码）留着。
+        local typo = "\n0toua0\t4\t%d\t%s\t%s\31\t用葡糖\31\31%d\0314\31woysputho"
+        local function half(raw) return "0a0\t0\t4\twoys\t我用\31" .. typo:format(#raw, raw:sub(5), raw:sub(5), #raw) end
+        cands, tree = run_sp("flypy", "woyspytho", "woyspytho", half("woyspytho"))
+        assert(cands[1].text == "我用pytho" and cands[2].text == "中文首选", "flypy woyspytho: " .. cands[1].text)
+        assert(tree:find("\n0eoa0\t4\t9\tpytho\tpytho\31\t用葡糖\31\0319\0314\31woysputho", 1, true), "pending block: " .. tree)
+        for _, raw in ipairs({ "woyspyth", "woyspythq" }) do  -- 不满 5 个字母、不是词头：照旧让给改错键
+            cands, tree = run_sp("flypy", raw, raw, half(raw))
+            assert(cands[1].text == "中文首选" and tree == half(raw), raw .. " stays a typo")
+        end
+        cands = run_sp("flypy", "woyspytho", "woyspytho", "0a0\t0\t9\twoyspytho\t中文首选\31")  -- 简拼混输解得通：不动
+        assert(cands[1].text == "中文首选", "no typo block, no pending english")
         -- 切得通的双拼首选不动，英文写法第 2：这个 | 拿土 | 热。
         cands = run_sp("flypy", "vegenature", "vegenature",
             "0a0\t0\t4\tvege\t这个\31\n0a0\t4\t8\tnatu\t拿土\31\n0a0\t8\t10\tre\t热\31")

@@ -108,6 +108,16 @@ int main(int, char** v) {
     const string t = top(), w = c.want;
     check(t.find("这个api") == 0 && t.size() > w.size() && t.substr(t.size() - w.size()) == w, string(c.layout) + " 句中选字后往中间插字", t);
   }
+  // 末尾只打了一半的英文词：满 5 个字母成英文块，空格上屏打的字母，改错键的备选还能选；4 个字母照旧让给改错键。
+  for (auto& c : {Case{"flypy", "woyspytho", "我用pytho"}, Case{"flypy", "woysjavasc", "我用javasc"}, Case{"flypy", "becau", "becau"},
+         Case{"zrm", "woysgithu", "我用githu"}, Case{"mspy", "woysgithu", "我用githu"}, Case{"sogou", "woysgithu", "我用githu"}}) {
+    use(c.layout); type(c.in); check(top() == c.want && typo_line().empty(), string(c.layout) + " " + c.in + " 词头", top());
+    committed.clear(); key(' '); check(committed == c.want, string(c.in) + " 词头空格上屏", committed);
+  }
+  use("flypy"); type("woyspyth"); check(!typo_line().empty(), "4 个字母的词头仍是打错键", top());
+  type("o"); const string half = top(); type("n"); check(half == "我用pytho" && top() == "我用python", "接着打完整个词", half + " -> " + top());
+  key(0xff08); check(top() == half, "退格回到词头", top()); key(0xff08); check(!typo_line().empty(), "再退格回到打错键", top());
+  use("flypy"); type("woyspytho1"); check(top() == "我用葡糖", "词头上选改错键的备选", top());
   // 纯中文每一步的首选和关掉中英混输一样；撞上生僻三字母词的错键不当英文。
   for (auto& c : {Case{"flypy", "jbtmtmqivfbucoo", ""}, Case{"flypy", "kjleyixxwfdhhlhuibudsle", ""}, Case{"zrm", "womfmytmyiqiquigdijx", ""},
          Case{"flypy", "duddgelwbcbc", ""}, Case{"flypy", "wodeguojwhf", ""}}) {

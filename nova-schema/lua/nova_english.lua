@@ -27,6 +27,7 @@
 -- 首选是英文时，整串显示成一个块，空格上屏；中文首选留作这一块的备选（数字键选）。
 -- 只管从头开始的整串：输入里有用户选过的块时不出英文。大写开头的输入由 recognizer 整串留成英文，走不到这里。
 --   句子里夹英文词（woysgithub → 我用github）：只在按两键切到某一对不成音节时才认，见 shuangpin_mixed；
+--   末尾只打了一半的英文词满 5 个字母起也认（woyspytho → 我用pytho），改错键的写法留作备选；
 --   切得通的首选照旧中文，带英文的写法排第 2（vegenature：这个拿土热、这个nature），见 doubtful_english。
 -- 上屏的是用户打的字母，不按词库改大小写。
 -- 开关 english（设置里的「中英混输」），默认开。
@@ -677,11 +678,14 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree, pins)
         if p.en then
             local seg_code = code:sub(p.c0 + 1, p.c1)
             local alts = {}
-            if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
+            if not p.pending and cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
                 local cn_fb = translate(env, seg_code)
                 if cn_fb and cn_fb ~= p.en then alts[1] = cn_fb end
             end
             emit_block(p.c0, p.c1, seg_code, p.en, true, alts)
+            if p.fixes and #p.fixes > 0 then
+                lines[#lines] = lines[#lines]:gsub("^0e", "0eo") .. "\t" .. table.concat(p.fixes, "\t")
+            end
         else
             local slice = p.code == code:sub(p.c0 + 1, p.c1) and upstream_slice(upstream, p.c0, p.c1)
             if slice then
@@ -764,7 +768,13 @@ end
 
 -- from 起的切法：{ cost, segs }。cost 先比英文词个数，再比英文总长（长的好），末尾剩单键的抵两个字母（api+sh 好过 apis+h）。
 -- 两个英文词之间要隔着中文。
-local function sp_split(raw, lid, from, memo)
+-- pending：末尾满 PENDING_MIN 个字母、只是英文词头的一段也认（woyspytho 的 pytho）。
+local PENDING_MIN = 5
+local function is_pending(w)
+    return #w >= PENDING_MIN and prefixes[w] == true and not words[w]
+end
+
+local function sp_split(raw, lid, from, memo, pending)
     if memo[from] ~= nil then return memo[from] or nil end
     memo[from] = false
     local n = #raw
@@ -775,10 +785,18 @@ local function sp_split(raw, lid, from, memo)
     end
     local best
     for s = from, bad, 2 do
+        local tail = raw:sub(s + 1)
+        if pending and (s > from or from == 0) and is_pending(tail) then
+            local cost = 10000 - #tail
+            if not best or cost < best.cost then
+                best = { cost = cost, segs = { { units = sp_units(raw, lid, from, s) },
+                                               { en = tail, c0 = s, c1 = n, pending = true } } }
+            end
+        end
         for e = math.min(n, s + max_len), math.max(bad + 1, s + 3), -1 do
             local w = raw:sub(s + 1, e)
             if (s > from or from == 0) and sentence_word(w) then
-                local rest = sp_split(raw, lid, e, memo)
+                local rest = sp_split(raw, lid, e, memo, pending)
                 local cost = rest and rest.cost + 10000 - (e - s)
                 if rest and (not best or cost < best.cost) then
                     local segs = { { units = sp_units(raw, lid, from, s) }, { en = w, c0 = s, c1 = e } }
@@ -792,15 +810,28 @@ local function sp_split(raw, lid, from, memo)
     return best
 end
 
-local function shuangpin_mixed(env, raw, code, lid)
+-- 打错键的那一块（t）的备选，原样取出来：每条自带改好的编码，挂到哪一块上选了都一样生效。没有这一块时返回 nil。
+local function typo_alts(tree)
+    for line in tree:gmatch("[^\n]+") do
+        local fields = {}
+        for value in line:gmatch("[^\t]+") do fields[#fields + 1] = value end
+        if (fields[1]:match("^[^a]*") or ""):find("t", 1, true) then return { table.unpack(fields, 6) } end
+    end
+end
+
+-- 末尾只打了一半的英文词：满 PENDING_MIN 个字母、上游又判成打错键时，原样字母成英文块，改错键的备选留在这一块上。
+-- 不满的照旧让给改错键：四个字母的词头（evid、unim）打错键时常常撞上，五个的几乎没有。
+local function shuangpin_mixed(env, raw, code, lid, tree)
     if #raw < 5 or #raw ~= #code or not quanpin.sp_pair_to_zrm then return nil end
     local units, bad = sp_units(raw, lid, 0, #raw)
     if units then return nil end
+    local fixes = typo_alts(tree)
     -- 末尾还在打一个更长的英文词（docke 不拆成 doc + 可）。
     for s = 0, bad, 2 do
-        if #raw - s >= 4 and prefixes[raw:sub(s + 1)] and not words[raw:sub(s + 1)] then return nil end
+        local tail = raw:sub(s + 1)
+        if #tail >= 4 and prefixes[tail] and not words[tail] and not (fixes and is_pending(tail)) then return nil end
     end
-    local split = sp_split(raw, lid, 0, {})
+    local split = sp_split(raw, lid, 0, {}, fixes ~= nil)
     if not split then return nil end
     -- 整串一个英文词加一个键（qwert + y）：多半是词库里没有的词，不拆。
     if #split.segs == 3 and #split.segs[1].units == 0 and #split.segs[3].units == 1 and split.segs[3].units[1].tail then
@@ -809,6 +840,7 @@ local function shuangpin_mixed(env, raw, code, lid)
     local parts = {}
     for _, seg in ipairs(split.segs) do
         if seg.en then
+            if seg.pending then seg.fixes = fixes end
             parts[#parts + 1] = seg
         elseif #seg.units > 0 then
             local list, sub = seg.units, {}
@@ -971,7 +1003,7 @@ local function func(input, env)
                 pure_en, attach_alt = shuangpin_pick(ctx, word)
                 if not known then
                     local lid = quanpin.active_layout and quanpin.active_layout(ctx) or "zrm"
-                    local ok, parts = pcall(shuangpin_mixed, env, word, code, lid)
+                    local ok, parts = pcall(shuangpin_mixed, env, word, code, lid, tree)
                     if not ok then log.error("nova_english: " .. tostring(parts)) end
                     mixed_parts = ok and parts or nil
                     local bounds = not mixed_parts and #word == #code and shuangpin_bounds(word, lid)
