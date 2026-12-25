@@ -770,11 +770,12 @@ end
 -- 两个英文词之间要隔着中文。
 -- pending：末尾满 PENDING_MIN 个字母、只是英文词头的一段也认（woyspytho 的 pytho）。
 local PENDING_MIN = 5
-local function is_pending(w)
-    return #w >= PENDING_MIN and prefixes[w] == true and not words[w]
+-- cuts：能当起点的位置（上游词块的起点），从一个中文词中间切开的（疑惑 yiho + usi 里的 housi）不算。
+local function is_pending(w, from, cuts)
+    return #w >= PENDING_MIN and prefixes[w] == true and not words[w] and cuts[from] == true
 end
 
-local function sp_split(raw, lid, from, memo, pending)
+local function sp_split(raw, lid, from, memo, cuts)
     if memo[from] ~= nil then return memo[from] or nil end
     memo[from] = false
     local n = #raw
@@ -786,7 +787,7 @@ local function sp_split(raw, lid, from, memo, pending)
     local best
     for s = from, bad, 2 do
         local tail = raw:sub(s + 1)
-        if pending and (s > from or from == 0) and is_pending(tail) then
+        if cuts and (s > from or from == 0) and is_pending(tail, s, cuts) then
             local cost = 10000 - #tail
             if not best or cost < best.cost then
                 best = { cost = cost, segs = { { units = sp_units(raw, lid, from, s) },
@@ -796,7 +797,7 @@ local function sp_split(raw, lid, from, memo, pending)
         for e = math.min(n, s + max_len), math.max(bad + 1, s + 3), -1 do
             local w = raw:sub(s + 1, e)
             if (s > from or from == 0) and sentence_word(w) then
-                local rest = sp_split(raw, lid, e, memo, pending)
+                local rest = sp_split(raw, lid, e, memo, cuts)
                 local cost = rest and rest.cost + 10000 - (e - s)
                 if rest and (not best or cost < best.cost) then
                     local segs = { { units = sp_units(raw, lid, from, s) }, { en = w, c0 = s, c1 = e } }
@@ -810,12 +811,19 @@ local function sp_split(raw, lid, from, memo, pending)
     return best
 end
 
--- 打错键的那一块（t）的备选，原样取出来：每条自带改好的编码，挂到哪一块上选了都一样生效。没有这一块时返回 nil。
+-- 打错键的那一块（t）的备选，原样取出来：每条自带改好的编码，挂到哪一块上选了都一样生效；第二个返回值是各块的起点，
+-- 打错键那块里面不分词，处处可以起。没有这一块时返回 nil。
 local function typo_alts(tree)
+    local cuts = {}
     for line in tree:gmatch("[^\n]+") do
         local fields = {}
         for value in line:gmatch("[^\t]+") do fields[#fields + 1] = value end
-        if (fields[1]:match("^[^a]*") or ""):find("t", 1, true) then return { table.unpack(fields, 6) } end
+        local from, to = tonumber(fields[2]), tonumber(fields[3])
+        if from then cuts[from] = true end
+        if (fields[1]:match("^[^a]*") or ""):find("t", 1, true) then
+            for i = from or 0, to or -1 do cuts[i] = true end
+            return { table.unpack(fields, 6) }, cuts
+        end
     end
 end
 
@@ -825,13 +833,13 @@ local function shuangpin_mixed(env, raw, code, lid, tree)
     if #raw < 5 or #raw ~= #code or not quanpin.sp_pair_to_zrm then return nil end
     local units, bad = sp_units(raw, lid, 0, #raw)
     if units then return nil end
-    local fixes = typo_alts(tree)
+    local fixes, cuts = typo_alts(tree)
     -- 末尾还在打一个更长的英文词（docke 不拆成 doc + 可）。
     for s = 0, bad, 2 do
         local tail = raw:sub(s + 1)
-        if #tail >= 4 and prefixes[tail] and not words[tail] and not (fixes and is_pending(tail)) then return nil end
+        if #tail >= 4 and prefixes[tail] and not words[tail] and not (fixes and is_pending(tail, s, cuts)) then return nil end
     end
-    local split = sp_split(raw, lid, 0, {}, fixes ~= nil)
+    local split = sp_split(raw, lid, 0, {}, cuts)
     if not split then return nil end
     -- 整串一个英文词加一个键（qwert + y）：多半是词库里没有的词，不拆。
     if #split.segs == 3 and #split.segs[1].units == 0 and #split.segs[3].units == 1 and split.segs[3].units[1].tail then
@@ -1028,6 +1036,11 @@ local function func(input, env)
             elseif second and not mixed_parts then second = second_text(second, cand.text)
             elseif second then second = second.text end
             if mixed_parts then
+                -- 半截英文词只给这一步看：下一键接着用上游这一步的树（nova_sentences 的 nova_tree_base），中文不跟着它变。
+                if mixed_parts[#mixed_parts].pending and ctx:get_property("nova_tree_base_for") ~= ctx.input then
+                    ctx:set_property("nova_tree_base", tree)
+                    ctx:set_property("nova_tree_base_for", ctx.input)
+                end
                 local top, new_tree = build_mixed_tree(env, ctx, code, mixed_parts, tree, pins)
                 if second then new_tree = with_second(new_tree, #code, second) end
                 ctx:set_property("nova_tree", new_tree)

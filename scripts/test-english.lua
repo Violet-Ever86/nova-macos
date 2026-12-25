@@ -248,6 +248,11 @@ do
             cands, tree = run_sp("flypy", raw, raw, half(raw))
             assert(cands[1].text == "中文首选" and tree == half(raw), raw .. " stays a typo")
         end
+        cands = run_sp("zrm", "yihousi", "yihousi", "0a0\t0\t4\tyiho\t疑惑\31\n0tua0\t4\t7\tusi\tusi\31")
+        assert(cands[1].text == "中文首选", "pending english must not cut a Chinese word")
+        run_sp("flypy", "woyspytho", "woyspytho", half("woyspytho"))
+        assert(context.properties.nova_tree_base == half("woyspytho") and context.properties.nova_tree_base_for == "woyspytho",
+               "next key goes on from the upstream tree")
         cands = run_sp("flypy", "woyspytho", "woyspytho", "0a0\t0\t9\twoyspytho\t中文首选\31")  -- 简拼混输解得通：不动
         assert(cands[1].text == "中文首选", "no typo block, no pending english")
         -- 切得通的双拼首选不动，英文写法第 2：这个 | 拿土 | 热。

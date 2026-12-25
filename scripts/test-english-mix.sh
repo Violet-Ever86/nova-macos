@@ -117,6 +117,13 @@ int main(int, char** v) {
   use("flypy"); type("woyspyth"); check(!typo_line().empty(), "4 个字母的词头仍是打错键", top());
   type("o"); const string half = top(); type("n"); check(half == "我用pytho" && top() == "我用python", "接着打完整个词", half + " -> " + top());
   key(0xff08); check(top() == half, "退格回到词头", top()); key(0xff08); check(!typo_line().empty(), "再退格回到打错键", top());
+  use("zrm"); type("yihousi"); check(top() == "疑惑" && !typo_line().empty(), "词头不从中文词中间切开", top());
+  // 半截英文词只给那一步看，接着打下去和关掉中英混输一样（错键碰巧撞上词头 equin、hoode 时中文不跟着变）。
+  for (auto& c : {Case{"flypy", "vjequinixlycde", ""}, Case{"flypy", "tkieiggsjqhvhoodejlli", ""}}) {
+    string seen[2];
+    for (int on = 0; on < 2; on++) { use(c.layout); api->set_option(sid, "english", on ? True : False); type(c.in); seen[on] = top() + prop("nova_tree"); }
+    check(seen[0] == seen[1], string(c.in) + " 过了词头不留痕迹", seen[0] + " / " + seen[1]);
+  }
   use("flypy"); type("woyspytho1"); check(top() == "我用葡糖", "词头上选改错键的备选", top());
   // 纯中文每一步的首选和关掉中英混输一样；撞上生僻三字母词的错键不当英文。
   for (auto& c : {Case{"flypy", "jbtmtmqivfbucoo", ""}, Case{"flypy", "kjleyixxwfdhhlhuibudsle", ""}, Case{"zrm", "womfmytmyiqiquigdijx", ""},
