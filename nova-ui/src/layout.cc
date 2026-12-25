@@ -7,8 +7,8 @@
 #endif
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -415,132 +415,127 @@ class Layout {
   }
 
   // 原始字母一行（超长时优先按音节边界折行）：每块的字母下面画一条和词块同色的线，焦点块是黄色；
-  // 光标是一根黄色竖线。点一个字母，光标移到它前面。
+  // 光标是一根黄色竖线。点一个字母，光标移到它后面。
   void AddLetters(const NovaUIContent& content, double max_width) {
     const std::string letters_text = content.letters ? content.letters : "";
     if (letters_text.empty()) return;
     const bool has_blocks = content.block_count > 0;
     if (letters_at_bottom_ && has_blocks) bottom_ += s_.preedit_gap;
     // 按 Unicode 字符拆（原始字母和拼音都是 ASCII）。
-    std::vector<std::string> letters;
+    std::vector<size_t> offsets{0};
     for (size_t i = 0; i < letters_text.size();) {
       size_t n = 1;
       unsigned char c = static_cast<unsigned char>(letters_text[i]);
       if (c >= 0xF0) n = 4; else if (c >= 0xE0) n = 3; else if (c >= 0xC0) n = 2;
-      letters.push_back(letters_text.substr(i, n));
-      i += n;
+      i += std::min(n, letters_text.size() - i);
+      offsets.push_back(i);
     }
     const double letter_size = Size(NOVA_FONT_LETTER);
     const double row_h = s_.PreeditRowHeight();
-    const double width = std::ceil(WidthAt("m", NOVA_FONT_LETTER, letter_size));
-    double gap = std::ceil(width / 2);
+    // m 只用于保留主题原有的音节间距，组内按整段文字的实际宽度排版。
+    const double m_width = std::ceil(Width("m", NOVA_FONT_LETTER));
+    double gap = std::ceil(m_width / 2);
     if (s_.syllable_separator == NOVA_SYLLABLE_NONE) gap = 0;
     else if (s_.syllable_separator == NOVA_SYLLABLE_APOSTROPHE || s_.syllable_separator == NOVA_SYLLABLE_DOT)
-      gap = width;
-    const int n = static_cast<int>(letters.size());
-    std::vector<bool> break_before(n + 1, false);
+      gap = m_width;
+    const char* sep_glyph = s_.syllable_separator == NOVA_SYLLABLE_APOSTROPHE ? "'"
+                            : s_.syllable_separator == NOVA_SYLLABLE_DOT      ? "\xC2\xB7"
+                                                                              : nullptr;
+    const int n = static_cast<int>(offsets.size()) - 1;
+    std::vector<bool> break_before(n, false), covered(n, false);
     for (int i = 0; i < content.letter_break_count; i++) {
       const int at = content.letter_breaks[i];
-      if (at > 0 && at < n && !break_before[at]) break_before[at] = true;
+      if (at > 0 && at < n) break_before[at] = true;
     }
+    for (int i = 0; i < content.block_count; i++) {
+      const int from = std::max(0, nova_ui_letter_position(&content, content.blocks[i].from));
+      const int to = std::min(n, nova_ui_letter_position(&content, content.blocks[i].to));
+      for (int p = from; p < to; p++) covered[p] = true;
+    }
+    const NovaUIColor letter_covered = s_.has_preedit_color ? NOVA_COLOR_PREEDIT : NOVA_COLOR_PRIMARY;
 
-    // 按 max_width 折行，优先在音节边界（break_before）换行；单个超长片段再按字符折行。
     struct LetterRow {
-      int start = 0;
-      int end = 0;
-      double width = 0;
+      int start, end;
     };
     std::vector<LetterRow> rows;
-    const bool do_wrap = max_width > 0;
-    const double limit = do_wrap ? std::max(width, max_width - s_.edge * 2 - s_.chip_padding * 2) : 0;
-    if (!do_wrap || n == 0) {
-      rows.push_back({0, n, 0});
-    } else {
-      int cur_start = 0, cur_end = 0;
-      double cur_w = 0;
-      int chunk_start = 0;
-      while (chunk_start < n) {
-        int chunk_end = chunk_start + 1;
-        while (chunk_end < n && !break_before[chunk_end]) chunk_end++;
-        const double chunk_w = static_cast<double>(chunk_end - chunk_start) * width;
-        if (cur_end > cur_start) {
-          if (cur_w + gap + chunk_w <= limit) {
-            cur_w += gap + chunk_w;
-            cur_end = chunk_end;
-            chunk_start = chunk_end;
-            continue;
-          }
-          rows.push_back({cur_start, cur_end, cur_w});
-          cur_start = chunk_start;
-          cur_end = chunk_start;
-          cur_w = 0;
-        }
-        if (chunk_w <= limit) {
-          cur_start = chunk_start;
-          cur_end = chunk_end;
-          cur_w = chunk_w;
-        } else {
-          const int per_row = std::max(1, static_cast<int>(std::floor(limit / width)));
-          int p = chunk_start;
-          while (chunk_end - p > per_row) {
-            rows.push_back({p, p + per_row, static_cast<double>(per_row) * width});
-            p += per_row;
-          }
-          cur_start = p;
-          cur_end = chunk_end;
-          cur_w = static_cast<double>(chunk_end - p) * width;
-        }
-        chunk_start = chunk_end;
+    std::vector<Rect> cells(n);
+    std::vector<int> row_of(n);
+    const double origin = s_.edge + s_.chip_padding;
+    const double limit = max_width - 2 * origin;
+    double row_w = 0, max_row_w = 0;
+    bool new_row = true;
+    int group_end = 0;
+    for (int start = 0; start < n;) {
+      // 即使没有分隔符，也保留音节边界。仅在颜色变化或单段超宽时拆开绘制。
+      if (start == group_end) {
+        group_end++;
+        while (group_end < n && !break_before[group_end] && covered[group_end] == covered[start]) group_end++;
       }
-      if (cur_end > cur_start) rows.push_back({cur_start, cur_end, cur_w});
-    }
+      auto segment = [&](int to) { return letters_text.substr(offsets[start], offsets[to] - offsets[start]); };
+      int end = group_end;
+      auto text = segment(end);
+      double width = Width(text, NOVA_FONT_LETTER);
+      if (max_width > 0 && width > limit && end > start + 1) {
+        // 单段比整行还宽，找出能放下的最长前缀，至少保留一个字符。
+        int lo = start + 1, hi = end;
+        while (lo + 1 < hi) {
+          const int mid = lo + (hi - lo) / 2;
+          if (Width(segment(mid), NOVA_FONT_LETTER) <= limit) lo = mid;
+          else hi = mid;
+        }
+        end = lo;
+        text.resize(offsets[end] - offsets[start]);
+        width = Width(text, NOVA_FONT_LETTER);
+        new_row = true;
+      }
+      const double spacing = break_before[start] ? gap : 0;
+      if (new_row || (max_width > 0 && row_w + spacing + width > limit)) {
+        rows.push_back({start, end});
+        row_w = 0;
+      } else {
+        rows.back().end = end;
+        row_w += spacing;
+      }
+      const int r = static_cast<int>(rows.size()) - 1;
+      const double x = origin + row_w;
+      const double y = bottom_ + r * row_h;
+      const double baseline = BaselineAt({x, y, width, row_h}, letter_size);
+      if (sep_glyph && start > rows.back().start && break_before[start] && letters_text[offsets[start]] != '\'' &&
+          letters_text[offsets[start - 1]] != '\'') {
+        AddRunAt(sep_glyph, NOVA_FONT_LETTER, letter_size, NOVA_COLOR_DIM, x - gap, baseline);
+      }
+      AddRunAt(text, NOVA_FONT_LETTER, letter_size, covered[start] ? letter_covered : NOVA_COLOR_DIM, x, baseline);
 
-    std::vector<double> left(n + 1, s_.edge + s_.chip_padding);
-    std::vector<int> row_of(n, 0);
-    double max_row_w = 0;
-    for (int r = 0; r < static_cast<int>(rows.size()); r++) {
-      double x = s_.edge + s_.chip_padding;
-      for (int i = rows[r].start; i < rows[r].end; i++) {
-        if (i > rows[r].start && break_before[i]) x += gap;
-        row_of[i] = r;
-        left[i] = x;
-        x += width;
+      // 接口只返回总宽。用整段减去后缀来估计光标位置，把字偶距调整计入前一个字母。
+      std::vector<double> stops(end - start + 1);
+      stops.back() = width;
+      for (int i = start + 1; i < end; i++) {
+        const char* suffix = text.c_str() + (offsets[i] - offsets[start]);
+        stops[i - start] = width - measure_(suffix, NOVA_FONT_LETTER, letter_size, user_);
       }
-      rows[r].width = x - (s_.edge + s_.chip_padding);
-      max_row_w = std::max(max_row_w, rows[r].width);
+      // 连字导致位置不递增时均分热区，保留每个字母的点击位置。
+      if (std::adjacent_find(stops.begin(), stops.end(), std::greater_equal<double>()) != stops.end()) {
+        for (int k = 1; k < end - start; k++) stops[k] = width * k / (end - start);
+      }
+      for (int i = start; i < end; i++) {
+        const int k = i - start;
+        cells[i] = {x + stops[k], y, stops[k + 1] - stops[k], row_h};
+        row_of[i] = r;
+        AddHit(cells[i], NOVA_ACTION_LETTER, i + 1);
+      }
+      row_w += width;
+      max_row_w = std::max(max_row_w, row_w);
+      new_row = end < group_end;
+      start = end;
     }
-    if (n > 0) left[n] = left[n - 1] + width;
 
     const double total_h = static_cast<double>(rows.size()) * row_h;
-    Rect box_rect = {s_.edge + s_.chip_padding, bottom_, max_row_w, total_h};
+    Rect box_rect = {origin, bottom_, max_row_w, total_h};
     const Rect bg_rect = box_rect.InsetBy(-s_.chip_padding, 0);
     // 字母是白色，铺一块深色底，在浅色窗口上也看得见。
     AddBox(boxes_, bg_rect, s_.chip_radius, NOVA_COLOR_ALT_FILL);
     preedit_bounds_.Add(bg_rect);
 
-    std::set<int> covered;
-    for (int i = 0; i < content.block_count; i++) {
-      const int from = nova_ui_letter_position(&content, content.blocks[i].from);
-      const int to = std::max(from, nova_ui_letter_position(&content, content.blocks[i].to));
-      for (int p = from; p < to; p++) covered.insert(p);
-    }
-    const NovaUIColor letter_covered = s_.has_preedit_color ? NOVA_COLOR_PREEDIT : NOVA_COLOR_PRIMARY;
-    const char* sep_glyph = s_.syllable_separator == NOVA_SYLLABLE_APOSTROPHE ? "'"
-                            : s_.syllable_separator == NOVA_SYLLABLE_DOT      ? "\xC2\xB7"
-                                                                              : nullptr;
-    for (int index = 0; index < n; index++) {
-      const int r = row_of[index];
-      const Rect row_rect = {s_.edge + s_.chip_padding, bottom_ + static_cast<double>(r) * row_h, max_row_w, row_h};
-      const double x = left[index];
-      if (sep_glyph && index > rows[r].start && break_before[index] && letters[index] != "'" &&
-          letters[index - 1] != "'") {
-        AddRunAt(sep_glyph, NOVA_FONT_LETTER, letter_size, NOVA_COLOR_DIM, x - gap, BaselineAt(row_rect, letter_size));
-      }
-      AddRunAt(letters[index], NOVA_FONT_LETTER, letter_size, covered.count(index) ? letter_covered : NOVA_COLOR_DIM, x,
-               BaselineAt(row_rect, letter_size));
-      // 光标落在点的字母后面，选中光标前那个字。全拼按拼音字母放光标，可以落在音节中间。
-      AddHit({x, row_rect.MinY(), width, row_rect.h}, NOVA_ACTION_LETTER, index + 1);
-    }
     for (int i = 0; i < content.block_count; i++) {
       const NovaUIBlock& block = content.blocks[i];
       if (!(block.to > block.from)) continue;
@@ -553,35 +548,24 @@ class Layout {
         const int seg_f = std::max(f, rows[r].start);
         const int seg_t = std::min(t, rows[r].end);
         if (seg_t <= seg_f) continue;
-        const double x = left[seg_f];
+        const double x = cells[seg_f].MinX();
         // 线从块的第一个字母左边画到最后一个字母右边，盖住块里的音节空隙。
-        const double span = left[seg_t - 1] + width - x;
+        const double span = cells[seg_t - 1].MaxX() - x;
         const double row_max_y = bottom_ + static_cast<double>(r + 1) * row_h;
-        AddBox(boxes_, {x + 1, row_max_y - 5, span - 2, 2}, 0, color);
+        const double inset = std::min(1.0, span / 4);
+        AddBox(boxes_, {x + inset, row_max_y - 5, span - 2 * inset, 2}, 0, color);
       }
     }
     const int cursor_raw = content.has_letter_cursor && content.letter_map_count > 0
                                ? content.letter_cursor
                                : nova_ui_letter_position(&content, content.cursor);
     const int cursor_letter = std::min(std::max(cursor_raw, 0), n);
-    int cursor_row = 0;
-    double cursor_x = s_.edge + s_.chip_padding;
-    if (n > 0) {
-      if (cursor_letter == n) {
-        cursor_row = row_of[n - 1];
-        cursor_x = left[n - 1] + width;
-      } else if (cursor_letter == 0) {
-        cursor_row = 0;
-        cursor_x = left[0];
-      } else {
-        cursor_row = row_of[cursor_letter];
-        // 光标落在同行音节空隙上时画在空隙正中。
-        if (cursor_row == row_of[cursor_letter - 1] && break_before[cursor_letter]) {
-          cursor_x = (left[cursor_letter - 1] + width + left[cursor_letter]) / 2;
-        } else {
-          cursor_x = left[cursor_letter];
-        }
-      }
+    const int cursor_row = row_of[std::min(cursor_letter, n - 1)];
+    double cursor_x = cursor_letter == n ? cells.back().MaxX() : cells[cursor_letter].MinX();
+    // 光标落在同行音节空隙上时画在空隙正中。
+    if (cursor_letter > 0 && cursor_letter < n && break_before[cursor_letter] &&
+        cursor_row == row_of[cursor_letter - 1]) {
+      cursor_x = (cells[cursor_letter - 1].MaxX() + cursor_x) / 2;
     }
     const double cursor_top = bottom_ + static_cast<double>(cursor_row) * row_h;
     AddBox(boxes_, {cursor_x - 1, cursor_top + 3, 2, std::max(2.0, row_h - 6)}, 1, NOVA_COLOR_FOCUS);

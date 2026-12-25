@@ -1,4 +1,4 @@
-// nova-ui 的单元测试：解析、内容组装、排版（用固定宽度的假测宽函数）。
+// nova-ui 的单元测试：解析、内容组装、排版。
 // 构建运行：make -C nova-ui test
 #include <cmath>
 #include <filesystem>
@@ -972,6 +972,57 @@ static void TestLetterBreaks() {
   nova_ui_tree_free(t);
 }
 
+static void TestProportionalLetters() {
+  // ti 整组比 t + i 窄 0.5，验证字偶调整会影响下一个音节的位置。
+  auto measure = [](const char* text, NovaUIFont font, void* user) {
+    if (font != NOVA_FONT_LETTER) return FakeMeasure(text, font, user);
+    double w = 0;
+    for (const char* p = text; *p; ++p) {
+      w += *p == 'i' ? 3.0 : *p == 'm' ? 10.0 : 5.0;
+      if (*p == 't' && p[1] == 'i') w -= 0.5;
+    }
+    return w;
+  };
+  NovaUIStyle style = {};
+  style.font_size = 15;
+  NovaUITree* t = nova_ui_tree_parse(Line("0", 0, 4, "timu", "题目").c_str());
+  NovaUIContent c = ContentFromTree(t);
+  c.letters = "timu";
+  int br[] = {2};
+  c.letter_breaks = br;
+  c.letter_break_count = 1;
+  c.cursor = 2;
+  // 可用宽度 28，ti + 空隙 + mu 共 7.5 + 5 + 15，刚好一行。
+  auto* layout = nova_ui_layout_create(&c, &style, measure, nullptr, 64, false);
+  const auto* v = nova_ui_layout_view(layout);
+  CHECK_STR(v->runs[0].text, "ti");
+  CHECK_STR(v->runs[1].text, "mu");
+  CHECK_NEAR(v->runs[1].x, 18 + 7.5 + 5);
+  CHECK_NEAR(v->runs[1].baseline, v->runs[0].baseline);
+  CHECK_NEAR(v->boxes[0].rect.width, 27.5 + 16);
+  CHECK_NEAR(v->boxes[1].rect.width, 27.5 - 2);  // 一个词块跨过两个音节
+  CHECK_NEAR(v->boxes[2].rect.x, 18 + 7.5 + 2.5 - 1);
+  const double widths[] = {4.5, 3, 10, 5};  // ti 的字偶距调整计入 t
+  for (int i = 0; i < 4; ++i) {
+    CHECK(v->hits[i].action == NOVA_ACTION_LETTER && v->hits[i].value == i + 1);
+    CHECK_NEAR(v->hits[i].rect.width, widths[i]);
+  }
+  CHECK_NEAR(v->hits[2].rect.x, v->runs[1].x);
+  nova_ui_layout_free(layout);
+
+  // 再窄一格，mu 整组换行，光标在 m 后。
+  c.cursor = 3;
+  layout = nova_ui_layout_create(&c, &style, measure, nullptr, 63, false);
+  v = nova_ui_layout_view(layout);
+  CHECK_NEAR(v->runs[1].baseline, v->runs[0].baseline + 23);
+  CHECK_NEAR(v->runs[1].x, 18);
+  CHECK_NEAR(v->hits[3].rect.x, 18 + 10);
+  CHECK_NEAR(v->boxes[2].rect.width, 15 - 2);
+  CHECK_NEAR(v->boxes[3].rect.x, 18 + 10 - 1);
+  nova_ui_layout_free(layout);
+  nova_ui_tree_free(t);
+}
+
 static void TestLongLettersAndPreeditWrap() {
   // 1. 极端长句：编码区在 max_width 内优先按音节边界折行，不超出 max_width，光标和点击热区均落在对应行。
   // FakeMeasure 下 NOVA_FONT_LETTER 字母宽 8，gap 4；edge=10，chip_padding=8。
@@ -999,7 +1050,7 @@ static void TestLongLettersAndPreeditWrap() {
     for (int i = 0; i < L.v->run_count; i++) {
       if (L.v->runs[i].font == NOVA_FONT_LETTER) {
         letter_ys.insert(static_cast<int>(std::round(L.v->runs[i].baseline)));
-        CHECK(L.v->runs[i].x + 8.0 <= 120.0 - 10.0);
+        CHECK(L.v->runs[i].x + FakeMeasure(L.v->runs[i].text, NOVA_FONT_LETTER, nullptr) <= 120.0 - 10.0);
       }
     }
     CHECK(letter_ys.size() == 3);
@@ -1292,6 +1343,9 @@ static void TestLayoutV2AndRegions() {
   // syllable_separator=none -> 4 字母紧贴，bg 宽 = 4 * letter_w + 16（无 gap）
   const double lw = std::round(nova_ui_font_size(NOVA_FONT_LETTER, 15) * 0.6);
   CHECK_NEAR(reg->preedit_rect.width, 4 * lw + 16);
+  CHECK_STR(v->runs[0].text, "wo");
+  CHECK_STR(v->runs[1].text, "ni");
+  CHECK_NEAR(v->runs[1].x, v->runs[0].x + 2 * lw);
   nova_ui_layout_free(lay);
 
   // 2b. syllable_separator=apostrophe：普通边界画 '，相邻已有手打 ' 时不重复画
@@ -1610,6 +1664,7 @@ int main() {
   TestLayoutSelectedChar();
   TestLayoutLetters();
   TestLetterBreaks();
+  TestProportionalLetters();
   TestLongLettersAndPreeditWrap();
   TestLayoutList();
   TestTheme();
