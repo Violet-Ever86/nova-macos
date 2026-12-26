@@ -5,22 +5,12 @@
 
 #import <Foundation/Foundation.h>
 #import <InputMethodKit/InputMethodKit.h>
+#import "NovaCaret.h"
 #import <rime_api_stdbool.h>
 #import <rime/key_table.h>
 #import "../nova-ui/include/nova_ui.h"
 #import "../nova-ui/include/nova_skin.h"
 #import "../nova-ui/include/nova_ui_rime.h"
-
-// Safely queries selectedRange() on an IMKTextInput proxy without letting third-party
-// client NSExceptions (NSDistantObjectInvalidException / NSRangeException) crash Squirrel.
-static inline NSRange NovaSafeSelectedRange(id<IMKTextInput> _Nullable client) {
-  if (!client) return NSMakeRange(NSNotFound, 0);
-  @try {
-    return [client selectedRange];
-  } @catch (NSException *exception) {
-    return NSMakeRange(NSNotFound, 0);
-  }
-}
 
 // Safely reads [start, start + len) as plain NSString from an IMKTextInput proxy,
 // trimming any orphaned UTF-16 surrogates if the window boundary split a surrogate pair.

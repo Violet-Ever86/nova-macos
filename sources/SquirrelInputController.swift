@@ -859,6 +859,8 @@ private extension SquirrelInputController {
       let end = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_end)), within: preedit) ?? preedit.startIndex
       let caretPos = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.cursor_pos)), within: preedit) ?? preedit.startIndex
 
+      // 有的搜索框在 setMarkedText 后暂时丢失定位。只在组字首键留一份当前选区的位置。
+      let beforeMark = self.preedit.isEmpty && ctx.composition.length > 0 ? NovaSafeLineRect(client) : nil
       if inlineCandidate {
         var candidatePreview = ctx.commit_text_preview.map { String(cString: $0) } ?? ""
         let endOfCandidatePreview = candidatePreview.endIndex
@@ -940,7 +942,8 @@ private extension SquirrelInputController {
       // swiftlint:enable identifier_name
       let selRange = NSRange(location: start.utf16Offset(in: preedit), length: preedit.utf16.distance(from: start, to: end))
       showPanel(preedit: preedit, selRange: selRange, candidates: candidates, comments: comments, labels: labels,
-                pageNo: Int(ctx.menu.page_no), highlighted: Int(ctx.menu.highlighted_candidate_index), numCandidates: numCandidates)
+                pageNo: Int(ctx.menu.page_no), highlighted: Int(ctx.menu.highlighted_candidate_index), numCandidates: numCandidates,
+                beforeMark: beforeMark)
       let composing = ctx.composition.length > 0
       _ = rimeAPI.free_context(&ctx)
       scheduleIdleTimerIfNeeded(composing: composing)
@@ -1031,11 +1034,8 @@ private extension SquirrelInputController {
   // 要在 get_context 之后读，nova_tree 由候选过滤器在生成菜单时写入。
   // swiftlint:disable:next function_parameter_count
   func showPanel(preedit: String, selRange: NSRange, candidates: [String], comments: [String], labels: [String],
-                 pageNo: Int, highlighted: Int, numCandidates: Int) {
+                 pageNo: Int, highlighted: Int, numCandidates: Int, beforeMark: NSRect?) {
     guard let client = client, let panel = NSApp.squirrelAppDelegate.panel else { return }
-    var inputPos = NSRect()
-    client.attributes(forCharacterIndex: 0, lineHeightRectangle: &inputPos)
-    panel.position = inputPos
     panel.inputController = self
     // C 字符串由这里持有，函数结束时一起释放。
     var owned = [UnsafeMutablePointer<CChar>]()
@@ -1075,7 +1075,7 @@ private extension SquirrelInputController {
     defer { nova_ui_content_free(handle) }
     let content = NovaContent(view)
     NovaUILog.record(letters: content.letters, first: content.candidates.isEmpty ? content.preedit : candidates[0], blocks: content.blocks)
-    panel.update(content)
+    panel.update(content, client: client, beforeMark: beforeMark)
   }
 }
 

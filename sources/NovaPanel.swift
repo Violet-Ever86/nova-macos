@@ -6,6 +6,16 @@
 //
 
 import AppKit
+import InputMethodKit
+
+private extension NSPanel {
+  // 候选与切换提示跟着前台应用进全屏空间，不激活输入法，也不常驻其他桌面。
+  func configureInputPanel() {
+    level = .init(Int(CGShieldingWindowLevel()))
+    collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications, .ignoresCycle]
+    hidesOnDeactivate = false
+  }
+}
 
 final class NovaView: NSView {
   var layoutResult: NovaLayout? {
@@ -75,8 +85,18 @@ final class NovaView: NSView {
 }
 
 final class NovaPanel: NSPanel {
-  var inputController: SquirrelInputController?
-  var position = NSRect.zero
+  var inputController: SquirrelInputController? {
+    didSet {
+      if oldValue !== inputController { resetPosition() }
+    }
+  }
+  private var caret = NovaCaret()
+  private var positionRetry: Timer?
+  private var positionGeneration = 0
+  var position: NSRect {
+    get { caret.rect }
+    set { caret = NovaCaret(rect: newValue) }
+  }
 
   private let view = NovaView()
   private let indicator = NovaIndicator()
@@ -106,6 +126,7 @@ final class NovaPanel: NSPanel {
   private static let minimumWidth: CGFloat = 480
 
   fileprivate struct Anchor {
+    let screen: NSRect
     let left: CGFloat
     // 往下长时是面板上边，往上长时是面板下边。
     let edgeY: CGFloat
@@ -115,7 +136,7 @@ final class NovaPanel: NSPanel {
 
   init() {
     super.init(contentRect: .zero, styleMask: .nonactivatingPanel, backing: .buffered, defer: true)
-    level = .init(Int(CGShieldingWindowLevel()))
+    configureInputPanel()
     hasShadow = false
     isOpaque = false
     backgroundColor = .clear
@@ -144,8 +165,23 @@ final class NovaPanel: NSPanel {
     statusType = config.getString("style/status_message_type") ?? "mix"
   }
 
-  func update(_ content: NovaContent) {
-    if content.preedit.isEmpty && content.candidates.isEmpty && content.letters.isEmpty {
+  func update(_ content: NovaContent, client: IMKTextInput? = nil, beforeMark: NSRect? = nil) {
+    let empty = content.preedit.isEmpty && content.candidates.isEmpty && content.letters.isEmpty
+    if let client, !empty || !statusMessage.isEmpty {
+      // 刚才显示的是状态消息，那个位置不算这次输入的。
+      if empty || statusTimer != nil || beforeMark != nil { resetPosition() }
+      guard locate(client, beforeMark: beforeMark ?? .zero) else { return }
+      if !empty && caret.isFallback && positionRetry == nil {
+        // 浏览器可能要等这次按键返回才完成排版。只补查一次，不能重放按键或复活已经关闭的面板。
+        positionRetry = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { [weak self, weak client] timer in
+          guard let self, let client, self.positionRetry === timer, self.caret.isFallback,
+                self.isVisible, self.pressed == nil, self.locate(client, beforeMark: .zero, retry: true),
+                !self.caret.isFallback, let content = self.shown else { return }
+          self.show(content)
+        }
+      }
+    }
+    if empty {
       if !statusMessage.isEmpty {
         showStatus(statusMessage)
         statusMessage = ""
@@ -155,10 +191,6 @@ final class NovaPanel: NSPanel {
       return
     }
     statusMessage = ""
-    // 刚才显示的是状态消息，那个位置不算这次输入的。
-    if statusTimer != nil {
-      anchor = nil
-    }
     statusTimer?.invalidate()
     statusTimer = nil
     indicator.dismiss()
@@ -180,7 +212,7 @@ final class NovaPanel: NSPanel {
     statusTimer?.invalidate()
     statusTimer = nil
     shown = nil
-    anchor = nil
+    resetPosition()
     pendingSkinRefresh = false
     view.hovered = nil
     view.layoutResult = nil
@@ -221,6 +253,26 @@ final class NovaPanel: NSPanel {
 }
 
 private extension NovaPanel {
+  func resetPosition() {
+    positionGeneration &+= 1
+    positionRetry?.invalidate()
+    positionRetry = nil
+    caret = NovaCaret()
+    anchor = nil
+  }
+
+  func locate(_ client: IMKTextInput, beforeMark: NSRect, retry: Bool = false) -> Bool {
+    // 同步询问 IMK 期间若切走焦点或收到新一键，不能把旧位置写回共用面板。
+    positionGeneration &+= 1
+    let generation = positionGeneration
+    var next = caret
+    next.update(client: client, beforeMark: beforeMark, screens: NSScreen.screens.map(\.frame), mouse: NSEvent.mouseLocation, retry: retry)
+    guard generation == positionGeneration else { return false }
+    if next.rect != caret.rect { anchor = nil }
+    caret = next
+    return true
+  }
+
   func hit(at event: NSEvent) -> NovaLayout.Hit? {
     let raw = view.convert(event.locationInWindow, from: nil)
     let point = NSPoint(x: raw.x - view.contentOrigin.x, y: raw.y - view.contentOrigin.y)
@@ -260,8 +312,9 @@ private extension NovaPanel {
   func showStatus(_ message: String) {
     // 中英、全半角切换：显示 logo 样式的「中」「英」「全」「半」。其余（输入方式名等）照旧用文字卡片。
     if let glyph = NovaIndicator.glyph(for: message) {
+      let location = position
       hide()
-      indicator.show(glyph, caret: position, theme: NovaThemes.current(dark: NovaThemes.systemDark))
+      indicator.show(glyph, caret: location, theme: NovaThemes.current(dark: NovaThemes.systemDark))
       return
     }
     var content = NovaContent()
@@ -286,7 +339,7 @@ private extension NovaPanel {
   }
 
   func currentAnchor(screen: NSRect) -> Anchor {
-    if let anchor {
+    if let anchor, anchor.screen == screen {
       return anchor
     }
     // 树的左边贴着这段文字的开头。
@@ -294,9 +347,9 @@ private extension NovaPanel {
     let left = max(screen.minX + Self.screenMargin, min(start, screen.maxX - Self.minimumWidth - Self.screenMargin))
     let upward = wantsUpward(screen: screen)
     let edgeY = upward ? position.maxY + Self.caretGap : position.minY - Self.caretGap
-    let result = Anchor(left: left, edgeY: edgeY, upward: upward, maxWidth: screen.maxX - Self.screenMargin - left)
+    let result = Anchor(screen: screen, left: left, edgeY: edgeY, upward: upward, maxWidth: screen.maxX - Self.screenMargin - left)
     // 有的应用第一次返回空矩形，这时不锁定，下次按键再定位。
-    if position != .zero {
+    if !caret.isFallback && position != .zero {
       anchor = result
     }
     return result
@@ -328,8 +381,10 @@ private extension NovaPanel {
     let skinLayout = skinAsset?.arrange(regions: layout.regions)
 
     // 先按原始内容定位，再按屏幕工作区裁剪外扩边距，保证文字与点击热区始终不动。
-    let contentX = anchor.left
-    let contentY = anchor.upward ? anchor.edgeY : anchor.edgeY - layout.size.height
+    let origin = NSPoint(x: anchor.left, y: anchor.upward ? anchor.edgeY : anchor.edgeY - layout.size.height)
+    let bounded = NovaCaret.clamped(origin, size: layout.size, in: screen)
+    let contentX = bounded.x
+    let contentY = bounded.y
     let rawExtra = skinLayout?.extra ?? NSEdgeInsets()
     let extraLeft = max(0, min(rawExtra.left, contentX - screen.minX))
     let extraRight = max(0, min(rawExtra.right, screen.maxX - (contentX + layout.size.width)))
@@ -348,7 +403,7 @@ private extension NovaPanel {
                        width: layout.size.width + extraLeft + extraRight,
                        height: layout.size.height + extraTop + extraBottom)
     setFrame(frame, display: true)
-    orderFront(nil)
+    orderFrontRegardless()
   }
 }
 
@@ -376,7 +431,7 @@ final class NovaIndicator: NSPanel {
   init() {
     super.init(contentRect: NSRect(x: 0, y: 0, width: Self.side, height: Self.side),
                styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: true)
-    level = .init(Int(CGShieldingWindowLevel()))
+    configureInputPanel()
     hasShadow = true
     isOpaque = false
     backgroundColor = .clear
@@ -396,12 +451,11 @@ final class NovaIndicator: NSPanel {
       ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     var origin = NSPoint(x: caret.maxX + Self.gap, y: caret.minY - Self.gap - Self.side)
     if origin.y < screen.minY { origin.y = caret.maxY + Self.gap }
-    origin.x = min(max(origin.x, screen.minX), screen.maxX - Self.side)
-    setFrameOrigin(origin)
+    setFrameOrigin(NovaCaret.clamped(origin, size: frame.size, in: screen))
 
     timer?.invalidate()
     alphaValue = 0
-    orderFront(nil)
+    orderFrontRegardless()
     NSAnimationContext.runAnimationGroup { $0.duration = Self.fadeIn; animator().alphaValue = 1 }
     timer = Timer.scheduledTimer(withTimeInterval: Self.fadeIn + Self.hold, repeats: false) { [weak self] _ in
       guard let self else { return }
