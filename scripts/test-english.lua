@@ -67,6 +67,32 @@ for raw, text in pairs { woyongpythonxiedaima = "我用python写代码", zhegepr
     banovafangdaozhongjian = "把nova放到中间", zhegenovahaoyong = "这个nova好用",
     wodeiphone = "我的iphone", laidaoletokyo = "来到了tokyo", mingtiankaimeeting = "明天开meeting",
     zhegeqwerty = "这个qwerty", zhegegguf = "这个gguf", woyongvllm = "我用vllm", zhegepytorch = "这个pytorch" } do run(raw, text) end
+-- #58：手动分隔的英文沿用原编码坐标，不把普通拼音分隔符当成英文。
+translations.ba = "把"
+run("ba'nova", "把nova")
+assert(context.properties.nova_tree:match("\n0e[^\t]*\t2\t" .. #context.input .. "\t"))
+assert(context.properties.nova_qp_raw == "ba'nova")
+run("zhege'novahaoyong", "这个nova好用")
+-- 逐键的 nova 编码占 6 个位置，整串重切只占 4 个；不能让后面的中文错位。
+do
+    context.input = "vegenVlvaahkys"
+    seg._end = #context.input
+    context.properties = { nova_qp_raw = "zhege'novahaoyong", nova_tree = "",
+                           nova_qp_map = "0,0,3,3,5,6,7,7,9,9,10,10,13,13,17" }
+    local function first()
+        local text
+        yield = function(c) text = text or c.text end
+        english.func(stream({ Candidate("sentence", 0, #context.input, "原文") }), env)
+        return text
+    end
+    assert(first() == "这个nova好用")
+    assert(context.properties.nova_tree:match("\n0e[^\t]*\t4\t10\tnVlvaa\tnova"))
+    assert(context.properties.nova_tree:match("\n0[^\t]*\t10\t"))
+    context.properties.nova_tree, context.properties.nova_qp_map = "", ""
+    assert(first() == "原文" and context.properties.nova_tree == "")
+end
+for _, s in ipairs { "xi'an", "wo'men", "ba'nov", "ba''nova", "ba'nova'", "ba'novaA", "wo'zzzz" } do run(s) end
+for _, flags in ipairs { "1a0", "0x", "0t" } do run("ba'nova", nil, false, flags .. "\t0\t2\tba\t把") end
 run("make", nil, false, "0")
 run("yigen")
 run("lianggen")
@@ -98,6 +124,7 @@ do
     n = n + 1
 end
 context.options.english = false
+run("ba'nova")
 run("python")
 context.options.english = true
 

@@ -591,12 +591,57 @@ end
 
 local doubtful_english, quanpin_bounds
 
+local function separated_mixed(env, word, tree, units, sep)
+    -- 分隔符只占原始按键，不占编码。先按用户指定的边界切分，再复用原混输判断；
+    -- 不能先删分隔符再切，否则 ba'nova 会被切成 ban 开头。
+    local code = env.engine.context.input
+    if code:gsub("V", ""):find("%u") then return nil end
+    for flags in tree:gmatch("([^\t\n]+)[^\n]*") do
+        if flags:find("[xt]") then return nil end
+    end
+    local cut
+    for i, u in ipairs(units) do
+        if u.kind == "d" then cut = i; break end
+    end
+    if not cut or not all_clean(units, 1, cut - 1) then return nil end
+    local boundary = #codes(units, 1, cut - 1)
+    table.remove(units, cut)
+    local joined = word:sub(1, sep - 1) .. word:sub(sep + 1)
+    local ok, parts = pcall(build_mixed, env, joined, units)
+    -- 仅接受从分隔点开始的完整词。普通拼音分隔、半截英文、未知词都维持原样。
+    if not ok or not parts or #parts > 3 then return nil end
+    local english, right = parts[2], parts[3]
+    if not english or english.c0 ~= boundary or not english.en or #english.en < 4
+        or not words[english.en] or (right and right.en) then return nil end
+
+    -- 逐键切分会冻结前面的音节。英文内部的编码长度可能和整串重切不同，
+    -- 例如 zhege'nova... 中的 nova 占 4 或 6 键。只在两端中文及实际边界
+    -- 都一致时对齐显示位置，不把重切的编码写回输入。
+    if codes(units, 1, #units) ~= code then
+        local stop = #code - (right and #right.code or 0)
+        local map = {}
+        for pos in (env.engine.context:get_property("nova_qp_map") or ""):gmatch("%d+") do map[#map + 1] = tonumber(pos) end
+        if stop <= boundary or #map ~= #code + 1 or map[boundary + 1] ~= sep - 1
+            or map[stop + 1] ~= sep + #english.en or code:sub(1, boundary) ~= parts[1].code
+            or (right and code:sub(stop + 1) ~= right.code) then return nil end
+        english.c1 = stop
+        if right then
+            local delta = stop - right.c0
+            right.c0, right.c1 = stop, #code
+            for _, u in ipairs(right.cn_units) do u.c0, u.c1 = u.c0 + delta, u.c1 + delta end
+        end
+    end
+    return parts
+end
+
 -- 全拼的首选该不该换成英文：返回 (纯英文字符串, nil) 或 (nil, 中英混输分段列表)。
 -- 第三个返回值：排第 2 位的带英文的写法（句末的词头让给了纠错）。
 local function quanpin_pick(env, word, tree)
     local groups = quanpin._groups(env.engine.context)
     local ok, units = pcall(quanpin._tokenize, word, "", false, "quanpin", next(groups) and groups or nil)
     if not ok or not units or #units == 0 then return nil, nil end
+    local sep = word:find("'", 1, true)
+    if sep then return nil, separated_mixed(env, word, tree, units, sep) end
     if all_clean(units, 1, #units) then
         -- 整串是英文词、也切得成音节时，看中文是不是一个字一个字凑出来的：树里每块是一个词，
         -- 块数等于音节数就是没有一个多字词（meeting 是「么 额 挺」、time 是「提 么」）。
@@ -985,7 +1030,8 @@ local function func(input, env)
     local seg = not ctx.composition:empty() and ctx.composition:back() or nil
     local word = typed(ctx)
     if not words or not ctx:get_option("english") or not seg or seg._start ~= 0 or seg._end ~= #ctx.input
-        or not seg:has_tag("abc") or seg:has_tag("date") or not word:match("^%l%l+$") then
+        or not seg:has_tag("abc") or seg:has_tag("date")
+        or not (word:match("^%l%l+$") or (ctx:get_option("quanpin") and word:match("^%l+'%l%l%l%l+$"))) then
         for cand in input:iter() do yield(cand) end
         return
     end

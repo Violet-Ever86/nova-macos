@@ -1613,6 +1613,24 @@ local function all_alternatives(env, tokens, offsets, block, cursor_syllable, wh
         end
     end
     local length = block.last - block.first + 1
+    -- #67：普通整句列表已有「提测」，整块聚焦却只显示「提」。
+    -- 仅在整段恰为一个双音节词时，把已有的同尾字路径同步到首页空位。
+    -- 保留前面首字备选的编号，不改变单字聚焦、非聚焦树或主解码的候选。
+    if whole and length == 2 and #tokens == 2 and #result < MAX_ALTS
+        and not block.pinned and not block.aux_words and utf8.len(block.text) == 2
+        and tokens[1]:match("^%l%l$") and tokens[2]:match("^%l%l$")
+        and env.engine.context.input == tokens[1] .. tokens[2] then
+        local tail = char_sub(block.text, 2, 2)
+        for i, path in ipairs(sentences(env, tokens)) do
+            if i > EXTRA then break end
+            local text = path[1]
+            if text ~= block.text and utf8.len(text) == 2 and char_sub(text, 2, 2) == tail
+                and seen[char_sub(text, 1, 1) .. ":" .. base_from] and not seen[text .. ":" .. base_from] then
+                more(block.last, base_from, { text }, MAX_ALTS)
+                break
+            end
+        end
+    end
     local function more_chars(k, cap)
         if not (k and length > 1) then return end
         local current = char_sub(block.text, k - block.first + 1, k - block.first + 1)

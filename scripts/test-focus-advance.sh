@@ -71,6 +71,43 @@ int main(int argc, char** argv) {
   api->set_option(sid, "zrm", True); api->set_option(sid, "quanpin", False);
   api->set_property(sid, "nova_layout", "zrm"); api->set_property(sid, "nova_lm_reset", "1");
 
+  // #67：整句已有的「提测」也应在整块焦点首页；不挤掉首字，选中后按整段上屏。
+  int full_pick = 0;
+  for (bool qp : {true, false}) {
+    api->clear_composition(sid);
+    api->set_option(sid, "quanpin", qp); api->set_option(sid, "zrm", !qp);
+    api->set_property(sid, "nova_layout", qp ? "quanpin" : "zrm");
+    api->set_property(sid, "nova_lm_reset", "1");
+    for (char c : std::string("tice")) key(c);
+    auto before = tree();
+    key(0xff09);
+    auto after = tree();
+    full_pick = 0;
+    int head = 0, n = 0;
+    if (after.size() == 1) {
+      for (auto& a : after[0].alts) {
+        ++n;
+        if (a.from == 0 && a.to == 2 && a.text == "提") head = n;
+        if (a.from == 0 && a.to == 4 && a.text == "提测") full_pick = n;
+      }
+    }
+    expect(qp ? "quanpin_tice" : "zrm_tice",
+           before.size() == 1 && before[0].text == "体测" && after.size() == 1 &&
+           after[0].text == before[0].text && head && full_pick > head &&
+           prop("nova_focus_alts").find("0:4:提测\n") != std::string::npos,
+           dump(after) + " head=" + std::to_string(head) + " full=" + std::to_string(full_pick));
+  }
+  if (full_pick) {
+    api->process_key(sid, '0' + full_pick, 0);
+    RIME_STRUCT(RimeCommit, cm);
+    std::string picked;
+    if (api->get_commit(sid, &cm)) {
+      if (cm.text) picked = cm.text;
+      api->free_commit(&cm);
+    }
+    expect("tice_commit", picked == "提测", picked);
+  }
+
   // 找一句第一块有整块备选的（如「水平」->「水瓶」），归档这类块只有单字备选
   std::vector<Block> t0; int pick = 0;
   for (const char* in : {"uvpyhfhkuvpy", "uvpyhfhk", "jxjrhfhkdeuixn", "vsgorfdehvjxbu", "gvdhannqfhzl"}) {
