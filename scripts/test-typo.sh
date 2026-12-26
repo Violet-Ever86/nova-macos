@@ -75,6 +75,15 @@ int main(int, char** v) {
          {"zhegewentihenjiandan", "这个问题很简单"}, {"wm", "我们"}, {"zgr", "中国人"}}) {
     use("quanpin"); type(in); check(top() == want, "全拼 " + in, top());
   }
+  // 使用引导 #51：全拼自动纠正后直接空格，双拼选第一条纠错备选再空格。
+  for (const char* layout : {"quanpin", "zrm", "flypy", "mspy", "sogou"}) {
+    use(layout);
+    const bool qp = string(layout) == "quanpin";
+    type(qp ? "jintaintianqihenhao" : string(layout) == "flypy" ? "jbtmtmqjhfhc" : "jntmtmqjhfhk");
+    if (!qp) key('1');
+    key(' ');
+    check(committed == "今天天气很好", string(layout) + " 纠错引导上屏", committed);
+  }
   // 句末只是英文词头、又能纠成常用音节：中文第 1，带英文的写法第 2；整个英文词不变。
   for (auto& [in, want] : std::map<string, std::pair<string, string>>{{"henhoo", {"很好", "很hoo"}}, {"henhoa", {"很好", "很hoa"}}}) {
     use("quanpin"); type(in); RIME_STRUCT(RimeContext, c); string second;

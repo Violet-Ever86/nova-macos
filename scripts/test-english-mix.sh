@@ -73,7 +73,9 @@ int main(int, char** v) {
   auto second = [] { RIME_STRUCT(RimeContext, c); string r;
     if (api->get_context(sid, &c)) { if (c.menu.num_candidates > 1) r = c.menu.candidates[1].text; api->free_context(&c); } return r; };
   struct Case { const char *layout, *in, *want; };
-  for (auto& c : {Case{"flypy", "woysgithub", "我用github"}, Case{"flypy", "woyspython", "我用python"}, Case{"zrm", "woysgithub", "我用github"},
+  for (auto& c : {Case{"quanpin", "ba'nova", "把nova"}, Case{"quanpin", "ba'novafangdaozhongjian", "把nova放到中间"},
+         Case{"quanpin", "zhege'novahaoyong", "这个nova好用"}, Case{"quanpin", "xi'an", "西安"},
+         Case{"flypy", "woysgithub", "我用github"}, Case{"flypy", "woyspython", "我用python"}, Case{"zrm", "woysgithub", "我用github"},
          Case{"flypy", "vegeapihfhc", "这个api很好"}, Case{"flypy", "fageemailgwwo", "发个email给我"}, Case{"zrm", "githubhfhk", "github很好"},
          Case{"flypy", "github", "github"}, Case{"quanpin", "fageemailgeiwo", "发个email给我"}}) {
     use(c.layout); type(c.in); check(top() == c.want, string(c.layout) + " " + c.in, top());
