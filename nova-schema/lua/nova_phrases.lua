@@ -153,7 +153,7 @@ local function load_plugin_phrases(env)
 end
 
 -- 支持动态模板占位符（供用户自定义短语和 phrase 插件自定义日期/时间/星期格式）：
--- {{date}} (YYYY-MM-DD), {{date_cn}} (YYYY年M月D日), {{time}} (HH:MM), {{time_sec}} (HH:MM:SS),
+-- {{date}} (YYYY-MM-DD), {{date_cn}} (YYYY年M月D日), {{time}} (HH:MM), {{time_sec}} (HH:MM:SS), {{time_compact}} (HHMMSS),
 -- {{weekday}} (星期X), {{year}}, {{month}}, {{day}}, {{timestamp}},
 -- {{date_slash}} (YYYY/MM/DD), {{date_compact}} (YYYYMMDD), {{date_md_cn}} (M月D日),
 -- {{date_zh}} (二〇二六年十二月九日), {{time_cn}} (H点MM分), {{weekday_short}} (周X)。
@@ -167,6 +167,7 @@ local function expand_template(text, now)
         date_cn = string.format("%d年%d月%d日", t.year, t.month, t.day),
         time = string.format("%02d:%02d", t.hour, t.min),
         time_sec = string.format("%02d:%02d:%02d", t.hour, t.min, t.sec),
+        time_compact = string.format("%02d%02d%02d", t.hour, t.min, t.sec),
         weekday = "星期" .. w,
         year = string.format("%04d", t.year),
         month = string.format("%02d", t.month),

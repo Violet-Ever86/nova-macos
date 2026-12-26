@@ -191,7 +191,7 @@ do
     local lead_setting = '  lead: {type: select, label: "前导键", options: "o:o 键|slash:/ 键", default: "o"}\n'
     write_file(dt .. "manifest.yaml", "id: datetime\ntype: punct\nsettings:\n" .. lead_setting)
     write_file(sym .. "manifest.yaml", "id: symbols\ntype: punct\nsettings:\n" .. lead_setting)
-    write_file(dt .. "symbols.yaml", "'/rq': [\"{{date}}\", \"{{date_slash}}\", \"{{date_compact}}\", \"{{date_md_cn}}\", \"{{date_zh}}\"]\n'/sj': [\"{{time_cn}}\", \"{{weekday_short}}\"]\n")
+    write_file(dt .. "symbols.yaml", "'/rq': [\"{{date}}\", \"{{date_slash}}\", \"{{date_compact}}\", \"{{date_md_cn}}\", \"{{date_zh}}\"]\n'/sj': [\"{{time_cn}}\", \"{{weekday_short}}\"]\n'/tt': [\"{{date_compact}}{{time_compact}}\", \"{{date}} {{time_sec}}\"]\n")
     write_file(sym .. "symbols.yaml", "'/rq': [\"㏠\"]\n'/shrug': ['¯\\_(ツ)_/¯']\n'/q': [\"a\\\"b\"]\n")
     context.options.english = false
     -- 加载顺序故意把静态符号放前面：带模板的日期仍排在前。
@@ -205,6 +205,10 @@ do
     assert(rq[6] == "㏠", "static symbol after templates")
     local sj = query("osj")
     assert(sj[1]:match("^%d+点%d%d分$") and sj[2]:match("^周...$"), "time_cn / weekday_short")
+    -- 同一批候选用同一时刻：紧凑写法就是 "日期 时分秒" 去掉分隔符。
+    local tt = query("ott")
+    assert(#tt == 2 and tt[1]:match("^%d+$") and #tt[1] == 14, "date_compact + time_compact: " .. table.concat(tt, ","))
+    assert(tt[1] == (tt[2]:gsub("%D", "")), "time_compact matches time_sec: " .. table.concat(tt, ","))
     assert_list(query("oshrug"), { "¯\\_(ツ)_/¯" }, "backslash kept once in single quotes")
     assert_list(query("oq"), { "a\\\"b" }, "escaped quote inside double quotes keeps the item whole")
     assert(phrases.is_symbol_code(context, "orq") and not phrases.is_symbol_code(context, "oxx"), "is_symbol_code o lead")

@@ -326,7 +326,7 @@ aaaa	工
   - 出的时候排在拼音整句前面，按这个顺序：用户自己的 `nova_phrases.txt`、短语插件（多个插件按列表顺序，插件内按文件顺序）、符号插件。同样的文字只出一次。
   - 短语和符号插件里可以写模板占位符，出候选时替换，可以拼着写（`{{date}} {{time}}`）：
     - `{{date}}`（YYYY-MM-DD）、`{{date_cn}}`（YYYY年M月D日）
-    - `{{time}}`（HH:MM）、`{{time_sec}}`（HH:MM:SS）
+    - `{{time}}`（HH:MM）、`{{time_sec}}`（HH:MM:SS）、`{{time_compact}}`（HHMMSS，1.0.6.3-beta.14 之后的版本才有）
     - `{{weekday}}`（星期X）、`{{year}}`、`{{month}}`、`{{day}}`
     - `{{timestamp}}`（Unix 秒）
     - `{{date_slash}}`（YYYY/MM/DD）、`{{date_compact}}`（YYYYMMDD）、`{{date_md_cn}}`（M月D日）、`{{date_zh}}`（二〇二六年十二月九日）
