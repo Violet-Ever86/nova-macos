@@ -11,7 +11,7 @@ for f in model.int8.onnx tokens.txt silero_vad.onnx punct-ct.slim.onnx route12.j
   [ -f "$SRC/$f" ] || { echo "缺少模型文件：$SRC/$f" >&2; exit 1; }
 done
 
-mkdir -p "$DST/x"
+mkdir -p "$DST"
 cp "$SRC"/{model.int8.onnx,tokens.txt,silero_vad.onnx,punct-ct.slim.onnx,route12.json,near.json} "$DST/"
-cp "$SRC/x"/{encoder-480ms.int8.onnx,decoder-480ms.onnx,joiner-480ms.onnx,cjk.txt} "$DST/x/"
+cp "$SRC/x"/{encoder-480ms.int8.onnx,decoder-480ms.onnx,joiner-480ms.onnx,cjk.txt} "$DST/"
 echo "已就绪语音模型包：$DST（$(du -sh "$DST" | cut -f1)）"

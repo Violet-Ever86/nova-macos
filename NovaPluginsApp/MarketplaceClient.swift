@@ -426,7 +426,7 @@ final class MarketplaceClient {
       throw MarketplaceError.sha256Mismatch(expected: "<empty>", actual: "<unverified>")
     }
 
-    let maxBytes = (entry.type == "model") ? Self.maxModelBytes : Self.maxPluginBytes
+    let maxBytes = (entry.type == "model" || entry.type == "voice") ? Self.maxModelBytes : Self.maxPluginBytes
     if entry.sizeBytes > maxBytes {
       throw MarketplaceError.downloadFailed("插件包体积超过安全上限")
     }

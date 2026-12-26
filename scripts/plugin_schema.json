@@ -168,6 +168,11 @@
       "required_file": null,
       "extra_manifest_keys": ["families"],
       "context_property": null
+    },
+    "voice": {
+      "required_file": "model.int8.onnx",
+      "extra_manifest_keys": [],
+      "context_property": null
     }
   }
 }

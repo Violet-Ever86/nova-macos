@@ -165,7 +165,8 @@ int main(int argc, char **argv) {
     const bool has_large = fs::is_regular_file(lm_large);
     SileroVAD vad(env, join_m("silero_vad.onnx"));
     SenseVoice sv(env, join_m("model.int8.onnx"), join_m("tokens.txt"), 2);
-    NativeXASR xasr(env, join_m("x"), 4);
+    std::string x_root = fs::is_directory(join_m("x")) ? join_m("x") : models_dir;
+    NativeXASR xasr(env, x_root, 4);
     LMScorer scorer(ggml_backends, lm_large, lm_ultra);
     NativePolish polisher(env, join_m("punct-ct.slim.onnx"));
     PinyinTable pinyin;

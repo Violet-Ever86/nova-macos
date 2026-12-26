@@ -254,7 +254,7 @@ struct NovaBaseChars {
 struct NovaPluginCheck {
   static let idPattern = try! NSRegularExpression(pattern: "^[a-z0-9_-]{1,64}$")
   static let filePattern = try! NSRegularExpression(pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-  static let types = ["shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model", "punct", "font"]
+  static let types = ["shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model", "punct", "font", "voice"]
   static let required = ["id", "type", "name", "version", "author", "license", "files"]
   static let needs = [
     "shuangpin": "keys.tsv",
@@ -268,6 +268,7 @@ struct NovaPluginCheck {
     "algebra": "rules.tsv",
     "model": "model.gguf",
     "punct": "symbols.yaml",
+    "voice": "model.int8.onnx",
   ]
   static let commonManifestKeys: Set<String> = [
     "id", "type", "name", "version", "author", "license", "files",
@@ -286,6 +287,7 @@ struct NovaPluginCheck {
     "model": ["arch", "role", "tokenizer", "context", "tau", "repick_tau", "reranker_weight", "eval", "charmap", "rare"],
     "punct": [],
     "font": ["families"],
+    "voice": [],
   ]
   static let allowedCapabilities: Set<String> = ["candidate_annotation", "clear_composition", "override_empty_tree", "navigation", "capture_keys", "toggle_mode", "transform_text"]
   static let allowedHookPoints: Set<String> = [
@@ -369,6 +371,7 @@ struct NovaPluginCheck {
   /// 只有模型插件可以带这些扩展名。
   static let modelOnlyExtensions: Set<String> = ["gguf", "json"]
   static let fontOnlyExtensions: Set<String> = ["ttf", "otf", "ttc"]
+  static let voiceOnlyExtensions: Set<String> = ["onnx"]
   /// 可选 README.md 上限：256 KB。
   static let readmeMaxBytes = 256 * 1024
   /// 默认版本号（与 novaplugin.py 的 NOVA_VERSION、NovaPlugins.h 的 kNovaVersion 保持一致）。
@@ -472,7 +475,7 @@ struct NovaPluginCheck {
     if let folderName, !id.isEmpty, folderName != id { errors.append("文件夹名 \(folderName) 和 id \(id) 不一致") }
     let type = m["type"] ?? ""
     if !Self.types.contains(type) {
-      errors.append("type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model | punct | font")
+      errors.append("type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model | punct | font | voice")
     } else {
       let allowedKeys = Self.commonManifestKeys.union(Self.typeManifestKeys[type] ?? [])
       for k in m.keys where !allowedKeys.contains(k) && (m.scalars[k] != nil || m.lists[k] != nil || m.maps[k] != nil) {
@@ -567,6 +570,7 @@ struct NovaPluginCheck {
         else if type == "algebra" { checkAlgebra(data) }
         else if type == "model" { checkModel(data) }
         else if type == "punct" { checkPunct(data) }
+        else if type == "voice" { checkVoice(files) }
       } else {
         errors.append("\(type) 插件要有 \(need)")
       }
@@ -586,10 +590,12 @@ struct NovaPluginCheck {
       let ext = (name as NSString).pathExtension.lowercased()
       if Self.forbidden.contains(ext) && !(type == "hook" && name == "hook.lua") {
         errors.append("\(name)：插件只能带数据，不能带脚本或可执行文件")
-      } else if Self.modelOnlyExtensions.contains(ext) && type != "model" {
+      } else if Self.modelOnlyExtensions.contains(ext) && !(type == "model" || (type == "voice" && ext == "json")) {
         errors.append("\(name)：只有模型插件可以带 .\(ext) 文件")
       } else if Self.fontOnlyExtensions.contains(ext) && type != "font" {
         errors.append("\(name)：只有字体插件可以带 .\(ext) 文件")
+      } else if Self.voiceOnlyExtensions.contains(ext) && type != "voice" {
+        errors.append("\(name)：只有语音模型插件可以带 .\(ext) 文件")
       } else if let hash = listed[name] {
         if hash.lowercased() != Self.sha256(data) { errors.append("\(name) 的 SHA-256 和 manifest 不符") }
       } else {
@@ -1186,6 +1192,22 @@ struct NovaPluginCheck {
     }
   }
 
+  private mutating func checkVoice(_ files: [String: Data]) {
+    for name in files.keys.sorted() {
+      let data = files[name]!
+      let ext = (name as NSString).pathExtension.lowercased()
+      if Self.voiceOnlyExtensions.contains(ext) {
+        if data.isEmpty {
+          errors.append("\(name) 为空")
+        }
+      } else if ext == "txt" || ext == "json" || name == "README.md" || name == "LICENSE" || name == "LICENSE.txt" {
+        continue
+      } else {
+        errors.append("\(name)：voice 插件只能包含语音模型及词表文件（.onnx / .txt / .json）、README.md 或 LICENSE")
+      }
+    }
+  }
+
   private mutating func checkPunct(_ data: Data) {
     let before = errors.count
     let lines = Self.lines(data, "symbols.yaml", &errors)
@@ -1744,6 +1766,7 @@ struct NovaPlugin: Identifiable, Hashable {
     case "model": return "语言模型"
     case "punct": return "符号标点"
     case "font": return "扩展字体"
+    case "voice": return "语音模型"
     default: return type
     }
   }

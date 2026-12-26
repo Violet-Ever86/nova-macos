@@ -32,7 +32,8 @@ final class PluginsCenterViewController: NSViewController,
     ("语言模型", "model"),
     ("外观主题", "theme"),
     ("符号标点", "punct"),
-    ("扩展字体", "font")
+    ("扩展字体", "font"),
+    ("语音模型", "voice")
   ]
 
   private static let groupOrder: [(title: String, type: String)] = Array(categories.dropFirst())
