@@ -58,6 +58,7 @@ struct GuideStep: Codable, Identifiable {
   var title: String
   var body: [String]
   var example: Example?
+  var quanpinExample: Example?
   var legend: [LegendItem]?
   var tasks: [GuideTask]?
   var actions: [Action]?
@@ -85,6 +86,7 @@ struct GuideStep: Codable, Identifiable {
 struct GuideTask: Codable, Identifiable {
   var id: String
   var text: String
+  var quanpinText: String?
   var hint: String?
   /// 只有这个开关开着时才要求做（比如 english：中英混输）。关着时显示 disabledHint，不算进完成条件。
   var requiresOption: String?
@@ -280,6 +282,15 @@ struct GuideText {
   let aux: GuideAux
   let hotkeys: [String: String]
   let layoutName: String
+
+  // 全拼有时已经自动纠正，不能像双拼那样继续按数字换词。
+  func example(for step: GuideStep) -> GuideStep.Example? {
+    keys.table == nil ? step.quanpinExample ?? step.example : step.example
+  }
+
+  func instruction(for task: GuideTask) -> String {
+    keys.table == nil ? task.quanpinText ?? task.text : task.text
+  }
 
   /// 按 Nova 传来的设置：当前打法的码表、辅助码表、快捷键。码表读不了时按全拼显示。
   static func make(_ doc: GuideDoc, _ context: GuideContext) -> GuideText {

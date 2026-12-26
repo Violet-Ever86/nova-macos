@@ -378,7 +378,7 @@ private struct StepView: View {
           }
           if step.kind == "layout" { LayoutPicker(model: model) }
           if let legend = step.legend { Legend(items: legend) }
-          if let example = step.example { ExampleCard(model: model, example: example) }
+          if let example = model.text.example(for: step) { ExampleCard(model: model, example: example) }
           if let tasks = step.tasks, !tasks.isEmpty { TaskList(model: model, step: step, tasks: tasks) }
           if let actions = step.actions, !actions.isEmpty { ActionRow(model: model, actions: actions) }
         }
@@ -531,7 +531,7 @@ private struct TaskList: View {
             .font(.system(size: 16))
             .frame(width: 18)
           VStack(alignment: .leading, spacing: 3) {
-            RichText(segments: model.expand(task.text))
+            RichText(segments: model.expand(model.text.instruction(for: task)))
               .opacity(model.applies(task) ? 1 : 0.45)
               .fixedSize(horizontal: false, vertical: true)
             if !model.applies(task), let hint = task.disabledHint {

@@ -70,11 +70,11 @@ for step in doc.steps {
     }
   }
 }
-equal(typos.sorted(), ["hen*j", "qi*o"], "文案里打错的例子")
+equal(typos.sorted(), ["hen*j", "qi*j"], "文案里打错的例子")
 for id in shuangpin {
   let codes = Set((try! String(contentsOf: plugins.appendingPathComponent("\(id)/keys.tsv"), encoding: .utf8))
     .split(whereSeparator: \.isNewline).compactMap { $0.split(separator: "\t").first.map(String.init) })
-  for typo in typos where typo == "qi*o" {
+  for typo in typos where typo == "qi*j" {
     let pair = layoutKeys(id).keys(typo)!
     expect(!codes.contains(pair), "\(id)：\(typo) 打成 \(pair)，正好是别的音节，不会标橙")
   }
@@ -93,6 +93,20 @@ func text(_ layout: String, hotkeys: [String: String] = defaults, aux: GuideAux?
 }
 
 let zrm = text("zrm")
+let colors = doc.steps.first { $0.id == "colors" }!
+let fix = colors.tasks!.first { $0.id == "fix" }!
+for id in ["quanpin", "zrm", "flypy", "mspy", "sogou"] {
+  let guide = text(id)
+  let example = guide.example(for: colors)!
+  let input = guide.plain(example.keys)
+  let instruction = guide.plain(guide.instruction(for: fix))
+  expect(instruction.contains(input), "\(id)：练习与示例按键一致")
+  equal(example.then, id == "quanpin" ? ["{key:space}"] : ["1", "{key:space}"], "\(id)：纠错后的操作")
+  equal(input, id == "quanpin" ? "jintaintianqihenhao" : id == "flypy" ? "jbtmtmqjhfhc" : "jntmtmqjhfhk", "\(id)：纠错样例")
+  if id == "quanpin" {
+    expect(!instruction.contains("按 1") && !instruction.contains("橙色"), "全拼自动纠错不要求选词")
+  }
+}
 equal(zrm.expand("打 {keys:jin tian tian qi hen hao}（今天天气很好），然后按 {key:space}。"),
       [.text("打 "), .key("jntmtmqihfhk"), .text("（今天天气很好），然后按 "), .key("空格"), .text("。")], "展开 keys 和 key")
 equal(zrm.expand("{keys:shi}{aux:诗}"), [.key("uiYS")], "相邻键帽并成一个")
