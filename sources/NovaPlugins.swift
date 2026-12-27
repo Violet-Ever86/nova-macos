@@ -254,11 +254,12 @@ struct NovaBaseChars {
 struct NovaPluginCheck {
   static let idPattern = try! NSRegularExpression(pattern: "^[a-z0-9_-]{1,64}$")
   static let filePattern = try! NSRegularExpression(pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-  static let types = ["shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model", "punct", "font", "voice"]
+  static let types = ["shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model", "punct", "font", "voice", "phonoshape"]
   static let required = ["id", "type", "name", "version", "author", "license", "files"]
   static let needs = [
     "shuangpin": "keys.tsv",
     "aux": "codes.tsv",
+    "phonoshape": "phonoshape.tsv",
     "table": "table.tsv",
     "dict": "words.tsv",
     "theme": "theme.yaml",
@@ -277,6 +278,7 @@ struct NovaPluginCheck {
   static let typeManifestKeys: [String: Set<String>] = [
     "shuangpin": ["semicolon", "keymap", "unreachable"],
     "aux": ["label"],
+    "phonoshape": [],
     "table": ["max_code_len", "alphabet", "delimiter"],
     "dict": ["lang"],
     "theme": ["appearance"],
@@ -475,7 +477,7 @@ struct NovaPluginCheck {
     if let folderName, !id.isEmpty, folderName != id { errors.append("文件夹名 \(folderName) 和 id \(id) 不一致") }
     let type = m["type"] ?? ""
     if !Self.types.contains(type) {
-      errors.append("type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model | punct | font | voice")
+      errors.append("type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model | punct | font | voice | phonoshape")
     } else {
       let allowedKeys = Self.commonManifestKeys.union(Self.typeManifestKeys[type] ?? [])
       for k in m.keys where !allowedKeys.contains(k) && (m.scalars[k] != nil || m.lists[k] != nil || m.maps[k] != nil) {
@@ -561,6 +563,13 @@ struct NovaPluginCheck {
       if let data = files[need] {
         if type == "shuangpin" { checkShuangpin(data, syllables) }
         else if type == "aux" { checkAux(data, base) }
+        else if type == "phonoshape" {
+          if id != "smart-phonoshape" || m.keys.contains("settings")
+              || !files.keys.allSatisfy({ $0 == need || $0 == "README.md" })
+              || data != Data("sp\tzrm\tflypy\tmspy\tsogou\naux\tzrm\tflypy\tmoqi\ndefault\tzrm\tzrm\n".utf8) {
+            errors.append("智能音形声明不符合 V1 规范")
+          }
+        }
         else if type == "table" { checkTable(data) }
         else if type == "dict" { checkDict(data, syllables) }
         else if type == "theme" { checkTheme(data, files) }
@@ -1756,6 +1765,7 @@ struct NovaPlugin: Identifiable, Hashable {
     switch type {
     case "shuangpin": return "双拼方案"
     case "aux": return "辅助码"
+    case "phonoshape": return "智能音形"
     case "table": return "码表方案"
     case "dict": return "词库"
     case "theme": return "外观主题"

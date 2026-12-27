@@ -55,6 +55,7 @@ local function func(key, env)
     if key:release() or key:ctrl() or key:alt() or key:super() then return 2 end
     local ctx = env.engine.context
     local prefix = ctx:get_property(PROPERTY)
+    if ctx:get_property("nova_layout_type") == "phonoshape" then return 2 end
     local enabled = hotkeys.pending_punctuation(ctx)
     if not enabled and prefix == "" then return 2 end
     if ctx:get_option("ascii_mode") then return 2 end

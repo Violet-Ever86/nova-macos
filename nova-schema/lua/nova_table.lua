@@ -439,6 +439,7 @@ end
 -- 唯一的 Lua segmentor，放这里不用改方案的 segmentors。
 function M.seg(segmentation, env)
     local ctx = env.engine.context
+    if ctx:get_property("nova_layout_type") == "phonoshape" then return require("nova_phonoshape").seg(segmentation) end
     local st = state_for(ctx)
     if not st then return require("nova_raw_keys").seg(segmentation, env) end
     local input = segmentation.input
@@ -468,6 +469,7 @@ end
 function M.keys(key, env)
     if key:release() or key:super() then return 2 end
     local ctx = env.engine.context
+    if ctx:get_property("nova_layout_type") == "phonoshape" then return require("nova_phonoshape").keys(key, ctx) end
     local st = state_for(ctx)
     if not st then return 2 end
 
@@ -750,7 +752,9 @@ end
 
 function M.init(env)
     env.update = env.engine.context.update_notifier:connect(function(ctx)
-        if not ctx:is_composing() and ctx:get_property("nova_layout_type") == "table" then
+        if not ctx:is_composing() and ctx:get_property("nova_layout_type") == "phonoshape" then
+            require("nova_phonoshape").clear(ctx)
+        elseif not ctx:is_composing() and ctx:get_property("nova_layout_type") == "table" then
             clear_state(ctx)
         end
     end)
@@ -762,6 +766,7 @@ end
 
 -- Translator: 切块 + 词频/字对 beam 搜索，写 nova_tree 与候选词块表给 nova_lm_filter 重排。
 function M.func(input, seg, env)
+    if seg:has_tag("nova_ps") then return require("nova_phonoshape").translate(input, seg, env) end
     if not seg:has_tag("nova_table") then return end
     local ctx = env.engine.context
     local st = state_for(ctx)

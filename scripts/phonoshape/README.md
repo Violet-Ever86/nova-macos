@@ -1,0 +1,124 @@
+# 智能音形开发版
+
+这些工具从 nova-macos 根目录运行。只需本地构建，不需要安装输入法，也不接触系统输入源。默认使用 build-release/Build/Products/Release/Squirrel.app；其他构建可通过环境变量 NOVA_APP 指定绝对路径。回放需要 Xcode 命令行工具、Lua 5.3+ 和 Python 3.10+。测试使用临时用户目录，退出时清理。开发回放默认读当前源码中的 Lua 和 schema。设置 NOVA_PS_BUNDLED=1 改读开发版内的副本。两种方式均不代表已验证系统输入源的事件路由。
+
+## 试打
+
+try.py 和扩展试打在未设置 NOVA_APP 时优先使用 .scratch/phonoshape-v5/Build/Products/Release/Squirrel.app，缺失时依次回退到同结构的 phonoshape-v4、phonoshape-v3、phonoshape-v2、phonoshape-dev。自动选择时使用包内 Lua，避免错配旧版模型插件。切到英文键盘，在终端执行：
+
+    python3 scripts/phonoshape/try.py
+    python3 scripts/phonoshape/try.py --context 写了一首
+    python3 scripts/phonoshape/try.py --sp flypy --aux moqi
+
+默认自然码双拼配自然码辅助码。试打 uiys，接着按 /，再输入 ciys/，最后按空格。试打工具显示原始按键、首选和编号备选。Tab 聚焦，Esc 清空或退出焦点，Ctrl+C 退出。确认仅在终端显示，不学习，也不会把文字写入其他应用。不要把敏感文本作为命令行上文。
+
+插件中心试用需要支持 phonoshape 的宿主。离线包的使用说明见 nova-plugins/examples/smart-phonoshape/README.md。旧版不支持本类型，不要绕过校验复制文件。
+
+### V5 性能对照版
+
+默认试打仍选择 V5。仅比较性能时，使用同一份 V5 的宿主、模型、词库和离线包。对照版在音形段不再创建普通整句、英文和单字组词三个仅转发候选的过滤协程；英文词库仍同步，切换方案后若有旧的全拼切分记录仍由原入口清理。不改打分、模型缓存或全局垃圾回收策略。
+
+本地已准备性能版时，可在 nova-macos 目录临时指定副本，不修改默认输入法：
+
+    NOVA_APP="$PWD/.scratch/phonoshape-v5-perf/Build/Products/Release/Squirrel.app" NOVA_PS_BUNDLED=1 python3 -B scripts/phonoshape/try.py
+
+用下方生成的语料和各自的 NOVA_APP（同时设置 NOVA_PS_BUNDLED=1）分开回放。每次换一个输出目录，按基线、性能版、性能版、基线的顺序串行运行。合并分位数时用每键原始耗时，不取各轮分位数的平均。
+
+    NOVA_PS_PERF=1 python3 -B scripts/phonoshape/benchmark.py "$out/corpus" "$out/continuous" --split eval2 --stride 4 --mixed-only
+    python3 -B scripts/phonoshape/benchmark.py "$out/corpus" "$out/confirm" --split eval2 --stride 16 --mixed-space
+
+第一项不按空格，统计末键首选和连续键延迟。第二项关闭学习，每句按空格，统计实际提交；字母键和空格键分开计时，空格单列在 random-space 的 space 下。两者不合并。性能改动必须另跑同句试打，并用 compare-prefix.py 的 --strict 核对所有模式的逐键状态，而不只是整句命中率。
+
+### V5 行为
+
+- 连续混输时，若只多出一个未完成键，保留上一键选出的文字，编码区仍显示新键。若新切分借用了上一音节的辅助码，且词典证据明显变弱，允许上一首选参与这一键的比较。下一键重新消歧，不锁字；显式辅助码和词块选择仍优先。
+- 候选生成完毕后仅向面板传递文字，暂停翻页不再保留每次计算的切分图。只复用被淘汰且尚未被其他路径引用的临时节点，不改变宿主的垃圾回收策略。
+- 生成下方语料后，可单独复测随机混输。延迟只覆盖引擎处理按键，不含系统事件和绘制。独立 Lua 脚本报告每键分配量，不是宿主常驻内存；比较两个版本时保持输入相同，并用 cmp 核对两份路径输出。
+
+      NOVA_PS_PERF=1 python3 -B scripts/phonoshape/benchmark.py "$out/corpus" "$out/mixed" --split eval2 --stride 4 --mixed-only
+      awk 'NR%10==1 && NR<=500' "$out/corpus/zrm-zrm-random.in" | lua scripts/phonoshape/beam-trial.lua "$NOVA_APP/Contents/SharedSupport" > "$out/paths.txt"
+
+### V4 行为
+
+- 混输时，新输入的完整音节通常优先于旧首选。若旧首选与词典最优路径一致、以多字词结束，且新切分的词典分数明显更低，才允许旧词与新两键音节竞争。前后带有相同位数辅助码的歧义切分仍交给模型比较。自然码双拼配自然码辅助码试打 ybvduilmzihrwbzj，再退格重输 j，检查「又是连环赞」能否稳定上屏。
+- 只有完整输入恰好对应一个随包名称时才追加整词证据。句中片段不追加，显式辅助码照常筛字。自然码输入 moqima，上文「我正在使用」与「我们俩配合得」应分别出现「墨奇码」和「默契吗」。
+- V3 的按需索引、个人偏好隔离及试打方式不变。回看旧版请同时指定 NOVA_APP 和 NOVA_PS_BUNDLED=1。
+
+### V3 行为
+
+- 第一次按键不再为每条索引记录创建对象。音形解码器按需查词，普通双拼继续使用自己的词库与状态。
+- 构建时，index.py 的 --metadata . 选项从产品标题和内置方案名称生成 nova_aux/phonoshape.names。仅有完整读音的名称参与音形排序，不强制置顶。缺此文件仍可使用基础词典。
+- 连续混输时，若下一键改变末尾切分，保留上一条已完成的读音和辅助码路径参与比较。要明确筛字仍用 /。若末尾已组成词典多字词，不用这条待定路径与它竞争。显式边界、锁定和用户已选词块优先。
+
+### V2 行为（保留）
+
+- 输入 nih 时，编码区仍保留 h，但可保持前缀「你」。继续到 nihk 出「你好」。此时若直接按空格，会提交面板所示内容，不把待定键写入学习记录。需要明确按单辅筛选时可加 /。强单辅仍可直接胜出，如自然码 vfj。
+- / 优先确认当前可见末字的合法辅助码范围，不锁汉字。若末字是纯音，优先尝试不跨越已有边界的解，再以双辅优先。自然码 qybawfjmfaa/gzwo 可连续输入「请把文件发给我」。退格删掉斜线即解除该处约束。
+- 内置逐字模型为混输路径按读音和形码筛选候选。纯音与混输使用各自的前缀缓存。模型未就绪或不支持逐字提议时，保留词典路径；通用 BPE 模型仍可终排。
+- 只在确认时更新独立选择文件。手动选字比默认确认权重高，默认确认达到上限后不再累积。改用旧开发版时显式指定旧 NOVA_APP 和 NOVA_PS_BUNDLED=1。
+
+## 验证
+
+    export NOVA_APP="$PWD/.scratch/phonoshape-v5/Build/Products/Release/Squirrel.app"
+    out=$(mktemp -d)
+    lua scripts/test-phonoshape.lua
+    python3 -B scripts/phonoshape/test_index.py
+    python3 -B scripts/phonoshape/test_long_mixed.py
+    python3 -B scripts/phonoshape/test_benchmark.py
+    lua scripts/phonoshape/graph.lua "$NOVA_APP/Contents/SharedSupport"
+    export NOVA_PS_BUNDLED=1
+    python3 -B scripts/phonoshape/check.py "$out"
+    python3 -B scripts/phonoshape/test-isolation.py --stress
+    python3 -B scripts/phonoshape/corpus.py "$out/corpus" --plugins "$NOVA_APP/Contents/SharedSupport/plugins" --matrix
+    python3 -B scripts/phonoshape/benchmark.py "$out/corpus" "$out/control" --split eval2 --stride 3 --pair-only
+    NOVA_PS_PERF=1 python3 -B scripts/phonoshape/benchmark.py "$out/corpus" "$out/bench" --split eval3 --stride 3
+
+graph.lua 按四张双拼键表枚举音节，取首选字的第一组双辅，检查单辅加斜线、双辅加斜线、大写、反引号四条路径上的全部返回候选。每隔二十个音节检查连续强制消歧前缀的逐键输入和删除，对照无缓存的全量重算。此项不加载语言模型。check.py 走真实 librime 和主模型，检查候选、上屏、退格撤销和学习文件，并输出 matrix.xml 与可复用的 matrix.in、matrix.out。
+
+评测输入由相邻 nova-eval 仓库生成。上文中的引号为原文，不按 CSV 引号解析。旧输入流若与语料 ID、上文或组合不符，须重新生成。随机混输固定以语料 id 为种子；调试用 eval0，纯拼对照用 eval2，五组对照用 eval3，评测分片每三句取一条。去掉 --stride 可测完整分片；--split all 包含调试样本，不能作为盲测。--layout 与 --shape 选择一种组合。必须串行跑，避免同时使用主模型的其他任务干扰。计时包含每次 process_key，不含进程启动、菜单读取和结果写盘。结束后保留所需报告并清理临时输出。
+
+benchmark.py 在临时输出目录保留 report.json 和纯双拼的 0.trace。后者只在评测程序中产生，按数字语料 ID 保存末键的读音、模型提议、选择编号、词尾和各候选；不记录前文。proposed 是收到等长读音模型提议的句数；missing_top 是其中模型首提议在合并后消失的句数（不要求排第一）；in_candidates 是目标句在最多 8 条终选之内的句数。报告另列 P99、峰值和超过 50 毫秒的按键总数。计时不删除离群值。
+
+test-isolation.py 使用临时生成的高频普通拼音记忆，对照其有无时音形的首选和整棵词块树；--stress 用一批不同读音、相同上文的句子填满逐字模型前缀树，要求至少发生一次重试且不丢模型首提议。该压力测试使用内置 Nova-1，模型或缓存容量变化时需重新核实覆盖。
+
+NOVA_PS_PERF=1 时，评测进程为超过 50 ms 的按键在各组日志输出 slow_key、样本编号、键序、墙钟微秒、进程 CPU 微秒。多线程进程的 CPU 时间可高于墙钟时间。ps_tree_retries 只统计音形提议阶段的容量重试，不统计终排重建。两项诊断都只在评测中主动启用。
+
+离线包校验脚本 verify-package.sh 接收归档路径、预先核对的整包 SHA-256。只解压通过哈希与格式校验的归档，使用当前双端校验器及旧版校验器。Windows 回放还需要在专用测试机编译本次的 rime.dll 和前端。源码资料中的 README.txt 说明了构建与对拍方法。
+
+## 首键延迟对比
+
+用 python3 -B scripts/phonoshape/first-key.py "$before_app" "$after_app" "$out/cold" 比较两份已构建的 app。默认做六对独立进程回放，轮流交换先后顺序。first.json 保留每次首次输入 n 的 process_key 毫秒数和中位数；不含进程启动、界面绘制，文件系统缓存可能已预热。两版都使用包内资源。该指标不替代 benchmark.py 的连续按键 P95。
+
+## 扩展逐键试打
+
+从 nova-macos 根目录运行。以下脚本默认读取上面的 .scratch 开发构建，始终使用包内 Lua、键表和模型。每个命令单独执行，输出目录沿用上面的临时目录。需要相邻的 nova-eval 仓库。
+
+    python3 -B scripts/phonoshape/terminal-trial.py "$out/tty"
+    python3 -B scripts/phonoshape/interaction-trial.py "$out/edit"
+    python3 -B scripts/phonoshape/collision-trial.py "$out/hard"
+    python3 -B scripts/phonoshape/position-trial.py "$out/pos"
+    python3 -B scripts/phonoshape/position-trial.py --separated "$out/sep"
+    python3 -B scripts/phonoshape/long-trial.py "$out/long"
+    python3 -B scripts/phonoshape/long-mixed.py "$out/long-mixed"
+    python3 -B scripts/phonoshape/trial.py "$out/field"
+    python3 -B scripts/phonoshape/audit-trial.py "$out/field"
+    python3 -B scripts/phonoshape/trial.py --coverage "$out/coverage"
+
+- terminal-trial 通过伪终端驱动 try.py，每组连续输入，按键、首选与实际提交保存在 terminal.jsonl。记录文本命中率，不以进程退出码代表文字全部命中。
+- interaction-trial 检查编号、聚焦、局部编辑、退格重打、标点、网址、上下文和专名。collision-trial 从包内词典选取每组 64 个可切为双音节或单字双辅的重码，检查显式消歧、边界与恢复。附带的上下文对照只断言提交行为，不把专名首选算作硬约束。两者输出 JUnit XML 与逐键 JSONL，断言不符时退出码为 1。
+- position-trial 逐字移动唯一加辅的位置，对照单辅、双辅、是否加斜线和纯双拼。--separated 只测非首字的单辅加斜线，在该字之前补音节分隔符，以便区分跨音节双辅重切与选字错误。统计目标句是否命中；按键或提交行为异常时退出码为 1。
+- long-mixed 使用 eval0 至 eval2 中全部不少于 25 字的句子，按长度和编号排序，轮流分配给 12 种组合。每句只测一次随机混输，不使用 eval3。两版分别回放后，运行 python3 -B scripts/phonoshape/long-mixed.py "$after" --compare "$before" 生成 paired.json。比较实际提交、所有音节末键、丢失已输入目标前缀的键数，以及两版两端均正确区间内的暂变次数。不是逐组合全量验收。
+- long-trial 从 eval0 取 12 条长句，每种组合一条。分别测纯双拼、随机混输和逐字双辅加斜线，退格重输末两音节，并测试句中插入再删除。核对原键、首选、备选和提交；前缀暂变率的分母仅计两端均正确的音节间隔，版本之间可能不同。
+- trial 默认在 eval1 每个领域按长度取两个分位点，另加四条长句。四套普通双拼与十二套音形使用同一批句子。每种音形组合测试纯双拼、逐字单辅、逐字双辅、按语料编号随机混输、逐字双辅加斜线。cases.jsonl 中 correct 比较实际提交全文，faults 记录按键与硬约束异常，jumps 记录两个音节末尾都正确、两者之间曾丢失正确前缀的情况。进程完成不代表上述指标达标。
+- audit-trial 读取默认试打的逐键记录及同一构建的词典。只在普通与音形两边的前后两个音节末尾都正确时比较中间键；普通双拼记录按三种辅助码复用。强制模式中，从第一个斜线到空格，逐键检查首选、返回的备选和提交是否满足此前锁定的读音及辅助码，不要求锁定汉字。输出 audit.json，违反约束时退出码为 1。
+- --coverage 将所有语料编号轮流分配给 12 种组合与 4 种非强制打法，每句只测一次。各组句子不同，不能据此比较方案优劣。包含开发分片，不作盲测或计时验收。请另用 benchmark.py 串行测延迟。
+
+两份同句试打目录均跑过 audit-trial 后，运行 python3 -B scripts/phonoshape/quality-gate.py "$before" "$after"。脚本拒绝缺项、重复或输入不同的记录，逐组合检查纯音、双辅、混输和强制命中，并检查前缀暂变率及普通双拼提交是否变化。结果在新版目录 quality.json，失败退出码为 1。全语料逐组合对拍另用 benchmark.py --split all --layout 指定双拼、--shape 指定辅助码，分别串行运行，不能以轮转抽样替代。
+
+用 python3 -B scripts/phonoshape/compare-prefix.py "$before" "$after" 对比两份同句试打记录。脚本按当前语料和码表复原音节边界，校验每次按键，只在两个版本的前后端点均正确时统计共同区间。输出 prefix.json，列出暂变消除数、引入数及仅单侧端点正确的区间数。普通双拼的任一逐键记录不同会以非零状态退出。
+
+这些试打不更改系统输入源，不写真实用户词库。归档所需结果后删除临时输出。
+
+## 约束
+
+停用插件后仍保留原方案设置和独立的 nova_phonoshape_choices.tsv。模型不可用时保留字典排序。当前未实现全拼、自定义码表、简拼混输或词块增强钩子的组合。候选按字建立可编辑区间，词典匹配及学习按词保留。未完成输入和无法解析的尾部保留原键，不在普通拼音解码器中做纠错。

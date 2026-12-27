@@ -25,7 +25,7 @@ enum NovaPluginsLauncher {
       let updatedID = note.userInfo?["updatedPluginID"] as? String
       DispatchQueue.main.async {
         NovaPluginStore.shared.reload()
-        if NovaOptions.storedLayout != NovaOptions.layout && NovaOptions.storedLayout != NovaOptions.quanpin.id {
+        if NovaOptions.layout != NovaOptions.psID && NovaOptions.storedLayout != NovaOptions.layout && NovaOptions.storedLayout != NovaOptions.quanpin.id {
           NovaOptions.layout = "zrm"
         }
         if let updatedID, updatedID == NovaAux.scheme, NovaAux.scheme != NovaAux.native,

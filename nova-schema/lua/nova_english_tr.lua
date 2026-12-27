@@ -7,6 +7,7 @@ local quanpin = require("nova_quanpin")
 
 local function func(input, seg, env)
     local ctx = env.engine.context
+    if seg:has_tag("nova_ps") then return end
     local typed = ctx:get_option("english") and english.typed(ctx)
     if seg.start == 0 and seg._end == #ctx.input and seg:has_tag("abc") and not seg:has_tag("date")
         and not (typed and english.has(typed)) and quanpin.broken_head(ctx) then

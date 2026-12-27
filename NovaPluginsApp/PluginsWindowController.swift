@@ -22,6 +22,7 @@ final class PluginsCenterViewController: NSViewController,
   private static let categories: [(title: String, type: String)] = [
     ("全部", ""),
     ("双拼方案", "shuangpin"),
+    ("智能音形", "phonoshape"),
     ("码表方案", "table"),
     ("辅助码", "aux"),
     ("功能钩子", "hook"),

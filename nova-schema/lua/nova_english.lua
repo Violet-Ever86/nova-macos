@@ -1157,4 +1157,11 @@ local function has(word)
     return words and words[word] == true or false
 end
 
-return { init = init, func = func, typed = typed, has = has }
+-- 音形段不走英文重排。仍同步插件词库，避免切回普通方案时读取旧词表。
+local function tags_match(seg, env)
+    if not seg:has_tag("nova_ps") then return true end
+    sync_plugin_en_dicts(env.engine.context)
+    return false
+end
+
+return { init = init, func = func, typed = typed, has = has, tags_match = tags_match }

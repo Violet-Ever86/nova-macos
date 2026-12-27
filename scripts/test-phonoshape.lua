@@ -1,0 +1,117 @@
+-- lua scripts/test-phonoshape.lua: 只测快照合并，不读写用户目录或模型。
+package.path="nova-schema/lua/?.lua;"..package.path
+local decode=require("nova_ps_decode")
+local function path(text,score,shape)
+    local blocks={}
+    for i,cp in utf8.codes(text) do
+        local n=#blocks
+        blocks[n+1]={text=utf8.char(cp),edge={
+            from=2*n,to=2*n+2,z="ni",aux=shape and "r" or ""}}
+    end
+    return {blocks=blocks,text=text,score=score,tail="",token={text=text}}
+end
+
+local raw="ninini"
+local function none() return 0 end
+local function model(proposals)
+    local ctx={}
+    function ctx:set_property(key,v)
+        self[key]=v
+        if key=="nova_ps_query" and v~="" then
+            assert(v==raw)
+            self.nova_ps_proposals=table.concat(proposals,"\n").."\n"
+        end
+    end
+    function ctx:get_property(k) return self[k] end
+    return ctx
+end
+
+-- 词典末位已包含模型首选；插入后面的新提议时，必须保留其原词块与学习凭证。
+for rank=1,8 do
+    local paths={}
+    for i=1,8 do paths[i]=path("你你"..utf8.char(0x4e00+i),-i) end
+    local winner=paths[rank]
+    local first=paths[1]
+    local shape=path("你你",-10,true)
+    paths[rank==8 and 7 or 8]=shape
+    local ctx=model({winner.text,"你你泥","妮妮你","泥泥你"})
+    decode.expand(ctx,paths,raw,none)
+    assert(#paths==8 and paths[1]==first)
+    local seen={}
+    for _,p in ipairs(paths) do
+        assert(not seen[p.text])
+        seen[p.text]=p
+    end
+    assert(seen[winner.text]==winner and seen[shape.text]==shape)
+    assert(seen["你你泥"] and seen["妮妮你"] and not seen["泥泥你"])
+    assert(seen["你你泥"].token.z==raw and seen["你你泥"].blocks[3].text=="泥")
+end
+
+-- 音形在前仍要展开完整读音；无纯音路径或有固定字时禁止生成。
+local shape=path("你你",0,true)
+local pure=path("你你你",-1)
+local paths={shape,pure}
+decode.expand(model({"泥你你","你你你"}),paths,raw,none)
+assert(paths[1]==shape and paths[2]==pure and paths[3].score<=pure.score)
+local ctx=model({"你你妮"})
+decode.expand(ctx,{shape},raw,none)
+assert(not ctx.nova_ps_query)
+pure.blocks[2].edge.pin="你"
+decode.expand(ctx,{pure},raw,none)
+assert(not ctx.nova_ps_query)
+print("phonoshape: proposal retention, snapshot identity and constraints passed")
+
+-- 同样的读音，不同的逐字掩码。模拟一个返回越界文本的模型，Lua 必须二次校验。
+local layout={aux={["你"]=",re",["泥"]=",db",["妮"]=",nb"}}
+for _,ch in ipairs({"你","泥"}) do
+    local paths={path(ch.."你你",0)}
+    local e=paths[1].blocks[1].edge
+    e.aux,e.mask=layout.aux[ch]:sub(2),ch
+    local ctx=model({"妮你你",ch.."泥你"})
+    decode.expand(ctx,paths,raw,none,layout)
+    assert(ctx.nova_ps_mask==ch.."|-|-")
+    assert(#paths==2 and paths[2].text==ch.."泥你")
+    assert(paths[2].blocks[1].edge==e and paths[2].token.raw==raw)
+end
+-- 同一轮纯音与带辅都能提议；额外提议不能挤掉任何一种拼法的词典首选。
+local plain=path("你你你",0)
+local mixed=path("泥你你",-1)
+mixed.blocks[1].edge.aux="db"
+mixed.blocks[1].edge.mask="泥"
+local calls={}
+local fake={}
+function fake:set_property(k,v)
+    self[k]=v
+    if k=="nova_ps_query" then
+        calls[#calls+1]=self.nova_ps_mask
+        self.nova_ps_proposals=self.nova_ps_mask=="" and "妮你你\n妮妮你\n妮妮妮" or "泥泥你\n泥泥泥"
+    end
+end
+function fake:get_property(k) return self[k] end
+local group={plain,mixed}
+for i=3,8 do group[i]=path("你泥"..utf8.char(0x4e00+i),-i) end
+decode.expand(fake,group,raw,none,layout)
+assert(#calls==2 and calls[1]=="泥|-|-" and calls[2]=="")
+assert(#group==8 and group[1]==plain and group[2]==mixed)
+local seen={}
+for _,p in ipairs(group) do assert(not seen[p.text]);seen[p.text]=true end
+assert(seen["泥泥你"] and seen["泥泥泥"] and seen["妮你你"] and seen["妮妮你"] and seen["妮妮妮"])
+print("phonoshape: per-reading masks, constrained candidates and group anchors passed")
+
+-- 只有音形段可略过三层转发；切换后遗留的全拼切分仍走原清理逻辑。
+local ctx={split=""}
+function ctx:get_property(k) return k=="nova_qp_split_codes" and self.split or "" end
+local env={engine={context=ctx}}
+local function segment(tag)
+    return {has_tag=function(_,name) return name==tag end}
+end
+for _,name in ipairs({"nova_sentences","nova_english","nova_pairs_filter"}) do
+    local filter=require(name)
+    for _,tag in ipairs({"abc","nova_table","punct","date",""}) do
+        assert(filter.tags_match(segment(tag),env),name..":"..tag)
+    end
+    assert(not filter.tags_match(segment("nova_ps"),env),name)
+end
+ctx.split="old"
+assert(require("nova_sentences").tags_match(segment("nova_ps"),env))
+print("phonoshape: filter routing passed")

@@ -108,6 +108,11 @@
       "extra_manifest_keys": ["label"],
       "context_property": null
     },
+    "phonoshape": {
+      "required_file": "phonoshape.tsv",
+      "extra_manifest_keys": [],
+      "context_property": "nova_layout_type"
+    },
     "table": {
       "required_file": "table.tsv",
       "extra_manifest_keys": ["max_code_len", "alphabet", "delimiter"],

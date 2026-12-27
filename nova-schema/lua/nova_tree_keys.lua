@@ -271,6 +271,10 @@ local function init(env)
     end)
     if not migrated then log.error("nova_tree_keys: " .. tostring(err)) end
     env.commit = ctx.commit_notifier:connect(function(c)
+        if c:get_property("nova_layout_type") == "phonoshape" then
+            require("nova_phonoshape").commit(c)
+            return
+        end
         -- 学边界、学词两组各自出错时打日志、不往外抛（nova_learn_policy 的 guard）；这里兜住组装事件时出的错。
         -- 标点暂存（nova_pending_punctuation）：已暂存的前文上屏时一起带出，不重复学。
         local text = c:get_commit_text():sub(#c:get_property("nova_pending_prefix") + 1)
@@ -1297,7 +1301,7 @@ local function func(key, env)
     if not action and FORMER_EMACS_KEY[(key:ctrl() and "c" or "") .. (key:alt() and "a" or "") .. (key:shift() and "s" or "") .. code] then
         return 1
     end
-    if ctx:get_property("nova_layout_type") == "table" then return 2 end
+    if ctx:get_property("nova_layout_type") == "phonoshape" or ctx:get_property("nova_layout_type") == "table" then return 2 end
     if key:alt() and not class then return 2 end
     if EDIT_KEYS[action] or action == "transpose" or action == "kill_line" or action == "kill_block" then
         edit_action(env, action, step)

@@ -93,6 +93,25 @@ enum NovaOptions {
   // 旧版的单选开关。lua 还认它们，这里一律设成关，免得和 nova_layout 打架。
   private static let legacyLayouts = ["flypy", "mspy", "sogou"]
 
+  static let psID = "smart-phonoshape"
+  static let psLayouts = ["zrm", "flypy", "mspy", "sogou"]
+  static let psShapes = ["zrm", "flypy", "moqi"]
+  static var psPlugin: NovaPlugin? {
+    let store = NovaPluginStore.shared
+    guard let plugin = store.plugin(psID, type: "phonoshape"), store.isEnabled(plugin) else { return nil }
+    return plugin
+  }
+
+  static var psSp: String {
+    let id = UserDefaults.standard.string(forKey: "NovaPSSp") ?? storedLayout
+    return psLayouts.contains(id) ? id : "zrm"
+  }
+
+  static var psAux: String {
+    let id = UserDefaults.standard.string(forKey: "NovaPSAux") ?? String(NovaAux.scheme.dropFirst(4))
+    return psShapes.contains(id) ? id : "zrm"
+  }
+
   static var layouts: [(id: String, name: String, hint: String)] {
     let current = layout
     var list = NovaPluginStore.shared.choices("shuangpin", current: current)
@@ -105,6 +124,7 @@ enum NovaOptions {
     list.insert(quanpin, at: at)
     list += NovaPluginStore.shared.choices("table", current: current)
       .map { (id: $0.id, name: $0.name, hint: $0.description) }
+    if let p = psPlugin { list.append((p.id, p.name, p.description)) }
     return list
   }
 
@@ -134,6 +154,7 @@ enum NovaOptions {
   /// 现在的打法：存着的那个插件没了（删掉了、文件坏了）时用自然码。
   static var layout: String {
     get {
+      if UserDefaults.standard.bool(forKey: "NovaPSActive"), psPlugin != nil { return psID }
       let id = storedLayout
       if id == "zrm" || id == quanpin.id
           || NovaPluginStore.shared.plugin(id, type: "shuangpin") != nil
@@ -143,7 +164,15 @@ enum NovaOptions {
       return "zrm"
     }
     set {
-      UserDefaults.standard.set(newValue, forKey: layoutKey)
+      let defaults = UserDefaults.standard
+      if newValue == psID {
+        guard psPlugin != nil else { return }
+        defaults.set(psSp, forKey: "NovaPSSp")
+        defaults.set(psAux, forKey: "NovaPSAux")
+      } else {
+        defaults.set(newValue, forKey: layoutKey)
+      }
+      defaults.set(newValue == psID, forKey: "NovaPSActive")
       UserDefaults.standard.set(true, forKey: chosenKey)
       NotificationCenter.default.post(name: changed, object: nil)
     }
@@ -318,9 +347,10 @@ enum NovaOptions {
     let tablePlugin = store.plugin(current, type: "table")
     let spPlugin = store.plugin(current, type: "shuangpin")
     let dir = (tablePlugin ?? spPlugin).map { $0.url.path + "/" } ?? ""
-    let layoutType = tablePlugin != nil ? "table" : ""
+    let ps = current == psID && psPlugin != nil
+    let layoutType = ps ? "phonoshape" : tablePlugin != nil ? "table" : ""
     let dictDirs = store.usable("dict").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
-    let hookDirs = store.usable("hook").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
+    let hookDirs = ps ? "" : store.usable("hook").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
     let phraseDirs = store.usable("phrase").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
     let keymapDirs = store.usable("keymap").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
     let superseded = fuzzySuperseded()
@@ -346,8 +376,10 @@ enum NovaOptions {
             ("nova_dicts", dictDirs),
             ("nova_hooks", hookDirs),
             ("nova_phrases_dirs", phraseDirs),
-            ("nova_keymap_dirs", keymapDirs),
-            ("nova_algebra_dirs", algebraDirs),
+            ("nova_ps_sp", ps ? psSp : ""),
+            ("nova_ps_aux", ps ? psAux : ""),
+            ("nova_keymap_dirs", ps ? "" : keymapDirs),
+            ("nova_algebra_dirs", ps ? "" : algebraDirs),
             ("nova_fuzzy", fuzzyProperty),
             ("nova_missing_blocks", NovaFontSupport.missingBlocksProperty()),
             ("nova_punct_dirs", punctDirs),
@@ -508,6 +540,9 @@ private final class NovaLayoutPane: NovaSettingsPane {
     radioHeight?.constant = min(ceil(radios.fittingSize.height) + 2, 300)
   }
 
+  private let psSp = NSPopUpButton(frame: .zero, pullsDown: false)
+  private let psAux = NSPopUpButton(frame: .zero, pullsDown: false)
+
   private func reloadLayouts() {
     let layouts = NovaOptions.layouts
     let current = NovaOptions.layout
@@ -529,8 +564,36 @@ private final class NovaLayoutPane: NovaSettingsPane {
         radios.addArrangedSubview(button)
         return (id, button)
       }
+      if layouts.contains(where: { $0.id == NovaOptions.psID }) {
+        psSp.removeAllItems()
+        psAux.removeAllItems()
+        psSp.addItems(withTitles: ["双拼：自然码", "双拼：小鹤", "双拼：微软", "双拼：搜狗"])
+        psAux.addItems(withTitles: ["辅助码：自然码", "辅助码：小鹤", "辅助码：墨奇"])
+        psSp.onAction { [weak self] _ in
+          guard let i = self?.psSp.indexOfSelectedItem, NovaOptions.psLayouts.indices.contains(i) else { return }
+          UserDefaults.standard.set(NovaOptions.psLayouts[i], forKey: "NovaPSSp")
+          NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
+        }
+        psAux.onAction { [weak self] _ in
+          guard let i = self?.psAux.indexOfSelectedItem, NovaOptions.psShapes.indices.contains(i) else { return }
+          UserDefaults.standard.set(NovaOptions.psShapes[i], forKey: "NovaPSAux")
+          NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
+        }
+        radios.addArrangedSubview(NovaUI.hstack([psSp, psAux]))
+      }
       updateRadioHeight()
       refit()
+    }
+    let active = current == NovaOptions.psID && NovaOptions.psPlugin != nil
+    if aux.isHidden != active {
+      aux.isHidden = active
+      refit()
+    }
+    if psSp.numberOfItems > 0 {
+      psSp.isEnabled = active
+      psAux.isEnabled = active
+      psSp.selectItem(at: NovaOptions.psLayouts.firstIndex(of: NovaOptions.psSp) ?? 0)
+      psAux.selectItem(at: NovaOptions.psShapes.firstIndex(of: NovaOptions.psAux) ?? 0)
     }
     for item in shown { item.button.state = item.id == current ? .on : .off }
   }

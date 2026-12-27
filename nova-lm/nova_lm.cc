@@ -1284,6 +1284,63 @@ class NovaLmFilter : public rime::Filter {
     if (!reranker_file_.empty()) reranker_model(reranker_file_, threads_, reranker_gpu_);
     if (ready()) announce(engine_->context());
     if (reranker_ready() && engine_->context()) engine_->context()->set_property("nova_lm_reranker_ready", "1");
+    // A reading can have more homophones than the dictionary beam keeps.
+    // Supply proposals before Lua freezes its eight snapshots. Keep separate
+    // caches for plain and masked queries; neither uses ordinary personal memory.
+    ps_query_ = engine_->context()->property_update_notifier().connect(
+        [this](rime::Context *ctx, const string &key) {
+          if (key != "nova_ps_query" || !enabled_ || ctx->get_property("nova_layout_type") != "phonoshape") return;
+          auto m = ready();
+          if (!m || m.get() != last_model_ptr_ || m->general || m->mixed_bpe) return;
+          const string codes = ctx->get_property(key);
+          if (codes.size() < 6 || codes.size() > 128 || codes.size() % 2 ||
+              codes.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != string::npos) return;
+          vector<string> keys;
+          for (size_t i = 0; i < codes.size(); i += 2) keys.push_back(codes.substr(i, 2));
+          const string mask = ctx->get_property("nova_ps_mask");
+          vector<u32string> allowed;
+          if (!mask.empty()) {
+            if (mask.size() > 65536) return;
+            size_t start = 0;
+            for (;;) {
+              auto stop = mask.find('|', start);
+              const auto field = mask.substr(start, stop - start);
+              if (field.empty() || allowed.size() >= keys.size()) return;
+              allowed.push_back(field == "-" ? U"" : decode(field));
+              if (field != "-" && allowed.back().empty()) return;
+              if (stop == string::npos) break;
+              start = stop + 1;
+            }
+            if (allowed.size() != keys.size()) return;
+          }
+          string proposals;
+          bool retried = false;
+          {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            prepare(*m);
+            vector<std::pair<int, char32_t>> fixed(keys.size());
+            // Match the ordinary active-key budget without borrowing its cache.
+            auto search = [&] {
+              return run_beam(*m, keys, fixed, {}, std::min(beam_, allowed.empty() ? 20 : 10),
+                              nullptr, nullptr, true, allowed.empty() ? nullptr : &allowed);
+            };
+            // Like ordinary decoding, retry a full prefix tree just once. An
+            // unknown reading returns a short beam, not a capacity failure.
+            bool ok = search();
+            if (!ok && !m->lm.is_hybrid()) {
+              m->lm.truncate((int)context_.size());
+              reset_tree();
+              retried = true;
+              ok = search();
+            }
+            const auto &beam = allowed.empty() ? ps_beams_ : ps_mask_beams_;
+            if (ok && beam.size() == keys.size() + 1)
+              for (const auto &item : beam.back()) proposals += encode(item.text) + "\n";
+          }
+          if (retried && ctx->get_property("nova_ps_measure") == "1")
+            ctx->set_property("nova_ps_retries", std::to_string(++ps_retries_));
+          ctx->set_property("nova_ps_proposals", proposals);
+        });
     commit_ =engine_->context()->commit_notifier().connect([this](rime::Context *ctx) {
       // Orange blocks committed unchanged stay out of the context: a wrong word there makes GPT-2
       // sure of the same wrong word the next time it is typed (两代 for 两袋).
@@ -1339,7 +1396,8 @@ class NovaLmFilter : public rime::Filter {
       last_commit_time_ = history_.empty() ? std::chrono::steady_clock::time_point{} : now;
       undo_.history_after = history_;
       // nova_learn_off=1 (set by the frontend in secure fields and password managers): learn nothing from this commit.
-      const bool learn_off = ctx->get_property("nova_learn_off") == "1";
+      const bool learn_off = ctx->get_property("nova_learn_off") == "1" ||
+                             ctx->get_property("nova_layout_type") == "phonoshape";
       if (!learn_off && (personal_memory_ || copy_bias_)) {
         u32string clean_commit;
         vector<bool> clean_chosen;
@@ -1374,6 +1432,7 @@ class NovaLmFilter : public rime::Filter {
   }
 
   ~NovaLmFilter() override {
+    ps_query_.disconnect();
     commit_.disconnect();
     stop_rerank_worker();
     if (personal_memory_ && personal_mem_dirty_) save_personal_memory();
@@ -1468,13 +1527,14 @@ class NovaLmFilter : public rime::Filter {
     }
     // 形码整句插件（type: table，如五笔 86）：直接用已加载的 GPT-2 对 beam 出的前几条整句重排，
     // 复用同一份权重、CPU 后端和上文 KV 缓存，并按胜出句更新 nova_tree（改过的块标紫 c）。
-    if (ctx->get_property("nova_layout_type") == "table") {
+    const bool ps = ctx->get_property("nova_layout_type") == "phonoshape";
+    if (ps || ctx->get_property("nova_layout_type") == "table") {
       auto head = rime::New<rime::FifoTranslation>();
       vector<rime::an<rime::Candidate>> taken;
       vector<u32string> sentences;
-      for (int i = 0; !translation->exhausted() && i < sentences_; i++) {
+      for (int i = 0; !translation->exhausted() && i < (ps ? 8 : sentences_); i++) {
         auto cand = translation->Peek();
-        if (!cand || cand->type() != "nova_table") break;
+        if (!cand || cand->type() != (ps ? "nova_ps" : "nova_table")) break;
         taken.push_back(cand);
         sentences.push_back(decode(cand->text()));
         translation->Next();
@@ -1504,13 +1564,59 @@ class NovaLmFilter : public rime::Filter {
           vector<Ranked> ranked;
           ranked.reserve(taken.size());
           for (size_t i = 0; i < taken.size(); i++) {
-            float lp = score(*m, sentences[i]);
+            // Phonoshape learns separately. The shared memory index also
+            // contains copy bias from the last ordinary composition.
+            float lp = score(*m, sentences[i], nullptr, nullptr, nullptr, !ps);
             double norm = sentences[i].empty() ? 0.0 : (double)lp / (double)sentences[i].size();
-            ranked.push_back({i, norm - 0.12 * (double)i});
+            if (ps) {
+              // The decoder orders complete, hard-constrained paths. Its log prior
+              // includes word and reading evidence; discount it in strong context.
+              const string id = std::to_string(i+1);
+              double prior = std::atof(ctx->get_property("nova_ps_score_"+id).c_str());
+              const double scale = std::max(1., sentences[i].size() / 2.);
+              double total = norm + (history_.empty() ? 0.48 : 0.22) * prior / scale;
+              if (!std::isfinite(total)) total = -1e20;
+              ranked.push_back({i, total});
+            } else {
+              ranked.push_back({i, norm - 0.12 * (double)i});
+            }
           }
           std::stable_sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) { return a.sc > b.sc; });
           size_t best = ranked[0].idx;
-          if (best != 0) {
+          if (ps) {
+            // A shorter shape reading is a different segmentation, not a rewrite
+            // of the original word. For equal spans apply the character-LM guard.
+            const auto tail = decode(ctx->get_property("nova_ps_tail_word"));
+            if (!m->bpe_v3 && tail.size() >= 2 && m->lexicon.count(tail)) {
+              for (const auto &r : ranked) {
+                best = r.idx;
+                if (!best || sentences[best].size() != sentences.front().size() ||
+                    sentences[best].size() < tail.size()) break;
+                auto alt = sentences[best].substr(sentences[best].size() - tail.size());
+                if (m->lexicon.count(alt)) break;
+                double z = 0, before = 0, after = 0;
+                for (const auto &candidate : ranked) {
+                  const auto &text = sentences[candidate.idx];
+                  if (text.size() != sentences.front().size()) continue;
+                  const double mass = std::exp((candidate.sc - r.sc) * text.size());
+                  z += mass;
+                  const auto end = text.substr(text.size() - tail.size());
+                  if (end == tail) before += mass;
+                  if (end == alt) after += mass;
+                }
+                if (before < z * tail_release_conf_ && after > z * tail_release_alt_) break;
+              }
+            }
+            // Each alternative has its own boundaries, labels and learning proof.
+            // Rotate just the winner; the remaining labels follow decoder order.
+            const string id = std::to_string(best+1);
+            const string tree = ctx->get_property("nova_ps_tree_"+id);
+            if (!tree.empty() && ctx->get_property("nova_tree_input") == ctx->input()) {
+              ctx->set_property("nova_ps_pick", id);
+              ctx->set_property("nova_tree", tree);
+              std::rotate(taken.begin(), taken.begin()+best, taken.begin()+best+1);
+            }
+          } else if (best != 0) {
             vector<rime::an<rime::Candidate>> reordered;
             reordered.reserve(taken.size());
             for (const auto &r : ranked) reordered.push_back(taken[r.idx]);
@@ -3533,6 +3639,12 @@ class NovaLmFilter : public rime::Filter {
   }
 
   void reset_tree() {
+    ps_mask_beams_.clear();
+    ps_mask_keys_.clear();
+    ps_mask_width_ = 0;
+    ps_beams_.clear();
+    ps_keys_.clear();
+    ps_width_ = 0;
     prefixes_.clear();
     token_prefixes_.clear();
     hybrid_cache_.clear();
@@ -3668,7 +3780,7 @@ class NovaLmFilter : public rime::Filter {
   }
 
   float score(Model &m, const u32string &s, const u32string *words = nullptr, const vector<string> *keys = nullptr,
-              const AltMap *alts = nullptr) {
+              const AltMap *alts = nullptr, bool include_memory = true) {
     static const string kEmpty;
     float total = 0;
     if (m.general) {
@@ -3697,7 +3809,7 @@ class NovaLmFilter : public rime::Filter {
         }
       }
       total += word_reading_penalty(m, s, words, keys, alts);
-      total += sentence_memory_bonus(s);
+      if (include_memory) total += sentence_memory_bonus(s);
       return total;
     }
     if (m.mixed_bpe) {
@@ -3734,7 +3846,7 @@ class NovaLmFilter : public rime::Filter {
       if (typed) total += reading_w_ * m.reading_lp(rcode, s[k]) - fpen;
     }
     total += word_reading_penalty(m, s, words, keys, alts);
-    total += sentence_memory_bonus(s);
+    if (include_memory) total += sentence_memory_bonus(s);
     return total;
   }
   static bool syllable_matches(const string &typed, const string &expected, const AltMap *alts) {
@@ -4436,7 +4548,11 @@ class NovaLmFilter : public rime::Filter {
 
   bool run_beam(Model &m, const vector<string> &keys, const vector<std::pair<int, char32_t>> &fixed,
                 const AltMap &alts, int beam_limit, const u32string *entity_sentence = nullptr,
-                bool *entity_flushed = nullptr) {
+                bool *entity_flushed = nullptr, bool ps_query = false,
+                const vector<u32string> *mask = nullptr) {
+    auto &beams_ = mask ? ps_mask_beams_ : ps_query ? ps_beams_ : this->beams_;
+    auto &beam_keys_ = mask ? ps_mask_keys_ : ps_query ? ps_keys_ : this->beam_keys_;
+    auto &last_beam_width_ = mask ? ps_mask_width_ : ps_query ? ps_width_ : this->last_beam_width_;
     if (entity_flushed) *entity_flushed = false;
     if (m.general) {
       beams_.assign(1, {{U"", 0.f}});
@@ -4462,17 +4578,21 @@ class NovaLmFilter : public rime::Filter {
     vector<string> step_keys;
     step_keys.reserve(keys.size());
     for (const auto &k : keys) step_keys.push_back(beam_step_key(k, alts));
+    if (mask) {
+      for (size_t j = 0; j < keys.size(); ++j)
+        step_keys[j] += ":" + encode((*mask)[j]);
+    }
     size_t step = 0;
     while (step < step_keys.size() && step < beam_keys_.size() && step_keys[step] == beam_keys_[step] &&
            step + 1 < beams_.size())
       step++;
     beams_.resize(step + 1);
     beam_keys_.resize(step);
-    beam_from_ = (int)step;
+    if (!ps_query) beam_from_ = (int)step;
     for (; step < keys.size(); step++) {
       const int width = effective_beam_width(beam_limit, m.lm.is_ane(), m.lm.size(), m.lm.cap());
       trim_beam_step(beams_[step], width);
-      beam_eff_ = width;
+      if (!ps_query) beam_eff_ = width;
       for (const auto &b : beams_[step])
         if (node(m, b.text) < 0) return false;
       // ANE benefits from dispatching the independent entity leaf with the
@@ -4495,7 +4615,10 @@ class NovaLmFilter : public rime::Filter {
         auto it = m.allowed.find(code2);
         if (it != m.allowed.end()) {
           options.reserve(it->second.size());
-          for (const auto &[tok, c] : it->second) options.push_back({tok, c, &keys[step], 0.f});
+          for (const auto &[tok, c] : it->second) {
+            if (mask && !(*mask)[step].empty() && (*mask)[step].find(c) == u32string::npos) continue;
+            options.push_back({tok, c, &keys[step], 0.f});
+          }
         }
         auto ait = keys[step].size() == 2 ? alts.find(keys[step]) : alts.end();
         if (ait != alts.end()) {
@@ -4528,7 +4651,7 @@ class NovaLmFilter : public rime::Filter {
         for (const auto &opt : options) {
           float s = b.score + m.lm.logp(parent, opt.tok) - opt.pen;
           if (!fixed[step].second) s += reading_w_ * m.reading_lp(*opt.code, opt.c);
-          if (!mem_by_last_.empty() && !b.text.empty()) {
+          if (!ps_query && !mem_by_last_.empty() && !b.text.empty()) {
             s += suffix_memory_bonus_parts(b.text, opt.c);
           }
           if ((int)next.size() == width && s <= next.back().score) continue;
@@ -5834,7 +5957,14 @@ class NovaLmFilter : public rime::Filter {
   KeyMemory tail_saved_;
   string tail_input_;
   bool tail_guess_now_ = false;  // this key is a 双拼简拼混输 tail-guess key (input == tail_input_)
-  rime::connection commit_;
+  rime::connection commit_, ps_query_;
+  vector<vector<Beam>> ps_mask_beams_;
+  vector<string> ps_mask_keys_;
+  int ps_mask_width_ = 0;
+  vector<vector<Beam>> ps_beams_;
+  vector<string> ps_keys_;
+  int ps_width_ = 0;
+  unsigned ps_retries_ = 0;
   u32string history_;
   // 标点暂存的前文（属性 nova_pending_prefix，原样和规整后各一份）；上屏时随整段一起进 history_。
   string pending_prefix_;

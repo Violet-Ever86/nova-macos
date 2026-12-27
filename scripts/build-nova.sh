@@ -60,6 +60,7 @@ cp nova-ui/themes/*.yaml "$SS/nova_themes/"
 # NSData.decompressed(using: .lzma) 能直接解。自然码的表不用带：自然码用预编译的词库。
 python3 -I -c 'import lzma, sys; open(sys.argv[2], "wb").write(lzma.compress(open(sys.argv[1], "rb").read(), check=lzma.CHECK_CRC32, preset=9))' \
   "$DICT/aux/nova_wx.base.txt" "$SS/nova_aux/nova_wx.base.xz"
+python3 -I scripts/phonoshape/index.py "$DICT/aux/nova_wx.base.txt" "$SS/nova_aux" --metadata .
 # 内置插件（docs/plugins.md）：双拼插件整个在仓库的 plugins/ 里；辅助码插件在仓库里只有 manifest，
 # codes.tsv 从词库缓存放进去，再按文件内容写 files:。最后用和导入时一样的规则校验一遍，不过就不出包。
 cp -R plugins "$SS/plugins"

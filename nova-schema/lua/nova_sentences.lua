@@ -2586,7 +2586,7 @@ local function func(input, env)
     if (context:get_property("nova_qp_split_codes") or "") ~= "" then
         context:set_property("nova_qp_split_codes", "")
     end
-    if context:get_property("nova_layout_type") == "table" then
+    if context:get_property("nova_layout_type") == "phonoshape" or context:get_property("nova_layout_type") == "table" then
         for cand in input:iter() do yield(cand) end
         return
     end
@@ -2769,6 +2769,14 @@ local function fini(env)
     if env.update then env.update:disconnect() end
 end
 
+-- 音形已有独立词块树。只转发的 Lua 过滤器也会挂起协程，持有上游翻译器。
+-- 切换方案后若仍有全拼切分记录，让原入口照常清理一次。
+local function tags_match(seg, env)
+    return not seg:has_tag("nova_ps")
+        or (env.engine.context:get_property("nova_qp_split_codes") or "") ~= ""
+end
+
 -- _syllables / _variants / _words_from / _decode / _build_tree 只给离线测试用。
-return { init = init, func = func, fini = fini, _syllables = syllables, _variants = span_variants_for_key,
+return { init = init, func = func, fini = fini, tags_match = tags_match,
+         _syllables = syllables, _variants = span_variants_for_key,
          _words_from = words_from, _decode = decode, _build_tree = build_tree }
