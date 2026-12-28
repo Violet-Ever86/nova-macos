@@ -1291,7 +1291,7 @@ class NovaLmFilter : public rime::Filter {
         [this](rime::Context *ctx, const string &key) {
           if (key != "nova_ps_query" || !enabled_ || ctx->get_property("nova_layout_type") != "phonoshape") return;
           auto m = ready();
-          if (!m || m.get() != last_model_ptr_ || m->general || m->mixed_bpe) return;
+          if (!m || m.get() != last_model_ptr_ || ((m->general || m->mixed_bpe) && !m->bpe_v3)) return;
           const string codes = ctx->get_property(key);
           if (codes.size() < 6 || codes.size() > 128 || codes.size() % 2 ||
               codes.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != string::npos) return;
@@ -1315,6 +1315,44 @@ class NovaLmFilter : public rime::Filter {
           }
           string proposals;
           bool retried = false;
+          if (m->bpe_v3) {
+            const auto base = decode(ctx->get_property("nova_ps_base"));
+            if (base.size() != keys.size()) return;
+            vector<u32string> anchors;
+            const auto hints = ctx->get_property("nova_ps_bpe_anchors");
+            if (!hints.empty() && hints.size() <= 2048) {
+              for (const auto &s : split(hints, '\n')) {
+                auto t = decode(s);
+                if (!t.empty() && t.size() <= 64) anchors.push_back(std::move(t));
+                if (anchors.size() == 7) break;
+              }
+            }
+            {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              prepare(*m);
+              auto &cache = allowed.empty() ? ps_bpe_cache_ : ps_mask_bpe_cache_;
+              if (!cache.result.empty() && cache.codes == codes && cache.mask == mask &&
+                  cache.base == base && cache.history == history_) {
+                proposals = cache.result;
+                ++ps_bpe_hits_;
+              } else {
+                proposals = ps_bpe_proposals(*m, keys, base, allowed, anchors, retried);
+                cache.codes = codes;
+                cache.mask = mask;
+                cache.base = base;
+                cache.history = history_;
+                cache.result = proposals;
+              }
+            }
+            if (!proposals.empty() && ctx->get_property("nova_ps_measure") == "1") {
+              ctx->set_property("nova_ps_bpe_queries", std::to_string(++ps_bpe_queries_));
+              ctx->set_property("nova_ps_bpe_hits", std::to_string(ps_bpe_hits_));
+            }
+            if (retried && ctx->get_property("nova_ps_measure") == "1")
+              ctx->set_property("nova_ps_retries", std::to_string(++ps_retries_));
+            ctx->set_property("nova_ps_proposals", proposals);
+            return;
+          }
           // Only CPU character scoring is independent of which flush supplied
           // a prefix. GPU logits and ANE capacity policy must stay unchanged.
           vector<u32string> preload;
@@ -1355,6 +1393,8 @@ class NovaLmFilter : public rime::Filter {
             if (retried) ctx->set_property("nova_ps_retries", std::to_string(++ps_retries_));
             ctx->set_property("nova_ps_parents", std::to_string(ps_expanded_) + "/" + std::to_string(ps_available_));
           }
+          if (allowed.empty() && !proposals.empty() && !m->lm.has_pinyin_cond())
+            ctx->set_property("nova_ps_char_search", "1");
           ctx->set_property("nova_ps_proposals", proposals);
         });
     commit_ =engine_->context()->commit_notifier().connect([this](rime::Context *ctx) {
@@ -1654,6 +1694,27 @@ class NovaLmFilter : public rime::Filter {
                     if (ranked[1].sc > ranked[0].sc) std::swap(ranked[0], ranked[1]);
                   }
                 }
+              }
+            }
+          }
+          // Only a competing, fully aligned dictionary word can recover its
+          // prior. New right context favoring the rewrite always takes precedence.
+          if (ps && !m->general && !m->mixed_bpe && !m->lm.has_pinyin_cond()) {
+            const auto pair = split(ctx->get_property("nova_ps_recheck"), '\n');
+            const auto leader = ranked.front().idx;
+            if (pair.size() == 3 && encode(sentences[leader]) == pair[0]) {
+              const double evidence = std::clamp(std::atof(pair[2].c_str()), 0., 6.);
+              const auto &alt = sentences[leader];
+              for (size_t j = 1; j < ranked.size(); ++j) {
+                const auto &old = sentences[ranked[j].idx];
+                if (old.size() != alt.size() || old.size() < 5 || encode(old) != pair[1]) continue;
+                const double margin = (ranked[0].sc - ranked[j].sc) * old.size();
+                const double right = ps_continuation_delta(*m, old, alt);
+                if (std::isfinite(right) && right >= 0 && margin < evidence) {
+                  ranked[j].sc += evidence / old.size();
+                  std::rotate(ranked.begin(), ranked.begin()+j, ranked.begin()+j+1);
+                }
+                break;
               }
             }
           }
@@ -3727,9 +3788,9 @@ class NovaLmFilter : public rime::Filter {
     beams_.assign(1, {{U"", 0.f}});
     beam_keys_.clear();
     last_beam_width_ = 0;
-    bpe_saved_dp_.clear();
-    bpe_step_sigs_.clear();
-    bpe_last_beam_ = 0;
+    bpe_cache_.clear();
+    ps_bpe_cache_.clear();
+    ps_mask_bpe_cache_.clear();
   }
 
   const vector<int> &general_tokens(Model &m, const u32string &s) {
@@ -3804,6 +3865,16 @@ class NovaLmFilter : public rime::Filter {
     for (size_t i = k; i < n; ++i)
       delta += m.lm.logp(left[i], token(m, a[i])) - m.lm.logp(right[i], token(m, b[i]));
     return delta;
+  }
+
+  // The final character likelihoods were already computed by score().
+  double ps_continuation_delta(Model &m, const u32string &old, const u32string &alt) {
+    if (old.back() != alt.back()) return NAN;
+    const int target = token(m, old.back());
+    auto a = prefixes_.find(old.substr(0, old.size()-1));
+    auto b = prefixes_.find(alt.substr(0, alt.size()-1));
+    if (target == m.unk || a == prefixes_.end() || b == prefixes_.end()) return NAN;
+    return m.lm.logp(a->second, target) - m.lm.logp(b->second, target);
   }
 
   // Node of a candidate prefix; adds missing ancestors. -1 when the tree is full.
@@ -4141,18 +4212,67 @@ class NovaLmFilter : public rime::Filter {
     bool prot = false;
   };
 
+  // Node ids are valid only until reset_tree. Ordinary, plain phonoshape
+  // and masked phonoshape must never reuse one another's pruned hypotheses.
+  struct BpeCache {
+    vector<vector<BpeHyp>> dp;
+    vector<string> sigs;
+    int width = 0;
+    // Exact replay only. Equal readings alone do not imply equal shape masks,
+    // word anchors, or joint tokenization across a context boundary.
+    string codes, mask, result;
+    u32string base, history;
+    void clear() {
+      dp.clear(); sigs.clear(); width = 0;
+      codes.clear(); mask.clear(); result.clear(); base.clear(); history.clear();
+    }
+  };
+
+  string ps_bpe_proposals(Model &m, const vector<string> &keys, const u32string &base,
+                          const vector<u32string> &allowed, const vector<u32string> &anchors, bool &retried) {
+    std::unordered_map<u32string, float> scored;
+    u32string winner;
+    for (;;) {
+      bool full = false;
+      if (run_bpe_v3(m, {}, keys, base, {}, {}, allowed.empty() ? 12 : 8,
+                     &scored, &winner, &full, &allowed, &anchors)) break;
+      if (!full || retried) return {};
+      m.lm.truncate((int)context_.size());
+      reset_tree();
+      retried = true;
+    }
+    vector<std::pair<float, u32string>> ranked;
+    for (const auto &[text, score] : scored)
+      if (text != winner && std::isfinite(score)) ranked.emplace_back(score, text);
+    std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    string result = encode(winner) + "\n";
+    for (size_t i = 0; i < ranked.size() && i < 9; ++i) result += encode(ranked[i].second) + "\n";
+    return result;
+  }
+
   // Single-Model Native BPE + Lexicon-Guided Beam Search v3 (Nova-1 Large 0.6B & Nova-1 Ultra 1.7B).
   // Incrementally reuses flushed prefix beam states (`bpe_saved_dp_`) across keystrokes so long-sentence
   // typing stays ~10-20 ms/key while retaining full multi-token BPE + 1-span lexicon graft accuracy.
   bool run_bpe_v3(Model &m, const vector<Block> &blocks, const vector<string> &keys, const u32string &top,
                   const vector<u32string> &sentences, const AltMap &alts, int beam_w,
-                  std::unordered_map<u32string, float> *out_scored, u32string *out_winner, bool *tree_full) {
+                  std::unordered_map<u32string, float> *out_scored, u32string *out_winner, bool *tree_full,
+                  const vector<u32string> *ps = nullptr, const vector<u32string> *anchors = nullptr) {
     *tree_full = false;
     const size_t n_syl = keys.size();
     if (!m.bpe_v3 || n_syl == 0 || top.size() != n_syl || tail_ < 0) return false;
+    const bool masked = ps && !ps->empty();
+    if (masked && ps->size() != n_syl) return false;
+    auto &cache = !ps ? bpe_cache_ : masked ? ps_mask_bpe_cache_ : ps_bpe_cache_;
+    auto &bpe_saved_dp_ = cache.dp;
+    auto &bpe_step_sigs_ = cache.sigs;
+    auto &bpe_last_beam_ = cache.width;
     const int BEAM = std::max(4, std::min(beam_w, 12));
     const int PROT_SLOTS = 4;
-    const int MAX_GRAFTS = 20;
+    // Phonoshape already retains dictionary anchors separately. Bound only
+    // the optional word substitutions, never the primary beam or hard mask.
+    const int MAX_GRAFTS = ps ? 8 : 20;
     const bool is_ultra = m.lm.d_model() > 1024;
     // End-of-sentence weight, halved from 0.55 (Large) / 0.70 (Ultra). The full weight lets the tail of a half-typed
     // sentence pull earlier, already displayed characters into a different reading. On eval1 (sentence by sentence,
@@ -4168,7 +4288,7 @@ class NovaLmFilter : public rime::Filter {
     vector<string> raw_codes(n_syl);
     for (size_t k = 0; k < n_syl; ++k) raw_codes[k] = keys[k].size() >= 2 ? keys[k].substr(0, 2) : keys[k];
     vector<char32_t> pinned(n_syl, U'\0');
-    bool all_pinned = true;
+    bool all_pinned = !ps;
     // Frozen blocks (text before a pick, beside a learned boundary, an unchanged input) keep their text like chosen
     // ones: the whole-sentence search must not rewrite them, as the per-block path does not.
     for (const auto &blk : blocks) {
@@ -4180,8 +4300,13 @@ class NovaLmFilter : public rime::Filter {
     }
 
     auto span_matches_pin = [&](size_t i, const u32string &u) -> bool {
+      if (i > n_syl || u.size() > n_syl - i) return false;
       for (size_t off = 0; off < u.size(); ++off) {
         if (pinned[i + off] && pinned[i + off] != u[off]) return false;
+        if (masked) {
+          const auto &mask = (*ps)[i + off];
+          if (!mask.empty() && mask.find(u[off]) == u32string::npos) return false;
+        }
       }
       return true;
     };
@@ -4237,6 +4362,7 @@ class NovaLmFilter : public rime::Filter {
       vector<string> sigs(n_syl);
       for (size_t k = 0; k < n_syl; ++k) {
         string sg = beam_step_key(raw_codes[k], alts);
+        if (masked && !(*ps)[k].empty()) sg += "/" + encode((*ps)[k]);
         if (pinned[k]) {
           sg += '#';
           sg += encode(u32string(1, pinned[k]));
@@ -4254,7 +4380,7 @@ class NovaLmFilter : public rime::Filter {
         ++lcp;
       }
       const size_t reuse = (lcp >= 6) ? (lcp - 5) : 0;
-      beam_from_ = (int)reuse;
+      if (!ps) beam_from_ = (int)reuse;
 
       auto expand_from = [&](size_t i, const vector<BpeHyp> &src_vec, const std::unordered_set<int> &prot_tids,
                              size_t min_dst, vector<vector<BpeHyp>> &dp) {
@@ -4519,6 +4645,10 @@ class NovaLmFilter : public rime::Filter {
         return false;
       }
     }
+    // Piggyback dictionary ranking on the final BPE flush. Do not allocate
+    // another batch just for hints, or count hints as beam survivors.
+    if (anchors && !anchors->empty() && m.lm.size() > before && m.lm.size() + 512 < m.lm.cap())
+      prepare_general_sentences(m, *anchors);
     if (m.lm.size() > before) m.flush();
 
     auto word_ok = [&](const u32string &w, size_t pos) -> bool {
@@ -4618,7 +4748,7 @@ class NovaLmFilter : public rime::Filter {
           j = i;
         }
       }
-      const float memory = sentence_memory_bonus(cands[ci]);
+      const float memory = ps ? 0.f : sentence_memory_bonus(cands[ci]);
       auto with_prior = [&](float score) {
         return score + W_RD * (rd_single + wr_pen) + W_LEX * lex_lp - W_NW * (float)nw + memory;
       };
@@ -6172,9 +6302,8 @@ class NovaLmFilter : public rime::Filter {
   context_helpers::TokenPrefixes token_prefixes_;
   std::unordered_map<u32string, float> hybrid_cache_;
   std::unordered_map<u32string, vector<int>> general_tokens_;
-  vector<vector<BpeHyp>> bpe_saved_dp_;
-  vector<string> bpe_step_sigs_;
-  int bpe_last_beam_ = 0;
+  BpeCache bpe_cache_, ps_bpe_cache_, ps_mask_bpe_cache_;
+  size_t ps_bpe_queries_ = 0, ps_bpe_hits_ = 0;
   static bool ends_with_sentence_break(const u32string &raw) {
     size_t i = raw.size();
     bool saw_newline = false;

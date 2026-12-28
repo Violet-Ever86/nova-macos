@@ -78,7 +78,7 @@ function M.commit(ctx)
 end
 
 local function clear(ctx)
-    for i=1,8 do
+    for i=1,9 do
         for _,part in ipairs({"proof","text","score","tree","readings","pairs"}) do
             ctx:set_property("nova_ps_"..part.."_"..i,"")
         end
@@ -234,6 +234,41 @@ local function pending(raw,previous,paths,preference,prior)
     return true
 end
 
+-- 第九项只供手选。先找模型对上轮首选的另一种续写；若整个前缀消失，
+-- 可接本轮首提议的末字。其他前缀必须两轮都有证据。绝不回流评分或历史。
+local function continuation(ctx,raw,paths,frame)
+    if #paths~=8 or not frame then return end
+    local base,last=paths[1],frame.path.text
+    local n=#base.blocks
+    if frame.raw~=raw:sub(1,-3) or #last==0 then return end
+    local present,prefixes={},{}
+    for _,p in ipairs(paths) do
+        present[p.text]=true
+        if #p.blocks==n then prefixes[p.text:sub(1,utf8.offset(p.text,-1)-1)]=true end
+    end
+    local best,fallback,tail
+    for text in ctx:get_property("nova_ps_proposals"):gmatch("[^\n]+") do
+        if utf8.len(text)==n then
+            local pos=utf8.offset(text,-1)
+            local prefix=text:sub(1,pos-1)
+            tail=tail or text:sub(pos)
+            if not present[text] then
+                if prefix==last then best=text;break end
+                if not fallback and frame.options[prefix] and not prefixes[prefix] then fallback=text end
+            end
+        end
+    end
+    if not prefixes[last] and tail then best=best or last..tail end
+    local text=best or fallback
+    if not text or present[text] then return end
+    local blocks={}
+    for i,b in ipairs(base.blocks) do
+        blocks[i]={edge=b.edge,text=text:sub(utf8.offset(text,i),utf8.offset(text,i+1)-1)}
+    end
+    paths[9]={text=text,blocks=blocks,tail="",score=base.score,prev={},
+              token={text=text,z=decode.readings(base),raw=raw}}
+end
+
 -- librime may stop consuming a translation before the last yield. Finish
 -- the entire graph-building frame first: a suspended coroutine should keep
 -- candidate strings, not every old beam, edge and history snapshot.
@@ -258,7 +293,7 @@ local function compose(raw,env)
         dicts.generation(),revision},"|")
     local old=ctx:get_property("nova_tree_input")
     if env.ps_stamp~=stamp or old=="" then
-        env.ps_history,env.ps_last={},nil
+        env.ps_history,env.ps_last,env.ps_edit={},nil,nil
         env.ps_stamp=stamp
     end
     local history=env.ps_history
@@ -269,23 +304,39 @@ local function compose(raw,env)
             -- Only the visible blocks are needed for pending initials. Do
             -- not retain old beam chains after a mid-sentence edit.
             local frame={raw=old,path={text=winner.text,tail=winner.tail,blocks=winner.blocks}}
-            if prev.ranked and #old<=30 and winner.tail=="" and #winner.blocks*2==#old then
+            if prev.ranked and #old<=126 and winner.tail=="" and #winner.blocks*2==#old then
                 frame.options={}
-                for _,p in ipairs(prev.paths) do
+                for i,p in ipairs(prev.paths) do
+                    if i>8 then break end
                     if p.tail=="" and #p.blocks*2==#old then frame.options[p.text]=true end
                 end
             end
             history[#old]=frame
         end
     end
-    if #raw<=#old or raw:sub(1,#old)~=old then
+    local mask=ctx:get_property("nova_ps_locks")
+    -- 在句中插入再删掉一个键，不应永久丢失该位置之后的前缀证据。
+    -- 只保留一个编辑起点，不缓存候选或分数。原键和锁区间都恢复时，
+    -- 用原历史重新解码；普通追加和末尾退格不额外复制历史。
+    local edit=env.ps_edit
+    if edit and edit.raw==raw and edit.mask==mask then
+        history,env.ps_edit=edit.history,nil
+        env.ps_history=history
+    elseif not edit and prev and prev.raw==old and raw:sub(1,#old)~=old and old:sub(1,#raw)~=raw then
+        env.ps_edit={raw=old,mask=prev.mask,history=history}
+        history={}
+        for size,frame in pairs(env.ps_edit.history) do history[size]=frame end
+        env.ps_history=history
+    elseif edit and ctx:get_property("nova_cursor")=="" then
+        env.ps_edit=nil
+    end
+    if #raw<#old or raw:sub(1,#old)~=old then
         for size,frame in pairs(history) do
             if size>#raw or frame.raw~=raw:sub(1,size) then history[size]=nil end
         end
     end
     local prefix=history[#raw-1]
     local previous=prefix and prefix.raw==raw:sub(1,-2) and prefix.path
-    local mask=ctx:get_property("nova_ps_locks")
     local cache_stamp=stamp.."|"..mask
     if env.ps_cache_stamp~=cache_stamp then
         env.ps_cache,env.ps_cache_stamp={},cache_stamp
@@ -294,8 +345,9 @@ local function compose(raw,env)
     -- Scores before model proposal/term bonuses, both from this graph.
     local preceding=env.ps_cache.beam[#raw-1]
     local held=pending(raw,previous,paths,preference,preceding and preceding[1])
+    local frame
     if held~=true and covered==#raw then
-        decode.expand(ctx,paths,raw,preference,layout,history)
+        frame=decode.expand(ctx,paths,raw,preference,layout,history)
         if held=="compete" or held=="mixed" then
             local found
             for _,p in ipairs(paths) do
@@ -313,7 +365,7 @@ local function compose(raw,env)
     if held~=true and covered==#raw then
         for _,path in ipairs(paths) do path.score=path.score+decode.term_bonus(path) end
     end
-    env.ps_last={raw=raw,paths=paths}
+    env.ps_last={raw=raw,paths=paths,mask=mask}
     ctx:set_property("nova_ps_tail_word",paths[1].token and paths[1].token.text or "")
     local focus=tonumber(ctx:get_property("nova_ps_focus")) or 0
     if focus>0 then
@@ -325,6 +377,7 @@ local function compose(raw,env)
     end
     local rank=held~=true and focus==0 and covered==#raw
     env.ps_last.ranked=rank and mask=="" and ctx:get_property("nova_ps_pins")==""
+    if env.ps_last.ranked then continuation(ctx,raw,paths,frame) end
     ctx:set_property("nova_tree_input",raw)
     ctx:set_property("nova_ps_pick","1")
     ctx:set_property("nova_ps_mode",layout.name)
@@ -337,9 +390,9 @@ local function compose(raw,env)
         local snapshot=tree(raw,p,paths,focus)
         ctx:set_property("nova_ps_tree_"..i,snapshot)
         ctx:set_property("nova_ps_text_"..i,p.text)
-        ctx:set_property("nova_ps_readings_"..i,rank and decode.readings(p) or "")
+        ctx:set_property("nova_ps_readings_"..i,rank and i<=8 and decode.readings(p) or "")
         local delta,supported
-        if rank and i>1 and #raw==2*#p.blocks and #raw<=32 then
+        if rank and i>1 and i<=8 and #raw==2*#p.blocks and #raw<=32 then
             delta,supported=decode.pair_delta(paths[1],p)
         end
         ctx:set_property("nova_ps_pairs_"..i,supported and tostring(delta) or "")
@@ -351,13 +404,16 @@ local function compose(raw,env)
 end
 
 function M.translate(raw,seg,env)
+    -- 局部编辑移动 librime 光标时会同步请求两次临时前缀。
+    -- 它们不是用户退格后的整串，不能用来裁掉后半句的历史。
+    if raw~=env.engine.context.input then return end
     local texts,rank=compose(raw,env)
     if not texts then
         yield(Candidate("nova_ps_raw",seg._start,seg._end,raw,"音形词典不可用"))
         return
     end
-    for _,text in ipairs(texts) do
-        local c=Candidate(rank and "nova_ps" or "nova_ps_local",seg._start,seg._end,text,"")
+    for i,text in ipairs(texts) do
+        local c=Candidate(rank and i<=8 and "nova_ps" or "nova_ps_local",seg._start,seg._end,text,"")
         c.preedit=raw
         yield(c)
     end
@@ -489,7 +545,9 @@ function M.keys(key,ctx)
         return 2
     end
     local next_raw=raw:sub(1,cursor)..ins..raw:sub(cursor+remove+1)
-    if #next_raw>256 then return 1 end
+    -- 64 个双辅音节已用满 256 键。每个音节还可以有一个 /；
+    -- 分隔标记不应挤掉下一音节，非标记键的预算保持不变。
+    if #next_raw>320 or (#next_raw>256 and #next_raw:gsub("/","")>256) then return 1 end
     local updated={}
     for a,v in pairs(pins(ctx)) do
         if v.to<=cursor then updated[a]=v

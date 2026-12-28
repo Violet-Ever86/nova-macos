@@ -50,6 +50,15 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(result["space"]["max_ms"], 51)
         self.assertEqual(result["space"]["over_50_ms"], 1)
 
+    def test_manual_slot_is_not_a_model_slot(self):
+        line = "1\tni\t壬\t{}\t\t" + "\t".join("甲乙丙丁戊己庚辛壬")
+        self.path.write_text(line.format(1))
+        result = benchmark.recall(self.path, {"1": "壬"})
+        self.assertEqual((result["missing_top"], result["in_candidates"]), (1, 1))
+        self.path.write_text(line.format(9))
+        with self.assertRaises(ValueError):
+            benchmark.recall(self.path, {"1": "壬"})
+
     def test_reject_incomplete_commit_trace(self):
         for line in (
             "1\t\t你\t7,8,9,\t",

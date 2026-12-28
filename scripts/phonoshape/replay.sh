@@ -22,7 +22,9 @@ for f in "$SS"/*; do
 done
 printf 'patch:\n  translator/enable_user_dict: false\n' > "$T/user/nova.custom.yaml"
 clang++ -std=c++17 -O2 "$ROOT/scripts/phonoshape/probe.cc" -I"$ROOT" -L"$FW" -lrime.1 -Wl,-rpath,"$FW" -o "$T/probe"
-cd "$APP/Contents/MacOS"
+# Keep relative-path model files inside the temporary session, not the signed app.
+mkdir "$T/work"
+cd "$T/work"
 "$T/probe" "$T/shared" "$T/user" "$T/log"
 if grep -Ei 'lua.*(error|failed)|stack traceback' "$T/log/"* 2>/dev/null >&2; then exit 6; fi
 if [[ -n "${NOVA_PS_SEED_MEMORY:-}" ]]; then

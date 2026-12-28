@@ -64,13 +64,15 @@ def recall(path, expected):
     queried = lost = hits = top = 0
     for (key, want), line in zip(expected.items(), path.read_text().splitlines(), strict=True):
         uid, codes, proposals, pick, tail, *paths = line.split("\t")
-        if uid != key or len(paths) > 8 or len(set(paths)) != len(paths):
+        # Only slots 1..8 participate in ranking. Slot 9 can be picked manually.
+        if (uid != key or len(paths) > 9 or len(set(paths)) != len(paths)
+                or not 1 <= int(pick) <= min(8, len(paths))):
             raise ValueError(f"invalid snapshots: {uid}")
         hits += want in paths
         if proposals and len(codes) == 2 * len(want):
             first = proposals.split()[0]
             queried += 1
-            lost += first not in paths
+            lost += first not in paths[:8]
             top += first == want
     return dict(proposed=queried, missing_top=lost, correct_proposal=top, in_candidates=hits)
 

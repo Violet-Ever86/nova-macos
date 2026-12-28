@@ -2,6 +2,57 @@
 
 这些工具从 nova-macos 根目录运行。只需本地构建，不需要安装输入法，也不接触系统输入源。默认使用 build-release/Build/Products/Release/Squirrel.app；其他构建可通过环境变量 NOVA_APP 指定绝对路径。回放需要 Xcode 命令行工具、Lua 5.3+ 和 Python 3.10+。测试使用临时用户目录，退出时清理。开发回放默认读当前源码中的 Lua 和 schema。设置 NOVA_PS_BUNDLED=1 改读开发版内的副本。两种方式均不代表已验证系统输入源的事件路由。
 
+## 快速回归（单次运行）
+
+从 nova-macos 根目录执行，第一项参数指定待测 app，第二项是尚不存在的结果目录：
+
+```bash
+python3 -B scripts/phonoshape/quick.py build-release/Build/Products/Release/Squirrel.app "$(mktemp -d)/quick"
+```
+
+只用指定 app 的包内资源。每轮从 eval0–2 排除固定专项句，各领域按句长排序分成三组，每组随机抽一句，轮换 12 种组合。同一句、同一上文分别回放普通双拼、智能音形纯双拼、随机混输。另测强制筛字、上下文反转、历史错例和编辑恢复，不计入抽样准确率。只执行一次，不启动定时任务。
+
+默认每轮生成新种子，回放前在结果目录写出 `sample.json`（种子、语料编号、领域、句长和方案组合）。对比改动前后版本时，在命令末尾加 `--seed` 和上次的种子值，使用相同语料及新的输出目录。不同种子的准确率不宜直接当作版本差异。
+
+`summary.json` 的 wins / losses 比较智能音形纯双拼和普通双拼；`cases.json` 保存逐例输出。固定预期、编辑恢复或按键提交不符时退出非零。抽样首选错误单独计数，不代表完整验收；并行运行耗时不是单键延迟。
+
+## 多轮配对抽样：稳定性和补码
+
+在同一份语料上，用相同种子和排除表跑两个不同的包内副本。以下示例要求先指定 BEFORE、AFTER 两个 app 路径。输出目录不能已存在。
+
+```bash
+out=$(mktemp -d)
+python3 -B scripts/phonoshape/sample_health.py "$BEFORE" "$out/before" --seeds 1104636312 2280404571 4282074844 --modes plain random stock
+python3 -B scripts/phonoshape/sample_health.py "$AFTER" "$out/after" --seeds 1104636312 2280404571 4282074844 --baseline "$out/before"
+```
+
+沿用快速回归的分层抽样，轮间按题号去重。复验换新种子，两条命令都加 `--exclude 上一批/rows.json`。各轮合计覆盖组合，不是每句跑全部组合。只使用 eval0–2，不当作盲测。原始上文不写入 rows.json。
+
+- plain / random：连续三个完整音节端点同一位置显示同一字，下一个端点改变时计一次。四个端点字数须分别与已输入音节数相等。lost 为对改错，still_wrong 为其中提交时仍错的次数，corrected 为错改对。切分不齐不算稳定改写。
+- repair / insert：以改动前的纯双拼错位为准，同一位置补一位辅助码和斜杠。分别从头重打、在原句中从右向左移动光标插入。统计改对的目标字 fixed、被改错的其他字 collateral 和整句命中 correct。原句长度不齐列入 skipped，补码后长度不齐另计 unaligned。目标字没排第一不等于违反辅助码条件。
+- 延迟单独串行跑 `cost.py`。默认连续输入，加 `--pause-ms 35` 可在句内两次按键之间停顿；停顿不计入 process_key 耗时。不要同时跑其他回放。
+
+## V15 大模型配对回放
+
+`model_health.py` 在临时用户目录运行指定副本，模型路径只下发给回放会话，不安装模型插件。先指定 BEFORE、AFTER 两个 app 路径和 MODEL 本地模型文件。对照脚本使用同一份语料、种子和排除表。不要在计时期间并跑其他测试。
+
+```bash
+out=$(mktemp -d)
+python3 -B scripts/phonoshape/model_health.py "$BEFORE" "$out/before" --model "$MODEL" --seeds 1382183023 789468461
+python3 -B scripts/phonoshape/model_health.py "$AFTER" "$out/after" --model "$MODEL" --seeds 1382183023 789468461 --require-bpe --baseline "$out/before"
+```
+
+每个种子从 eval0–2 抽取 12 个不同领域的 4–16 字句子，按长度分层、跨轮去重，每种组合每轮一次。固定专项句不进入抽样；可用 `--exclude` 排除之前的 rows.json（可传多个）。同句分别测普通双拼、音形纯双拼、随机混输，另测各组合的强制辅助码。内置模型对照去掉 `--model` 和 `--require-bpe`。
+
+queries 统计本轮得到非空 BPE 提议的查询次数，不是命中率。`--require-bpe` 在没有成功提议时退出非零，不能拿只做终排的结果冒充搜索已生效。paired.json 的 added/lost 统计目标句进入/离开可见候选集（含首选）；wins/losses 只算上屏全句。普通双拼逐键原始输入、首选、词块树、提交的指纹必须一致。wall 为单次回放的 process_key 时间，不含空格、模型预热或前端绘制，不能代替专门的延迟门禁。
+
+## V16 搜索与前文复核
+
+- V16 对 BPE 同一读音和掩码的最后一次查询做精确缓存。词典首选与上文必须一致；更换模型或重置前缀树时清空。合批提示只预计算词典句的前缀，不参与候选排序。独立音形通道限制可选的词典替换数量，不改变普通双拼的搜索宽度。
+- `model_health.py` 的 `summary.json` 中，`queries` 包含命中缓存的非空提议，`cached` 是其中直接复用的次数。`rank_batches` 是终排还需新增模型节点的次数，`ranks` 是终排次数。旧构建不提供的计数可能缺失，不按零处理。减少批次不等同于同比例降低单键延迟。
+- 逐字模型只复核同一切分中连续三次出现的词典长词。如果模型仅改动该词首字，替换写法未收录，可以让原词带着相同右文参加评分。末字对新写法的条件概率更高时不恢复旧词。此复核不覆盖大模型、辅助码混输或用户固定的字块。
+- 逐键对照需同时检查首选和可见备选。可见目标句命中数相同，不代表所有备选文字和顺序一致。
+
 ## 试打
 
 try.py 和扩展试打在未设置 NOVA_APP 时优先使用 .scratch/phonoshape-v5/Build/Products/Release/Squirrel.app，缺失时依次回退到同结构的 phonoshape-v4、phonoshape-v3、phonoshape-v2、phonoshape-dev。自动选择时使用包内 Lua，避免错配旧版模型插件。切到英文键盘，在终端执行：
@@ -13,6 +64,53 @@ try.py 和扩展试打在未设置 NOVA_APP 时优先使用 .scratch/phonoshape-
 默认自然码双拼配自然码辅助码。试打 uiys，接着按 /，再输入 ciys/，最后按空格。试打工具显示原始按键、首选和编号备选。Tab 聚焦，Esc 清空或退出焦点，Ctrl+C 退出。确认仅在终端显示，不学习，也不会把文字写入其他应用。不要把敏感文本作为命令行上文。
 
 插件中心试用需要支持 phonoshape 的宿主。离线包的使用说明见 nova-plugins/examples/smart-phonoshape/README.md。旧版不支持本类型，不要绕过校验复制文件。
+
+### V12 右文纠错、末位备选与长句试打
+
+V12 仍用独立的智能音形通道；必须显式指定版本，不替换普通双拼或默认试打版本。
+
+    python3 -B scripts/phonoshape/try.py --build v12 --sp sogou --aux flypy --case 2714
+
+输入 `vhsjbadgiileyij;`，末尾是英文分号。打到 `yi` 时暂显「张三把灯吃了一」，补完 `j;` 应改为「张三爸等吃了一惊」。退格后再补分号，空格确认。前文由语料提供，不要另行输入。去掉 `--case` 就不再有同一上文。
+
+    python3 -B scripts/phonoshape/try.py --build v12 --sp flypy --aux flypy
+
+输入 `ullirfvingmddc`，首选「双立人只能买到」。此时按数字 8 选「双立人只能买刀」。重新打一次，按空格仍选原首选。这里测试的是备选能否手选，不是模型已经选对。终端默认从 1 开始编号，其他界面以实际显示的编号为准。
+
+- 旧字对即使在词典中也可能跨词界。若模型前两条提议右文相同、均支持改掉同一位置的旧字，不再给首提议扣旧词保护分。并非直接指定胜者。
+- 模型仍只排前八条。完整纯双拼在有连续历史时，可额外提供一条仅供手选的快照。它使用当前读音和键区间，不参与后续前缀投票。焦点、固定字、显式辅助码和待定尾键不触发该补位。
+- 稳定前文与词典尾词组合的上限由 32 字扩至 64 字。更长的纯双拼在 33 至 64 字之间可以补入相邻两个多字词结尾，仍由模型终排。旧前文没有额外保底分。
+
+按下方 V11 方法把构建名改成 v11、v12 比较。V12 另记录 unique_drops（配对后各自独有的目标前缀消失次数）、unique_recalled（只有一版末尾仍可见的句数）、long_lost 和 long_corrected（第 17 个及以后完整端点的稳定字改错和纠正）。unique_correct_chars 在两版提交长度均等于目标字数时，统计只有本版正确的字位；两版整句都错也计入。aligned_commits 为可比较句数。
+
+### V11 同右文复核实验
+
+指定本地隔离副本，不改变默认试打版本：
+
+    python3 -B scripts/phonoshape/try.py --build v11 --sp mspy --aux flypy --case 2943
+    python3 -B scripts/phonoshape/try.py --build v11 --aux moqi --case 4103
+
+第一例输入 lkdbklilybsjlpie，退格再补 e，空格确认「老豆开柴油三轮车」。第二例沿用下方 V10 的「卡摩牌」回放。
+
+完整纯双拼在 4 至 16 字时，只复核已有相同右文的两种写法。旧字需连续三个完整音节端点不变，分歧后还要有两个未变的字。单字检查模型是否退回首频字，双字检查旧词是否有词典支持。只调整分数，不固定文字。17 至 32 字允许把稳定前文与词典尾词组合，仍按原句末规则终排。已知风险：旧词也可能只是同音误选，复核会延迟甚至挡住后续纠正。
+
+用同一批语料比较两份本地构建。请先确认副本完整；下例只读包内资源，回放输出写入新目录：
+
+    out="$(mktemp -d)"
+    for build in v10 v11; do
+        app="$PWD/.scratch/phonoshape-$build/Build/Products/Release/Squirrel.app"
+        NOVA_APP="$app" NOVA_PS_BUNDLED=1 python3 -B scripts/phonoshape/stability.py record "$out/$build" --split eval2 --stride 4 --offset 0
+    done
+    python3 -B scripts/phonoshape/stability.py compare "$out/v10" "$out/v11"
+    NOVA_APP="$app" python3 -B scripts/phonoshape/paired.py "$out/stock-v11" --split eval2 --stride 4 --offset 0 --retry
+
+record 支持 eval0、eval1、eval2，按 offset 起点每 stride 条取一条，轮换 12 种组合。--mode 可选 plain、one、two、random、force。每条打完后退格一次、重打末键并空格确认。不保存上文。对照目录必须使用相同分片、编码和顺序。报告在第二个目录的 stability.json，保留报告后清理临时目录。
+
+- correct 按实际确认计；recalled 看首次打完时的首选和可见备选。drops 表示目标前缀在上一个完整端点可见、下一个完整端点消失，不等于首选易位。
+- lost 和 corrected 按下方 V10 口径计数。unique_lost、unique_corrected 只计本版本独有的事件，按语料 ID、音节端点、字位和变化方向配对；总数不变也须检查差异。
+- jumps 统计相邻完整端点首选都正确、中间按键却丢失旧前缀的区间。paired_jumps 仅统计两版本共同符合条件的区间（comparable）。
+- back_changed、retry_changed 分别比较退格、重打后与首次同位置的首选和备选顺序。提前上屏、原码异常、强制筛字违规、空格与面板不一致会中止比较。
+- 最后一条命令额外对比同一构建中的普通双拼与音形纯双拼，结果写入 stock-v11/paired.json。--retry 使两边都先退格再重打末键，以重打后的首选和实际提交为准。
 
 ### V10 逐键前缀保护实验
 

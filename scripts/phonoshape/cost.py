@@ -40,7 +40,9 @@ def parse(output, metrics, expected):
     return wall, cpu, tops, counters
 
 
-def run(source, before, after, out, stock=False):
+def run(source, before, after, out, stock=False, pause_ms=0):
+    if not 0 <= pause_ms <= 1000:
+        raise ValueError("pause must be 0..1000 ms")
     expected, batch = [], []
     seen = set()
     for line in source.read_text().splitlines():
@@ -63,6 +65,7 @@ def run(source, before, after, out, stock=False):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("NOVA_PS_") and k != "NOVA_CHECK_PS_STORE"}
         env.update(NOVA_APP=str(app.resolve()), NOVA_PS_BUNDLED="1", NOVA_PS_METRICS="1")
+        env["NOVA_PS_PAUSE_MS"] = str(pause_ms)
         ordinary = stock and label == "before"
         keys = "".join("\t".join([uid, ctx, sp, "-" if ordinary else aux, raw]) + "\n"
                        for uid, ctx, sp, aux, raw in batch)
@@ -85,7 +88,7 @@ def run(source, before, after, out, stock=False):
         del group["tops"]
         for k in ("wall", "cpu"):
             group[k] = latency(group[k])
-    report = dict(sentences=len(expected), stock=stock, changed=changed, **results)
+    report = dict(sentences=len(expected), stock=stock, pause_ms=pause_ms, changed=changed, **results)
     (out / "cost.json").write_text(json.dumps(report, indent=2) + "\n")
     print("changed endpoints", len(changed))
 
@@ -97,5 +100,6 @@ if __name__ == "__main__":
     parser.add_argument("after", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--stock", action="store_true", help="use ordinary shuangpin for before")
+    parser.add_argument("--pause-ms", type=int, default=0, help="idle time between measured keys, excluded from latency")
     args = parser.parse_args()
     run(**vars(args))

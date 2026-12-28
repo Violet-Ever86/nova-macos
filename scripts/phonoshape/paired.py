@@ -8,7 +8,7 @@ from pathlib import Path
 from trial import Codec, LAYOUTS, ROOT, SHAPES, live_batch, measure, read_corpus
 
 
-def replay(rows, mode, folder):
+def replay(rows, mode, folder, retry=False):
     batch, codecs = [], {}
     for i, row in enumerate(rows):
         sp = LAYOUTS[i % len(LAYOUTS)]
@@ -18,11 +18,18 @@ def replay(rows, mode, folder):
         parts = codecs[sp, aux].pieces(row, mode)
         if any(len(part) != 2 for part in parts):
             raise ValueError(f"not complete shuangpin: {row['id']}")
+        raw = "".join(parts)
+        keys = [*raw, "{bs}", raw[-1], "{space}"] if retry else [*raw, "{space}"]
         batch.append(dict(id=row["id"], sp=sp, aux="-" if mode == "stock" else aux,
                           mode=mode, parts=parts, context=row["context"], target=row["sentence"],
-                          keys=[*"".join(parts), "{space}"]))
+                          keys=keys))
     with (folder / f"{mode}.log").open("w") as log:
         for case, states in live_batch(batch, log):
+            if retry:
+                if states[-4]["commit"] or states[-3]["commit"]:
+                    raise ValueError(f"early commit: {mode}/{case['id']}")
+                # Compare the actual retyped endpoint, not the first preview.
+                states = states[:-4] + states[-2:]
             # measure only consults the auxiliary table in force mode.
             result = measure(case, states, None)
             if result["faults"]:
@@ -32,18 +39,25 @@ def replay(rows, mode, folder):
                        ends=[s["top"] for s in states[1:-1:2]])
 
 
+def rewrite_events(ends, target):
+    """Yield 1-based endpoint, character and outcome after three aligned votes."""
+    if not target or len(ends) != len(target):
+        raise ValueError("incomplete endpoints")
+    for k in range(3, len(ends)):
+        if any(len(ends[i]) != i + 1 for i in range(k - 3, k + 1)):
+            continue  # A different segmentation is not a character rewrite.
+        for j, old in enumerate(ends[k - 3]):
+            new = ends[k][j]
+            if old != new and old == ends[k - 2][j] == ends[k - 1][j]:
+                kind = "lost" if old == target[j] else "corrected" if new == target[j] else "other"
+                yield k + 1, j + 1, kind
+
+
 def stable_rewrites(rows):
     """Count character changes after three matching, aligned full syllable endpoints."""
     counts = Counter(lost=0, corrected=0, other=0)
     for row in rows:
-        ends, target = row["ends"], row["target"]
-        for k in range(3, len(ends)):
-            if any(len(ends[i]) != i + 1 for i in range(k - 3, k + 1)):
-                continue  # A different segmentation is not a character rewrite.
-            for j, old in enumerate(ends[k - 3]):
-                new = ends[k][j]
-                if old != new and old == ends[k - 2][j] == ends[k - 1][j]:
-                    counts["lost" if old == target[j] else "corrected" if new == target[j] else "other"] += 1
+        counts.update(kind for _, _, kind in rewrite_events(row["ends"], row["target"]))
     return counts
 
 
@@ -89,15 +103,19 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--split", choices=["eval0", "eval1", "eval2"], default="eval2")
     parser.add_argument("--stride", type=int, default=4)
+    parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--retry", action="store_true", help="backspace and retype the last key")
     args = parser.parse_args()
-    if args.stride < 1:
-        parser.error("stride must be positive")
+    if not 0 <= args.offset < args.stride:
+        parser.error("require 0 <= offset < stride")
     rows = read_corpus(ROOT.parent / "nova-eval/data/nova-eval.tsv")
-    rows = [r for r in rows if r["split"] == args.split][::args.stride]
+    rows = [r for r in rows if r["split"] == args.split][args.offset::args.stride]
+    if not rows:
+        parser.error("empty slice")
     args.out.mkdir(parents=True, exist_ok=False)
     results = []
     for mode in ("stock", "plain"):
-        data = list(replay(rows, mode, args.out))
+        data = list(replay(rows, mode, args.out, args.retry))
         if [r["id"] for r in data] != [r["id"] for r in rows]:
             raise ValueError(f"incomplete replay: {mode}")
         with (args.out / f"{mode}.jsonl").open("w") as out:
@@ -105,7 +123,7 @@ def main():
                 print(json.dumps(item, ensure_ascii=False), file=out)
         results.append(data)
     report = compare(*results)
-    report.update(split=args.split, stride=args.stride,
+    report.update(split=args.split, stride=args.stride, offset=args.offset, retry=args.retry,
                   stable_rewrites={mode: stable_rewrites(rows)
                                    for mode, rows in zip(("stock", "plain"), results)})
     (args.out / "paired.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

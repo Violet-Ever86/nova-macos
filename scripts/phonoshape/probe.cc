@@ -43,6 +43,16 @@ int main(int argc, char** argv) {
   };
   auto put = [&](const char* k, string v) { a->set_property(s, k, v.c_str()); };
   a->set_option(s, "zrm", True);
+  // A model override is local to the isolated replay session. Give the async
+  // loader time to swap weights even when the built-in model is ready first.
+  if (const char* model = getenv("NOVA_PS_REPLAY_MODEL")) {
+    put("nova_lm_model", model);
+    for (int i = 0; i < 60; ++i) {
+      a->process_key(s, 'a', 0);
+      a->clear_composition(s);
+      this_thread::sleep_for(chrono::milliseconds(100));
+    }
+  }
   for (int i = 0; i < 100 && get("nova_lm_ready") != "1"; ++i) {
     a->process_key(s, 'a', 0);
     a->clear_composition(s);
@@ -55,12 +65,17 @@ int main(int argc, char** argv) {
   // Optional diagnostics for benchmark datasets only. Never trace live typing.
   const bool measure = getenv("NOVA_PS_PERF") != nullptr;
   const bool metrics = getenv("NOVA_PS_METRICS") != nullptr;
+  const char* pause = metrics ? getenv("NOVA_PS_PAUSE_MS") : nullptr;
+  const int pause_ms = pause ? atoi(pause) : 0;
+  if (pause_ms < 0 || pause_ms > 1000) return 5;
+  const bool matrix = getenv("NOVA_PS_MATRIX") != nullptr;
   ofstream trace;
   if (auto path = getenv("NOVA_PS_TRACE")) {
     trace.open(path);
     if (!trace) return 6;
   }
-  if (trace.is_open() || measure || metrics) put("nova_ps_measure", "1");
+  if (trace.is_open() || measure || metrics || (matrix && getenv("NOVA_PS_REPLAY_MODEL")))
+    put("nova_ps_measure", "1");
   string line;
   while (getline(cin, line)) {
     vector<string> f;
@@ -116,6 +131,9 @@ int main(int argc, char** argv) {
         committed += c.text;
         a->free_commit(&c);
       }
+      // Let background work proceed without charging the pause to process_key.
+      if (numeric && pause_ms && p < line.size())
+        this_thread::sleep_for(chrono::milliseconds(pause_ms));
     }
     string top;
     RIME_STRUCT(RimeContext, cx);
@@ -156,8 +174,16 @@ int main(int argc, char** argv) {
         if (end == string::npos) break;
         pos = end + 1;
       }
-      cout << (raw ? raw : "") << '\t' << top << '\t' << committed << '\t'
-           << choices << endl;
+      cout << (raw ? raw : "") << '\t' << top << '\t' << committed << '\t' << choices;
+      if (matrix) {
+        cout << '\t' << us << '\t';
+        // Preserve the ordinary tree byte for byte, including control characters.
+        if (f[3] == "-") {
+          const char* digits = "0123456789abcdef";
+          for (unsigned char c : tree) cout << digits[c >> 4] << digits[c & 15];
+        }
+      }
+      cout << endl;
       continue;
     }
     if (trace.is_open() && f[3] != "-" && f[1] != "+" &&
@@ -182,6 +208,11 @@ int main(int argc, char** argv) {
     cerr << "ps_tree_retries=" << (retries.empty() ? "0" : retries) << endl;
     if (metrics) cerr << "ps_rank_batches=" << get("nova_ps_batches") << endl;
     if (metrics) cerr << "ps_parents=" << get("nova_ps_parents") << endl;
+  }
+  if (matrix && getenv("NOVA_PS_REPLAY_MODEL")) {
+    cerr << "ps_bpe_queries=" << get("nova_ps_bpe_queries") << endl;
+    cerr << "ps_bpe_hits=" << get("nova_ps_bpe_hits") << endl;
+    cerr << "ps_rank_batches=" << get("nova_ps_batches") << endl;
   }
   a->destroy_session(s);
   a->finalize();

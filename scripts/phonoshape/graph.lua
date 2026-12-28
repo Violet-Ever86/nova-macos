@@ -180,8 +180,103 @@ do
     history[4].options={["你好"]=true}
     history[6].raw="nihkme"
     assert(run()<0) -- stale history must behave like a cold start
+    -- A BPE query must use this cut’s dictionary anchor. A previously
+    -- stable prefix alone must not add a new, unsupported fourth proposal.
+    function mock:get_property(k)
+        if k=="nova_ps_proposals" then
+            assert(self.nova_ps_base=="你好嘛啊" and self.nova_ps_query==raw)
+            return "泥好吗啊\n泥好嘛啊\n泥好马啊"
+        end
+        return ""
+    end
+    assert(not run())
+    history[6].raw="nihkma"
+    assert(not run())
 end
 
+-- A long word may ask for an equal-suffix comparison, not a forced winner.
+-- Stale frames, a pin or a different model must clear the request.
+do
+    local raw="bukesiyilemaaa"
+    local ctx={}
+    function ctx:set_property(k,v) self[k]=v end
+    function ctx:get_property(k)
+        if k=="nova_ps_proposals" then return "部可思议了吗啊\n部可思议了嘛啊\n部可思议了马啊" end
+        if k=="nova_ps_char_search" then return self.char and "1" or "" end
+        return self[k] or ""
+    end
+    local function path(n)
+        local p={blocks={},text="",score=0,tail=""}
+        for i,ch in ipairs({"不","可","思","议","了","吗","啊"}) do
+            if i>n then break end
+            p.blocks[i]={text=ch,edge={from=2*i-2,to=2*i,aux="",z=raw:sub(2*i-1,2*i)}}
+            p.text=p.text..ch
+        end
+        return p
+    end
+    local history={}
+    for i=4,6 do
+        local p=path(i)
+        history[2*i]={path=p,raw=raw:sub(1,2*i),options={[p.text]=true}}
+    end
+    local function run(pin)
+        local p=path(7)
+        p.token={text="了吗啊",edges={1,2,3},z="lemaaa"}
+        p.prev={token={text="不可思议",edges={1,2,3,4},z="bukesiyi"}}
+        p.blocks[1].edge.pin=pin
+        local paths={p}
+        decoder.expand(ctx,paths,raw,none,layout,history)
+        assert(paths[1]==p and #paths<=8)
+        return ctx.nova_ps_recheck
+    end
+    ctx.char=true
+    assert(run():find("部可思议了吗啊\n不可思议了吗啊\n",1,true)==1)
+    assert(run("不")=="")
+    ctx.char=false
+    assert(run()=="")
+    ctx.char=true
+    history[8].raw="stale"
+    assert(run()=="")
+end
+
+-- Mixed endpoints are indexed in raw keys, not 2 * syllable count.
+do
+    local mock={}
+    function mock:set_property(k,v) self[k]=v end
+    function mock:get_property(k)
+        if k=="nova_ps_proposals" then return "泥好吗啊\n泥好吗阿" end
+        return ""
+    end
+    local function path(n)
+        local p={blocks={},score=0,tail="",text=""}
+        local pos=0
+        for i,ch in ipairs({"你","好","吗","啊"}) do
+            if i>n then break end
+            local e={from=pos,z=({"ni","hk","ma","aa"})[i],aux=i==2 and "n" or ""}
+            pos=pos+2+#e.aux
+            e.to=pos
+            p.blocks[i]={edge=e,text=ch}
+            p.text=p.text..ch
+        end
+        return p
+    end
+    local function score(raw,history,pin)
+        local base=path(4)
+        base.blocks[1].edge.pin=pin
+        local paths={base}
+        decoder.expand(mock,paths,raw,none,layout,history)
+        assert(#paths<=8 and paths[1]==base)
+        for _,p in ipairs(paths) do assert(p.blocks[2].text=="好") end
+        return base.score
+    end
+    local raw="nihknmaaa"
+    local history={}
+    for i,n in ipairs({2,5,7}) do history[n]={raw=raw:sub(1,n),path=path(i)} end
+    assert(score(raw,history)>0)
+    assert(score(raw,history,"你")==0)
+    history[5].path.blocks[1].edge.to=3
+    assert(score(raw,history)==0)
+end
 local cache={}
 decoder.decode(layout,("e"):rep(26),{},function(z,keys)
     return z=="ee" and #keys==4 and 100 or 0
@@ -216,6 +311,7 @@ for i=1,64 do
     local co=coroutine.create(translator.translate)
     paused[i]=co
     local raw=i%2==0 and "nihk" or "nirehk"
+    ctx.input=raw
     local ok,c=coroutine.resume(co,raw,{_start=0,_end=#raw},env)
     assert(ok,c)
     assert(c.text=="你好" and coroutine.status(co)=="suspended")
@@ -237,6 +333,7 @@ end
 ctx.nova_tree_input=""
 local raw="jyvirvrgyb"
 for i=1,#raw do
+    ctx.input=raw:sub(1,i)
     local ok,c=coroutine.resume(coroutine.create(translator.translate),
         raw:sub(1,i),{_start=0,_end=i},env)
     assert(ok,c)

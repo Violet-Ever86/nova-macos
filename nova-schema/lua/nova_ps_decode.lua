@@ -533,8 +533,8 @@ end
 
 -- 只查看上一轮完整纯双拼的候选。稳定度按连续完整音节计算，
 -- 不把待定声母的重复显示算作一次支持。离光标越近，上限越低。
-local function advance(texts,base,raw,history)
-    if not history or #texts<4 or #raw<8 or raw:find("[^a-z;]") then return end
+local function previous_frames(texts,base,raw,history)
+    if not history or #texts<3 or #raw<8 or raw:find("[^a-z;]") then return end
     local n=#base.blocks
     local frames={}
     for k=1,math.min(n-1,5) do
@@ -543,7 +543,12 @@ local function advance(texts,base,raw,history)
         if not frame or not frame.options or frame.raw~=raw:sub(1,size) then break end
         frames[k]=frame
     end
-    if #frames<2 then return end
+    if #frames>=2 then return frames end
+end
+
+local function advance(texts,base,frames)
+    if not frames then return end
+    local n=#base.blocks
     local last=frames[1].path
     local function age(at)
         for k=2,#frames do
@@ -570,6 +575,7 @@ local function advance(texts,base,raw,history)
         end
     end
 
+    if n>16 or #texts<4 then return nil,nil,anchor end
     -- 旧备选必须有本轮右文支持：仅恢复一个词典也支持的稳定字，
     -- 其余位置（含新尾字）全部取自本轮同一提议。
     local function char(text,j)
@@ -625,9 +631,158 @@ local function reserve(texts,carry,anchor)
     end
 end
 
+-- 同一右文必须已经有两条纯音路径。只比较远处的孤立改字，
+-- 避开正在延长的词；不改变分词、尾词或候选编号。
+local function review(paths,frames,texts)
+    if not frames or #frames<3 or not texts or #texts<3 then return end
+    local last=frames[1].path.blocks
+    local n=#last+1
+    local function stable(j)
+        local ch=last[j].text
+        return frames[2].path.blocks[j].text==ch and frames[3].path.blocks[j].text==ch
+    end
+    local function at(text,j)
+        return text:sub(utf8.offset(text,j),utf8.offset(text,j+1)-1)
+    end
+    local by_text={}
+    for _,p in ipairs(paths) do
+        if #p.blocks==n then by_text[p.text]=p end
+    end
+    local leader=by_text[texts[1]]
+    if not leader then return end
+    local function check(p)
+        local a=p.blocks
+        if #a~=n then return end
+        for j=1,n-3 do
+            if a[j].text~=last[j].text and stable(j) then
+                local k=a[j+1].text==last[j+1].text and j or j+1
+                if k>n-3 or a[k+1].text~=last[k+1].text or a[k+2].text~=last[k+2].text then return end
+                local left,right=utf8.offset(p.text,j),utf8.offset(p.text,k+1)
+                local prev=last[j].text
+                if k>j then prev=prev..last[k].text end
+                local peer=by_text[p.text:sub(1,left-1)..prev..p.text:sub(right)]
+                if not peer then return end
+                if k>j and stable(k) then
+                    -- 首提议与次提议在相同右文下都要求改同一个字时，
+                    -- 旧字对可能横跨词界。交还模型，不扣分也不强选。
+                    if p==leader and texts[2]:sub(utf8.offset(texts[2],k+1))==p.text:sub(right)
+                        and (at(texts[2],j)==a[j].text or at(texts[2],k)==a[k].text) then return end
+                    -- 连续两字只能保护已收录的词对，不挡真词纠错。
+                    local z=a[j].edge.z..a[k].edge.z
+                    if pair_score(z,prev)>0 and pair_score(z,a[j].text..a[k].text)==0 then
+                        p.score=p.score-4
+                    end
+                elseif k==j and p==leader then
+                    -- 首提议退回首频字，两个次选均不支持该改写。
+                    local list=lookup(a[j].edge.z)
+                    if list and list[1][1]==a[j].text and at(texts[2],j)~=a[j].text
+                        and at(texts[3],j)~=a[j].text then
+                        peer.score=peer.score+4
+                    end
+                end
+                return -- 每条路径最多复核第一处稳定字分歧
+            end
+        end
+    end
+    for _,p in ipairs(paths) do check(p) end
+end
+
+-- 只比较连续完整音节。前一次若重新切分、带待定尾巴或改变读音，
+-- 就不能把它当成同一字位的支持票。待定声母和辅助码不重复计票。
+local function stable_prefix(base,raw,history)
+    local blocks=base.blocks
+    local n=#blocks
+    if not history or n<4 or base.tail~="" then return end
+    local votes={}
+    for k=1,math.min(5,n-1) do
+        local size=blocks[n-k].edge.to
+        local f=history[size]
+        if not f or f.raw~=raw:sub(1,size) or f.path.tail~="" or #f.path.blocks~=n-k then break end
+        for j,b in ipairs(f.path.blocks) do
+            local e=blocks[j].edge
+            if b.edge.from~=e.from or b.edge.to~=e.to or b.edge.z~=e.z then return end
+        end
+        votes[k]=f.path.blocks
+    end
+    if #votes<3 then return end
+    local stable={}
+    for j=1,n-3 do
+        local ch=votes[1][j].text
+        local age=1
+        for k=2,math.min(#votes,n-j) do
+            if votes[k][j].text~=ch then break end
+            age=k
+        end
+        if age>=3 then stable[j]={text=ch,age=age} end
+    end
+    return stable
+end
+
+-- 保留本轮的右文，只让远端旧写法再竞争一次。词典对新字的支持
+-- 强于旧字时放行；多处变化的代价有总上限，不把旧首选锁死。
+local function continuity(base,text,stable)
+    if not stable or not text then return end
+    local chars={}
+    for _,cp in utf8.codes(text) do chars[#chars+1]=utf8.char(cp) end
+    local blocks=base.blocks
+    local cost=0
+    for j=1,#chars-3 do
+        local old=stable[j]
+        if old and old.text~=chars[j] then
+            local function evidence(c)
+                local z=blocks[j].edge.z
+                local right=pair_score(z..blocks[j+1].edge.z,c..chars[j+1])
+                if j==1 then return right end
+                return right+pair_score(blocks[j-1].edge.z..z,chars[j-1]..c)
+            end
+            local before,after=evidence(old.text),evidence(chars[j])
+            -- 词典只支持孤立的旧字时，不能借另一种分词压住完整的新词。
+            local supported=blocks[j].text==old.text and (before>after or blocks[j+1].text==chars[j+1])
+            -- 新右文重复了替代字（如同一句中再次出现同一代词），允许模型纠偏。
+            if supported and before>=after and not text:find(chars[j],utf8.offset(text,j+1),true) then
+                chars[j]=old.text
+                cost=cost+old.age+math.min(2,(#chars-j-3)*0.5)
+            end
+        end
+    end
+    if cost>0 then return table.concat(chars),math.min(8,cost) end
+end
+
+-- 模型可能把长词首字换成同音字，整条提议却继续借用原词的词频。
+-- 只给连续三次出现的完整长词保留一次同右文对照，不在这里改分。
+local function word_peer(base,frames,lead)
+    if not frames or #frames<3 or not lead then return end
+    local n=#base.blocks
+    local at=n
+    while base and base.token and base.token.edges do
+        local t=base.token
+        local first=at-#t.edges+1
+        if #t.edges>=3 and at<=n-3 then
+            local a,b=utf8.offset(lead,first),utf8.offset(lead,at+1)
+            local replacement=lead:sub(a,b-1)
+            local rest=utf8.offset(t.text,2) -- Lua 5.5 还返回字符末字节位置。
+            if replacement~=t.text and lead:sub(utf8.offset(lead,first+1),b-1)==t.text:sub(rest) then
+                for k=1,3 do
+                    local text=frames[k].path.text
+                    if text:sub(1,a-1)~=lead:sub(1,a-1) or text:sub(a,a+#t.text-1)~=t.text then return end
+                end
+                local freq=0
+                for _,v in ipairs(lookup(t.z) or {}) do
+                    if v[1]==replacement then return end
+                    if v[1]==t.text then freq=v[2] end
+                end
+                if freq>0 then return lead:sub(1,a-1)..t.text..lead:sub(b),math.log(1+freq) end
+            end
+        end
+        at=first-1
+        base=base.prev
+    end
+end
+
 -- 先圈定需要保留的路径，再替换末尾候选。不能边去重边覆盖：
 -- 模型首选可能恰好在词典第七位，若让后续提议覆盖该槽位就会丢掉首选。
 function M.expand(ctx,paths,raw,preference,layout,history)
+    ctx:set_property("nova_ps_recheck","")
     local plain,shape
     local existing={}
     for _,p in ipairs(paths) do
@@ -643,7 +798,8 @@ function M.expand(ctx,paths,raw,preference,layout,history)
     if plain then keep[plain]=true end
     if shape then keep[shape]=true end
     local added={}
-    local function propose(base,masked,limit)
+    local frames,proposals
+    local function propose(base,masked,limit,spare)
         if not base or #base.blocks<3 or #base.blocks>64 then return end
         local codes,parts,masks={},{},{}
         for i,b in ipairs(base.blocks) do
@@ -682,6 +838,18 @@ function M.expand(ctx,paths,raw,preference,layout,history)
         ctx:set_property("nova_ps_prefill",table.concat(hints,"\n"))
         ctx:set_property("nova_ps_proposals","")
         ctx:set_property("nova_ps_mask",masked and table.concat(masks,"|") or "")
+        ctx:set_property("nova_ps_base",base.text)
+        ctx:set_property("nova_ps_char_search","")
+        -- BPE 的末字可能和前字合成一个 token。只在最后一次查询提示完整
+        -- 词典句，由模型去掉末 token；提示只用于合批，不是候选提议。
+        local anchors={}
+        if not masked or not plain then
+            for i=1,math.min(#paths,8) do
+                local p=paths[i]
+                if p.tail=="" and p~=base then anchors[#anchors+1]=p.text end
+            end
+        end
+        ctx:set_property("nova_ps_bpe_anchors",table.concat(anchors,"\n"))
         ctx:set_property("nova_ps_query",z)
         local texts={}
         for text in ctx:get_property("nova_ps_proposals"):gmatch("[^\n]+") do
@@ -691,15 +859,77 @@ function M.expand(ctx,paths,raw,preference,layout,history)
             end
         end
         local carried,bonus,anchor
-        if limit==5 then
-            carried,bonus,anchor=advance(texts,base,raw,history)
-            supplement(texts,base,existing)
-            if carried or anchor then reserve(texts,carried,anchor) end
+        if spare then
+            frames=previous_frames(texts,base,raw,history)
+            carried,bonus,anchor=advance(texts,base,frames)
+            if limit==5 then
+                proposals=texts
+                supplement(texts,base,existing)
+                if carried or anchor then reserve(texts,carried,anchor) end
+            elseif anchor then
+                -- 长句只查三条提议。句末真词可能与前一真词相连，
+                -- 允许保留这两个词，而不必连前面几十字都换成词典路径。
+                local function append(text)
+                    for _,v in ipairs(texts) do if v==text then return end end
+                    texts[#texts+1]=text
+                    limit=#texts
+                end
+                append(anchor)
+                local prev=base.prev and base.prev.token
+                if #codes>32 and prev and prev.edges and #prev.edges>=2 then
+                    local first=#codes-#base.token.edges-#prev.edges+1
+                    if first>1 then
+                        append(anchor:sub(1,utf8.offset(anchor,first)-1)..prev.text..base.token.text)
+                    end
+                end
+            end
+        end
+        if spare and ctx:get_property("nova_ps_char_search")=="1" then
+            local peer,evidence=word_peer(base,frames,texts[1])
+            if peer then
+                local found=false
+                for i=1,limit do if texts[i]==peer then found=true;break end end
+                if not found and limit<6 then
+                    limit=math.min(limit,#texts)+1
+                    texts[limit]=peer
+                end
+                ctx:set_property("nova_ps_recheck",table.concat({texts[1],peer,evidence},"\n"))
+            end
+        end
+        -- 纯双拼沿用 advance/review；显式筛字不叠加稳定奖励。
+        local restored,weight
+        if masked and not plain and texts[1] and not raw:find("/",1,true) then
+            local stable=stable_prefix(base,raw,history)
+            restored,weight=continuity(base,texts[1],stable)
+            if not restored and texts[2] then
+                local alt,cost=continuity(base,texts[2],stable)
+                if alt==texts[1] then restored,weight=alt,cost end
+            end
+            if restored and not allow(layout,parts,restored) then restored=nil end
+            -- 不把历史证据借给同字异切的路径。
+            local match=existing[restored]
+            if match then
+                if #match.blocks~=#parts or match.tail~="" then restored=nil end
+                for j,b in ipairs(match.blocks) do
+                    local e=parts[j]
+                    if not e or e.from~=b.edge.from or e.to~=b.edge.to or e.z~=b.edge.z then
+                        restored=nil
+                        break
+                    end
+                end
+            end
+            if restored then
+                local seen=false
+                for _,text in ipairs(texts) do if text==restored then seen=true;break end end
+                if not seen then texts[#texts+1]=restored end
+                limit=math.max(limit,#texts)
+            end
         end
         for i=1,math.min(#texts,limit) do
             local text,rank=texts[i],i-1
             local p=existing[text]
             local prior=base.score+(text==carried and bonus or -0.6*rank)
+            if text==restored then prior=base.score+weight end
             if p then
                 p.score=math.max(p.score,prior)
             else
@@ -724,13 +954,15 @@ function M.expand(ctx,paths,raw,preference,layout,history)
     if mixed then
         propose(shape,true,plain and 2 or 3)
     end
-    local spare=layout and not mixed and plain and plain==paths[1] and #raw==2*#plain.blocks and #raw<=32
-    propose(plain,false,spare and 5 or 3)
+    local spare=layout and not mixed and plain and plain==paths[1] and #raw==2*#plain.blocks and #raw<=128
+    propose(plain,false,spare and #raw<=32 and 5 or 3,spare)
     local slot=8
     for _,p in ipairs(added) do
         while paths[slot] and keep[paths[slot]] do slot=slot-1 end
         paths[math.min(#paths+1,slot)]=p
     end
+    review(paths,frames,proposals)
+    if frames then return frames[1] end
 end
 
 -- Apply terminology evidence after merging proposals. Giving this bonus to

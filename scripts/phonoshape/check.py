@@ -93,6 +93,38 @@ case("prefix-can-lose", brand_keys + "{bs}e6", commit="盗走张某的上海喀�
      context=brand_ctx, aux="moqi")
 case("late-correction", "jbtmjqjnnivsyitnyh", "今天就教你中医调养",
      context="，像是一只骆驼吃喝一次然后苦熬几天，贪婪地过着长昼长夜...", sp="flypy")
+# A temporary high-frequency fallback must not displace an established
+# reading; a genuinely informative continuation must still be able to win.
+case("stable-rare", "lkdbklilybsjlpie{bs}e{space}", commit="老豆开柴油三轮车",
+     context="我小时候,", sp="mspy", aux="flypy")
+case("stable-pair", "fzgudevsyr", "腓骨", sp="sogou")
+case("stable-pair-right-context", "fzgudevsyrdrguvexuykzoubuu", "腓骨的中远端骨折需要做手术", sp="sogou")
+case("release-subject", "natadbybnaxxzopnne", "那她都有哪些作品呢",
+     context="少女标本”组合，从而正式进入演艺圈。 是啊，这个还真不知道，", sp="sogou", aux="moqi")
+case("release-word", "ynerzuvibzgkrfgombmbdatm", "因而阻止被告人郭某某打田",
+     context="的农田里用拖拉机耕田。被害人周某某认为该农田的承包存在争议，", sp="sogou", aux="moqi")
+# A dictionary pair can straddle a word boundary. Keep the earlier reading
+# available, but let a corroborated right context change the winner.
+pair_keys = "vhsjbadgiileyij;"
+pair_opts = dict(context="口，忽见数名“九分半阁”的徒众，闪入另一小户人家的竹篱去。 ",
+                 sp="sogou", aux="flypy")
+case("pair-before", pair_keys[:-2], "张三把灯吃了一", **pair_opts)
+case("pair-release", pair_keys + "{bs};{space}", commit="张三爸等吃了一惊", **pair_opts)
+case("pair-alternative", pair_keys + "5", commit="张三把灯吃了一惊", **pair_opts)
+case("long-subject", "rhtamfysvryedeviuigksuniruhedugoq;tbldbldexwtm",
+     "让她们用专业的知识告诉你如何度过清透亮白的夏天", context="测试完即可咨询美妆老师，",
+     sp="mspy", aux="flypy")
+case("long-release", "xwfutsjighmfvvvhgjhlybkengybqitayrynynqi",
+     "下腹痛及肛门坠胀感还有可能由其他原因引起", sp="mspy")
+case("long-prefix", "dlbiyphrncpnzfmehvuiaadlhryigeythbncpnybuixdxcbmxcduzijqvhvhdezfmehvui"
+     "yancyehwyjlemzuiphgdheufye",
+     "带避孕环尿频怎么回事啊带环一个月后尿频有时想小便小肚子就胀胀的怎么回事呀",
+     sp="mspy", aux="moqi")
+extra_keys = "ullirfvingmddc"
+extra_opts = dict(sp="flypy", aux="flypy")
+case("manual-only-not-ranked", extra_keys + "{space}", commit="双立人只能买到", **extra_opts)
+for label, edit in (("direct", ""), ("retry", "{bs}c"), ("focus", "{tab}{esc}")):
+    case("manual-only-" + label, extra_keys + edit + "8", commit="双立人只能买刀", **extra_opts)
 case("true-tail", "gvdh", "归档", context="把")
 # Numeric selection must use the same proof as the displayed extra candidate.
 case("extra-retry", "naqkwfycgdiguaya{bs}a4", commit="那请问要改成啥压",
@@ -169,6 +201,8 @@ case("pending-no-learn", "nih{space}", commit="你", learn=True)
 case("manual-undo", "ni1{bs}", commit="泥", learn=True)
 case("manual", "ni1", commit="泥", learn=True)
 case("manual-private", "ni1", commit="泥")
+case("manual-only-undo", extra_keys + "8{bs}", commit="双立人只能买刀", learn=True, **extra_opts)
+case("manual-only-learn", extra_keys + "8", commit="双立人只能买刀", learn=True, **extra_opts)
 batch = "".join(rows)
 (args.out / "matrix.in").write_text(batch)
 r = subprocess.run(
@@ -200,7 +234,14 @@ for line in r.stdout.splitlines():
     uid, top, committed, timing, tree = line.split("\t")
     actual[uid] = top, committed, tree
 for uid, want in expected.items():
-    if ".-.after" in uid:
+    if uid.endswith(".long-prefix"):
+        top, committed, _ = actual.get(uid, ("", "", ""))
+        check(uid, (top[:len(want[0])], committed), want)
+    elif uid.endswith(".stable-pair"):
+        # The unfinished last word can still improve; test only the stable pair.
+        top, committed, _ = actual.get(uid, ("", "", ""))
+        check(uid, (top[:2], committed), want)
+    elif ".-.after" in uid:
         before = uid.replace(".-.after", ".-.before")
         check(uid, actual.get(uid), actual.get(before, ("missing",)))
     elif ".-.before" not in uid or uid.endswith("commit"):
@@ -208,7 +249,8 @@ for uid, want in expected.items():
 check(
     "learning-isolation",
     [s for s in r.stderr.splitlines() if s.split("\t")[0].count(":") == 1 and s.count("\t") == 4],
-    ["zrm:zrm\tuici\tuiys/ciys/\t诗词\t1", "zrm:zrm\tni\tni\t泥\t3"],
+    ["zrm:zrm\tuici\tuiys/ciys/\t诗词\t1", "zrm:zrm\tni\tni\t泥\t3",
+     "flypy:flypy\tudlirfvingmldk\tullirfvingmddc\t双立人只能买刀\t3"],
 )
 suite.set("tests", str(len(suite)))
 suite.set("failures", str(failed))

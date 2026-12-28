@@ -22,14 +22,16 @@ def diagnose(expected, beams, traces, outputs):
         wide, narrow = wide.split(), narrow.split()
         if (not uid == bid == tid == oid or commit or not top or not paths
                 or len(wide) > 32 or len(narrow) > 8 or not set(narrow) <= set(wide)
-                or len(paths) > 8 or len(set(paths)) != len(paths)
-                or not 1 <= int(pick) <= len(paths) or paths[int(pick)-1] != top):
+                or len(paths) > 9 or len(set(paths)) != len(paths)
+                or not 1 <= int(pick) <= min(8, len(paths)) or paths[int(pick)-1] != top):
             raise ValueError(f"invalid snapshot or replay: {uid}")
         # A mixed query or an empty query is not a failed pure proposal.
         queried = len(codes) == 2 * len(want)
         model = proposals.split() if queried else []
         if top == want:
             stage = "hit"
+        elif want in paths[8:]:
+            stage = "manual_only"
         elif want in paths:
             stage = "ranking"
         elif want in narrow or want in model:

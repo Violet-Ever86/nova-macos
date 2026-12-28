@@ -93,16 +93,19 @@ def sample(per_domain):
     return selected
 
 
-def live_batch(cases, log):
+def live_batch(cases, log, *, matrix=False, model=None):
     inputs = []
     for item in cases:
         for j, key in enumerate(item["keys"]):
             context = item.get("context", "") if j == 0 else "+"
             inputs.append("\t".join(["private.live", context, item["sp"], item["aux"], key]) + "\n")
+    env = environment()
+    if model is not None:
+        env["NOVA_PS_REPLAY_MODEL"] = str(Path(model).resolve(strict=True))
     r = subprocess.run(
         ["bash", str(HERE / "replay.sh")],
         input="".join(inputs),
-        env=environment(),
+        env=dict(env, NOVA_PS_MATRIX="1") if matrix else env,
         text=True,
         stdout=subprocess.PIPE,
         stderr=log,
@@ -115,7 +118,15 @@ def live_batch(cases, log):
     for item in cases:
         states = []
         for key in item["keys"]:
-            raw, top, commit, alts = responses[pos].split("\t")
+            raw, top, commit, alts, *extra = responses[pos].split("\t")
+            profile = {}
+            if matrix:
+                elapsed, tree = extra
+                profile["us"] = int(elapsed.removesuffix(","))
+                if item["aux"] == "-":
+                    profile["tree"] = bytes.fromhex(tree).decode()
+            elif extra:
+                raise ValueError("unexpected live response")
             states.append(
                 dict(
                     key=key,
@@ -123,6 +134,7 @@ def live_batch(cases, log):
                     top=top,
                     commit=commit,
                     alts=re.findall(r" [0-9]+\.([^ ]+)", alts),
+                    **profile,
                 )
             )
             pos += 1

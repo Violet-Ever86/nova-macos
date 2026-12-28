@@ -16,6 +16,17 @@ class RecallTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 diagnose({"1": "甲"}, ["1\t甲\t甲"], [trace], ["1\t甲\t\t1,\t"])
 
+    def test_ninth_is_visible_but_cannot_win(self):
+        def run(pick, paths):
+            trace = f"1\tni\t壬\t{pick}\t\t" + "\t".join(paths)
+            return diagnose({"1": "壬"}, ["1\t甲\t甲"], [trace],
+                            [f"1\t{paths[pick-1]}\t\t1,\t"])
+        nine = "甲乙丙丁戊己庚辛壬"
+        self.assertEqual(run(1, nine)["stages"], {"manual_only": 1})
+        for pick, paths in [(9, nine), (1, nine+"癸")]:
+            with self.assertRaises(ValueError):
+                run(pick, paths)
+
 
 if __name__ == "__main__":
     unittest.main()
