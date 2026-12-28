@@ -47,6 +47,35 @@ for rank=1,8 do
     assert(seen["你你泥"].token.z==raw and seen["你你泥"].blocks[3].text=="泥")
 end
 
+-- 纯音有剩余名额时，次选一致的单字可以和词典交叉验证。
+-- 新写法的读音、边界和学习凭证必须来自同一条纯音路径。
+do
+    local base=path("你泥你",0)
+    local paths={base}
+    for i=2,8 do paths[i]=path("你泥"..utf8.char(0x4e00+i),-i) end
+    local ctx=model({"妮你你","妮泥泥","妮泥妮","妮妮泥","你你泥"})
+    decode.expand(ctx,paths,raw,none,{})
+    local found={}
+    for _,p in ipairs(paths) do
+        assert(not found[p.text])
+        found[p.text]=p
+    end
+    assert(#paths==8 and paths[1]==base and ctx.nova_ps_prefill=="你泥")
+    local cross=assert(found["妮泥你"])
+    assert(cross.token.raw==raw and cross.token.text==cross.text)
+    assert(decode.readings(cross)==raw and cross.blocks[2].text=="泥")
+    assert(cross.blocks[2].edge==base.blocks[2].edge)
+    assert(found["妮妮泥"] and not found["你你泥"])
+    -- 优先保留模型和词典都含有的低位原候选，不另造同文快照。
+    local anchor=path("你妮妮",-7)
+    paths={base}
+    for i=2,7 do paths[i]=path("你泥"..utf8.char(0x4e00+i),-i) end
+    paths[8]=anchor
+    decode.expand(model({"妮你你","妮泥泥","妮泥妮","妮妮泥","你你泥","你妮妮"}),
+                  paths,raw,none,{})
+    assert(#paths==8 and paths[8]==anchor)
+end
+
 -- 音形在前仍要展开完整读音；无纯音路径或有固定字时禁止生成。
 local shape=path("你你",0,true)
 local pure=path("你你你",-1)
@@ -96,6 +125,19 @@ assert(#group==8 and group[1]==plain and group[2]==mixed)
 local seen={}
 for _,p in ipairs(group) do assert(not seen[p.text]);seen[p.text]=true end
 assert(seen["泥泥你"] and seen["泥泥泥"] and seen["妮你你"] and seen["妮妮你"] and seen["妮妮妮"])
+for _,p in ipairs(group) do
+    local masked=p==mixed or p.text=="泥泥你" or p.text=="泥泥泥"
+    assert(decode.readings(p)==(masked and "" or "ninini"))
+end
+local selected=path("你好吗",0)
+selected.blocks[2].edge.z="hk"
+selected.blocks[3].edge.z="ma"
+selected.blocks[1].edge.pin="你"
+assert(decode.readings(selected)=="--hkma")
+assert(decode.readings(shape)=="")
+selected.blocks[3].edge.aux="m"
+assert(decode.readings(selected)=="")
+assert(decode.readings(plain)=="ninini")
 print("phonoshape: per-reading masks, constrained candidates and group anchors passed")
 
 -- 只有音形段可略过三层转发；切换后遗留的全拼切分仍走原清理逻辑。

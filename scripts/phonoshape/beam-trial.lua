@@ -1,6 +1,7 @@
 -- Standalone Lua only. Read a corpus.py *.in subset on stdin, one scheme
 -- per invocation. Compare stdout byte-for-byte between two builds.
 local root=assert(arg[1],"expected SharedSupport directory")
+local recall=arg[2]=="--recall"
 package.path=root.."/lua/?.lua;"..package.path
 rime_api={
     get_shared_data_dir=function() return root end,
@@ -21,25 +22,41 @@ for row in io.lines() do
     local cache={}
     -- The host must not change GC policy. Stop collection only inside
     -- this short-lived test process, resetting it between sentences.
-    collectgarbage("collect")
-    collectgarbage("stop")
+    if not recall then
+        collectgarbage("collect")
+        collectgarbage("stop")
+    end
     for i=1,#raw do
         local prefix=raw:sub(1,i)
         local before=collectgarbage("count")
         local paths,covered=decoder.decode(layout,prefix,{},none,cache)
         kib=kib+collectgarbage("count")-before
         count=count+1
-        local fields={id,i,covered}
-        for _,p in ipairs(paths) do
-            fields[#fields+1]=p.text..":"..string.format("%.9f",p.score)..":"..p.tail
-            for _,b in ipairs(p.blocks) do
-                local e=b.edge
-                fields[#fields+1]=e.from..":"..e.to..":"..e.z..":"..e.aux
+        if recall then
+            if i==#raw then
+                assert(covered==i,"incomplete syllable: "..id)
+                local function texts(states)
+                    local row={}
+                    for j,state in ipairs(states) do row[j]=assert(state.text) end
+                    return table.concat(row," ")
+                end
+                print(id,texts(cache.beam[i]),texts(paths))
             end
+        else
+            local fields={id,i,covered}
+            for _,p in ipairs(paths) do
+                fields[#fields+1]=p.text..":"..string.format("%.9f",p.score)..":"..p.tail
+                for _,b in ipairs(p.blocks) do
+                    local e=b.edge
+                    fields[#fields+1]=e.from..":"..e.to..":"..e.z..":"..e.aux
+                end
+            end
+            print(table.concat(fields,"\t"))
         end
-        print(table.concat(fields,"\t"))
     end
-    collectgarbage("restart")
+    if not recall then collectgarbage("restart") end
 end
 assert(count>0,"no input")
-io.stderr:write(string.format("keys=%d gross_lua_kib_per_key=%.3f\n",count,kib/count))
+if not recall then
+    io.stderr:write(string.format("keys=%d gross_lua_kib_per_key=%.3f\n",count,kib/count))
+end

@@ -73,6 +73,115 @@ local learned=require("nova_learned")
 local old=learned.has_any
 learned.has_any=function() return true end
 local layout=decoder.layout({get_property=function() return "zrm" end})
+-- Context review takes only one substitution on a complete, unpinned
+-- phonetic path. Changes to cuts or multiple characters carry no evidence.
+do
+    local function block(z,text)
+        return {edge={z=z,aux=""},text=text}
+    end
+    local function path(last)
+        return {tail="",blocks={block("ci","次"),block("mz","没"),block("le",last)}}
+    end
+    local a,b=path("了"),path("乐")
+    local d,supported=decoder.pair_delta(a,b)
+    assert(supported and not select(2,decoder.pair_delta(b,a)))
+    assert(d>0 and d<=0.6 and decoder.pair_delta(b,a)==-d)
+    assert(decoder.pair_delta(a,a)==0)
+    local left,right=path("了"),path("乐")
+    -- A strong left pair alone must not trigger an interior rewrite.
+    left.blocks[4],right.blocks[4]=block("da","龘"),block("da","龘")
+    local one_sided,review=decoder.pair_delta(left,right)
+    assert(one_sided>0 and not review)
+    for _,change in ipairs({
+        function(p) p.blocks[1].text="此" end,
+        function(p) p.blocks[2].edge.pin="没" end,
+        function(p) p.blocks[1].edge.aux="d" end,
+        function(p) p.blocks[3].edge.z="yt" end,
+        function(p) p.tail="n" end,
+        function(p) table.remove(p.blocks,1) end,
+    }) do
+        local p=path("乐")
+        change(p)
+        assert(decoder.pair_delta(a,p)==0 and decoder.pair_delta(p,a)==0)
+    end
+end
+-- Compare different first proposals at the same rank. Only the new proposal
+-- pays for breaking a dictionary word; the shared beam and proof stay intact.
+local function proposed(text,raw)
+    local paths=decoder.decode(layout,raw,{},none,{})
+    local first=paths[1]
+    assert(first.text=="不可思议了")
+    for _,p in ipairs(paths) do assert(p.text~=text) end
+    local mock={}
+    function mock:set_property(k,v) self[k]=v end
+    function mock:get_property(k)
+        if k=="nova_ps_proposals" and self.nova_ps_mask=="" then return text end
+        return ""
+    end
+    local score,token=first.score,first.token
+    decoder.expand(mock,paths,raw,none,layout)
+    assert(paths[1]==first and first.score==score and first.token==token)
+    for _,p in ipairs(paths) do
+        if p.text==text then
+            assert(p.token.raw==raw and p.text==p.token.text)
+            return score-p.score
+        end
+    end
+    error("proposal lost")
+end
+local raw_word="bukesiyile"
+local interior=proposed("不可丝议了",raw_word)
+assert(interior>0 and interior<=24)
+-- An unattested suffix may instead belong to the next word.
+assert(proposed("不可思义了",raw_word)==0)
+assert(proposed("不可丝亦了",raw_word)==0)
+assert(proposed("部可思议了",raw_word)==0)
+assert(proposed("不可丝议了","bu'kesiyile")==0)
+
+-- A new right context may still win. Simulate an isolated late rewrite on
+-- a different reading from the live replay, without depending on LM ranks.
+do
+    local raw="nihkmaaa"
+    local history={}
+    for i,text in ipairs({"你","你好","你好吗"}) do
+        local blocks={}
+        for _,c in utf8.codes(text) do blocks[#blocks+1]={text=utf8.char(c)} end
+        history[2*i]={raw=raw:sub(1,2*i),path={text=text,blocks=blocks},options={[text]=true}}
+    end
+    local mock={}
+    function mock:set_property(k,v) self[k]=v end
+    function mock:get_property(k)
+        if k=="nova_ps_proposals" then
+            return "泥好吗啊\n你好嘛啊\n你好马啊\n你好妈啊\n拟好吗啊"
+        end
+        return ""
+    end
+    local function run(pin)
+        local base={blocks={},text="你好嘛啊",score=0,tail=""}
+        for i,ch in ipairs({"你","好","嘛","啊"}) do
+            base.blocks[i]={text=ch,edge={aux="",z=raw:sub(2*i-1,2*i)}}
+        end
+        base.blocks[1].edge.pin=pin
+        local paths={base}
+        decoder.expand(mock,paths,raw,none,layout,history)
+        local scores={}
+        for _,p in ipairs(paths) do
+            assert(not scores[p.text])
+            scores[p.text]=p.score
+        end
+        assert(#paths<=8 and paths[1]==base)
+        if not pin then assert(scores["泥好吗啊"]==0) end
+        return scores["你好吗啊"]
+    end
+    local bonus=run()
+    assert(bonus>0 and bonus<=20 and not run("你"))
+    history[4].options={}
+    assert(run()<0) -- one sighting is enough for recall, not promotion
+    history[4].options={["你好"]=true}
+    history[6].raw="nihkme"
+    assert(run()<0) -- stale history must behave like a cold start
+end
+
 local cache={}
 decoder.decode(layout,("e"):rep(26),{},function(z,keys)
     return z=="ee" and #keys==4 and 100 or 0

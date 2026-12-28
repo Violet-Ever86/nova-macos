@@ -420,9 +420,214 @@ function M.decode(layout,raw,pins,preference,cache,locks)
     return paths,last,chosen
 end
 
+-- 终排按快照取标准读音，不能借用最后一次模型查询的切分。
+-- 混输的模型提议已经按掩码筛选。多音词表只列部分读法，不能据此
+-- 压低整条混输路径。纯音路径中，用户固定的字也不参与校验。
+function M.readings(path)
+    local codes={}
+    for i,b in ipairs(path.blocks) do
+        local e=b.edge
+        if e.aux~="" then return "" end
+        codes[i]=e.pin and "--" or e.z
+    end
+    return table.concat(codes)
+end
+
+-- 只复核纯双拼、仅一字不同的整句。左右字对共用词典页缓存，
+-- 句中改字必须左右字对都支持；句尾必须有左证。句首允许右侧中性，
+-- 由模型保留上文已出现的首字。返回分差和是否允许无上文复核。
+function M.pair_delta(anchor,other)
+    local a,b=anchor.blocks,other.blocks
+    if #a~=#b or #a<3 or #a>16 or anchor.tail~="" or other.tail~="" then return 0 end
+    local changed
+    for i,x in ipairs(a) do
+        local y=b[i]
+        if x.edge.z~=y.edge.z or x.edge.aux~="" or y.edge.aux~="" or x.edge.pin or y.edge.pin then return 0 end
+        if x.text~=y.text then
+            if changed then return 0 end
+            changed=i
+        end
+    end
+    if not changed then return 0 end
+    local delta,supported=0,true
+    for i=math.max(1,changed-1),math.min(#a-1,changed) do
+        local z=a[i].edge.z..a[i+1].edge.z
+        local diff=pair_score(z,a[i].text..a[i+1].text)-pair_score(z,b[i].text..b[i+1].text)
+        if diff<0 or (diff==0 and changed~=1) then supported=false end
+        delta=delta+math.max(-0.6,math.min(0.6,diff))
+    end
+    return delta,supported
+end
+
+-- 模型提议会借用纯音路径的分数，但不能照搬其中长词的词频。
+-- 仅当提议改掉词内一个字时，对比同一读音下的整词证据。
+local function word_cost(base,blocks)
+    local cost,at=0,#blocks
+    local anchor=base.blocks
+    -- 合成候选可能只有整句凭证，没有可定位的词典边。
+    while base and base.token and base.token.edges do
+        local t=base.token
+        local n=#t.edges
+        local first=at-n+1
+        if n>=3 and blocks[first].text==anchor[first].text then
+            local changes=0
+            for i=first+1,at do
+                if blocks[i].text~=anchor[i].text then
+                    changes=changes+1
+                    if changes>1 then break end
+                end
+            end
+            if changes==1 then
+                local alt=""
+                for i=first,at do alt=alt..blocks[i].text end
+                local a,b=0,0
+                for _,v in ipairs(lookup(t.z) or {}) do
+                    if v[1]==t.text then a=v[2] end
+                    if v[1]==alt then b=v[2] end
+                end
+                -- 词尾可能是下一个词的开头。替代词未收录时，只保护
+                -- 首尾都对齐、仅内部一字不同的长词，不能惩罚跨词切分。
+                local interior=n>=4 and blocks[at].text==anchor[at].text
+                if a>b and (b>0 or interior) then
+                    local weight=math.log((1+a)/(1+b))
+                    -- 未收录的内部改字按相邻字对数放大证据。
+                    if b==0 then weight=weight*(n-1) end
+                    -- 只扣一次最大差值，不随句长累加。
+                    cost=math.max(cost,weight)
+                end
+            end
+        end
+        at=at-n
+        base=base.prev
+    end
+    return math.min(24,cost)
+end
+
+-- 只用纯音提议空出的两个名额。保留第四项；另一个优先保留词典与模型
+-- 都找到的写法。两条次选在同一位置都支持词典时，可只改首选的这一字。
+local function supplement(texts,base,existing)
+    if #texts<4 then return end
+    local extra
+    for i=5,#texts do
+        if existing[texts[i]] then extra=texts[i];break end
+    end
+    if not extra then
+        local a,b,c=texts[1],texts[2],texts[3]
+        local at,replacement
+        for i,block in ipairs(base.blocks) do
+            local start,stop=utf8.offset(a,i),utf8.offset(a,i+1)
+            local ch=block.text
+            if a:sub(start,stop-1)~=ch and b:sub(utf8.offset(b,i),utf8.offset(b,i+1)-1)==ch
+                and c:sub(utf8.offset(c,i),utf8.offset(c,i+1)-1)==ch then
+                if at then replacement=nil;break end
+                at,replacement=i,a:sub(1,start-1)..ch..a:sub(stop)
+            end
+        end
+        if replacement then
+            extra=replacement
+            for i=1,4 do if texts[i]==extra then extra=nil;break end end
+        end
+    end
+    texts[5]=extra or texts[5]
+end
+
+-- 只查看上一轮完整纯双拼的候选。稳定度按连续完整音节计算，
+-- 不把待定声母的重复显示算作一次支持。离光标越近，上限越低。
+local function advance(texts,base,raw,history)
+    if not history or #texts<4 or #raw<8 or raw:find("[^a-z;]") then return end
+    local n=#base.blocks
+    local frames={}
+    for k=1,math.min(n-1,5) do
+        local size=#raw-2*k
+        local frame=history[size]
+        if not frame or not frame.options or frame.raw~=raw:sub(1,size) then break end
+        frames[k]=frame
+    end
+    if #frames<2 then return end
+    local last=frames[1].path
+    local function age(at)
+        for k=2,#frames do
+            local b=frames[k].path.blocks[at]
+            if not b or b.text~=last.blocks[at].text then return k-1 end
+        end
+        return #frames
+    end
+
+    -- 逐字模型可能必须保留词典真词。给它同一尾词、不同前文的
+    -- 选择，避免为保尾而整句退回词典。真实尾词与释放阈值不变。
+    local tail=base.token and base.token.edges
+    local anchor
+    if tail and #tail>=2 and #tail<n and #frames>=3 then
+        local first=n-#tail+1
+        local prefix=texts[1]:sub(1,utf8.offset(texts[1],first)-1)
+        if last.text:sub(1,#prefix)==prefix then
+            for j=1,first-1 do
+                if base.blocks[j].text~=last.blocks[j].text and age(j)>=3 then
+                    anchor=prefix..base.token.text
+                    break
+                end
+            end
+        end
+    end
+
+    -- 旧备选必须有本轮右文支持：仅恢复一个词典也支持的稳定字，
+    -- 其余位置（含新尾字）全部取自本轮同一提议。
+    local function char(text,j)
+        return text:sub(utf8.offset(text,j),utf8.offset(text,j+1)-1)
+    end
+    for i,text in ipairs(texts) do
+        local at
+        for j=1,n-2 do
+            local ch=base.blocks[j].text
+            if ch==last.blocks[j].text and char(text,j)~=ch and age(j)>=2 then
+                if at then at=nil;break end
+                at=j
+            end
+        end
+        if at then
+            local b=base.blocks[at]
+            local start,stop=utf8.offset(text,at),utf8.offset(text,at+1)
+            local alt=text:sub(1,start-1)..b.text..text:sub(stop)
+            local prefix=alt:sub(1,utf8.offset(alt,-1)-1)
+            if frames[1].options[prefix] and alt~=texts[1] and alt~=texts[2] and alt~=texts[3] then
+                -- 召回不等于提权。仅首提议改写远端稳定字、两条次选
+                -- 均反对且旧写法连续入围时，给有限的同音字频先验。
+                local bonus
+                if i==1 and age(at)>=3 and char(texts[2],at)==b.text and char(texts[3],at)==b.text
+                    and frames[2].options[prefix:sub(1,utf8.offset(prefix,-1)-1)] then
+                    local before,after=0,0
+                    local rival=char(text,at)
+                    for _,v in ipairs(lookup(b.edge.z) or {}) do
+                        if v[1]==b.text then before=v[2] end
+                        if v[1]==rival then after=v[2] end
+                    end
+                    if before>after and after>0 then
+                        bonus=math.min(20,(age(at)+2)*math.log((1+before)/(1+after)))
+                    end
+                end
+                return alt,bonus,anchor
+            end
+        end
+    end
+    return nil,nil,anchor
+end
+
+-- 只占用补充名额。前三条模型提议和原有词典、音形锚点不动。
+local function reserve(texts,carry,anchor)
+    local slot=5
+    for _,extra in ipairs({carry or false,anchor or false}) do
+        if extra then
+            local found
+            for j=1,5 do if texts[j]==extra then found=j;break end end
+            if not found then texts[slot]=extra end
+            if not found or found==slot then slot=slot-1 end
+        end
+    end
+end
+
 -- 先圈定需要保留的路径，再替换末尾候选。不能边去重边覆盖：
 -- 模型首选可能恰好在词典第七位，若让后续提议覆盖该槽位就会丢掉首选。
-function M.expand(ctx,paths,raw,preference,layout)
+function M.expand(ctx,paths,raw,preference,layout,history)
     local plain,shape
     local existing={}
     for _,p in ipairs(paths) do
@@ -458,38 +663,69 @@ function M.expand(ctx,paths,raw,preference,layout)
             end
         end
         local z=table.concat(codes)
+        -- 只在最后一轮查询时附带高位词典前缀。提示不含末字，
+        -- 不进入模型提议、掩码和排序；模型不支持时按原顺序评分。
+        local hints={}
+        if #codes<=16 and (not masked or not plain) then
+            local seen={}
+            for _,p in ipairs(paths) do
+                if #p.blocks>=2 and #p.blocks<=#codes then
+                    local prefix=p.text:sub(1,utf8.offset(p.text,-1)-1)
+                    if not seen[prefix] then
+                        hints[#hints+1]=prefix
+                        seen[prefix]=true
+                        if #hints==5 then break end
+                    end
+                end
+            end
+        end
+        ctx:set_property("nova_ps_prefill",table.concat(hints,"\n"))
         ctx:set_property("nova_ps_proposals","")
         ctx:set_property("nova_ps_mask",masked and table.concat(masks,"|") or "")
         ctx:set_property("nova_ps_query",z)
-        local rank=0
+        local texts={}
         for text in ctx:get_property("nova_ps_proposals"):gmatch("[^\n]+") do
             if utf8.len(text)==#codes and (not masked or allow(layout,parts,text)) then
-                local p=existing[text]
-                local prior=base.score-0.6*rank
-                if p then
-                    p.score=math.max(p.score,prior)
-                else
-                    local blocks={}
-                    for i,b in ipairs(base.blocks) do
-                        blocks[i]={edge=b.edge,text=text:sub(utf8.offset(text,i),utf8.offset(text,i+1)-1)}
-                    end
-                    p={text=text,blocks=blocks,tail="",score=prior+preference(z,raw,text),
-                        token={text=text,z=z,raw=raw},prev={}}
-                    existing[text]=p
-                    added[#added+1]=p
-                end
-                keep[p]=true
-                rank=rank+1
-                if rank==limit then break end
+                texts[#texts+1]=text
+                if #texts==(limit==5 and 10 or limit) then break end
             end
+        end
+        local carried,bonus,anchor
+        if limit==5 then
+            carried,bonus,anchor=advance(texts,base,raw,history)
+            supplement(texts,base,existing)
+            if carried or anchor then reserve(texts,carried,anchor) end
+        end
+        for i=1,math.min(#texts,limit) do
+            local text,rank=texts[i],i-1
+            local p=existing[text]
+            local prior=base.score+(text==carried and bonus or -0.6*rank)
+            if p then
+                p.score=math.max(p.score,prior)
+            else
+                local blocks={}
+                for i,b in ipairs(base.blocks) do
+                    blocks[i]={edge=b.edge,text=text:sub(utf8.offset(text,i),utf8.offset(text,i+1)-1)}
+                end
+                if layout and not masked and base==paths[1] and #raw==#codes*2 then
+                    prior=prior-word_cost(base,blocks)
+                end
+                p={text=text,blocks=blocks,tail="",score=prior+preference(z,raw,text),
+                    token={text=text,z=z,raw=raw},prev={}}
+                existing[text]=p
+                added[#added+1]=p
+            end
+            keep[p]=true
         end
     end
     -- At most three dictionary anchors + five proposals. Plain and mixed
     -- queries have disjoint LM prefix caches; the ordinary beam is never used.
-    if layout and shape and (not plain or shape.score>=plain.score-2) then
+    local mixed=layout and shape and (not plain or shape.score>=plain.score-2)
+    if mixed then
         propose(shape,true,plain and 2 or 3)
     end
-    propose(plain,false,3)
+    local spare=layout and not mixed and plain and plain==paths[1] and #raw==2*#plain.blocks and #raw<=32
+    propose(plain,false,spare and 5 or 3)
     local slot=8
     for _,p in ipairs(added) do
         while paths[slot] and keep[paths[slot]] do slot=slot-1 end

@@ -65,6 +65,45 @@ for raw, want in [
 ]:
     case(raw, raw, want)
 case("context", "uiys", "诗", context="写了一首")
+case("context-echo", "diercimzle", "第二次没了", context="国产，感谢快递哥的热情，可惜的是第一次下单有一年的乐视会员，", sp="sogou", aux="flypy")
+# A frequent neighbor alone must not erase a contextual reading.
+case("context-reference", "woxdvidktadejxju", "我想知道它的结局",
+     context="被养的小鼠咬的啊？ 嗯白养了白眼狼 ", aux="flypy")
+case("context-name", "clvkwozonaqmmfmycedejcyi", "才找我做那乾门名册的交易",
+     context="是文先生?不他许是会勘破此局,从中找到可以获得利益的地方,", aux="flypy")
+# Weak openings without history must survive until their right context arrives.
+case("technical-opening", "jnqikenguijnqildgoditaclhviuxmxiho", "进气可能是进气量过低它才会出现熄火")
+case("late-resolution", "wohvjyihyiwfxpdewlbcllyjuinzxndeffnuma", "我会经常以温驯的外表来掩饰内心的愤怒吗")
+# Later syllables can correct the suffix without dislodging the prefix.
+brand_keys = "dkzbvhmbdeuhhlkamopldmpyie"
+brand_ctx = "4、2015年1月8日凌晨，被告人华某窜至桐城市紫玉府小区，"
+brand = "盗走张某的上海卡摩牌电瓶车"
+for end in (20, 22, 24, 26):
+    case(f"stable-prefix-{end}", brand_keys[:end],
+         brand[:end // 2] if end >= 24 else brand[:8] + "莫" + brand[9:end // 2],
+         context=brand_ctx, aux="moqi")
+for end, number in ((18, 4), (20, 3), (22, 3)):
+    case(f"carry-{end}", brand_keys[:end] + str(number), commit=brand[:end // 2],
+         context=brand_ctx, aux="moqi")
+for name, edit in (("direct", ""), ("retry", "{bs}e"), ("focus", "{tab}{esc}"),
+                   ("cursor", "{left}{right}")):
+    case("recovered-name-" + name, brand_keys + edit + "{space}", commit=brand,
+         context=brand_ctx, aux="moqi")
+case("prefix-can-lose", brand_keys + "{bs}e6", commit="盗走张某的上海喀摩牌电瓶车",
+     context=brand_ctx, aux="moqi")
+case("late-correction", "jbtmjqjnnivsyitnyh", "今天就教你中医调养",
+     context="，像是一只骆驼吃喝一次然后苦熬几天，贪婪地过着长昼长夜...", sp="flypy")
+case("true-tail", "gvdh", "归档", context="把")
+# Numeric selection must use the same proof as the displayed extra candidate.
+case("extra-retry", "naqkwfycgdiguaya{bs}a4", commit="那请问要改成啥压",
+     context="633 86行造成结点自循环了嘛，所以后面的结点就都丢了。 ", sp="flypy", aux="flypy")
+for subject in ("她", "他"):
+    case("context-subject-" + subject, "tajnnmdodale{space}",
+         commit=subject + "今年多大了", context=subject + "上小学了，")
+# The isolated pronunciation of 否 can be pi, but 是否 cannot read shi pi.
+# Conversely, respect the uncommon reading di when attested in a word.
+case("polyphone-word", "uipiufjy", "是皮神经", context="这根神经")
+case("polyphone-attested", "yibjkjxdmudijmrsxyxuqq", "一般看项目的兼容性需求")
 case("commit", "uiys/ciys/{space}", commit="诗词")
 case("empty-slash", "/", commit="、")
 case("punctuation", "ni/", commit="你、")

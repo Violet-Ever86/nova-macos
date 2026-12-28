@@ -14,6 +14,106 @@ try.py 和扩展试打在未设置 NOVA_APP 时优先使用 .scratch/phonoshape-
 
 插件中心试用需要支持 phonoshape 的宿主。离线包的使用说明见 nova-plugins/examples/smart-phonoshape/README.md。旧版不支持本类型，不要绕过校验复制文件。
 
+### V10 逐键前缀保护实验
+
+在 nova-macos 目录运行：
+
+    python3 -B scripts/phonoshape/try.py --build v10 --aux moqi --case 4103
+
+`--build` 指定本地副本和包内 Lua，优先于环境变量，找不到不回退。启动行显示版本目录与解码器 SHA-256 前 12 位。`--case` 从相邻 nova-eval 仓库读取开发语料（eval0 至 eval2），在独立会话逐键检查原始编码、末键首选和空格确认，再用同一上文开启全新终端试打会话。等提示符出现再输入。追加 `--check-only` 只做自检，结果不一致时返回非零退出码。不指定 `--case` 时不依赖语料。原环境变量用法仍可用：
+
+    export NOVA_APP="$PWD/.scratch/phonoshape-v10/Build/Products/Release/Squirrel.app"
+    export NOVA_PS_BUNDLED=1
+    python3 -B scripts/phonoshape/try.py --aux moqi --context '4、2015年1月8日凌晨，被告人华某窜至桐城市紫玉府小区，'
+
+输入 dkzbvhmbdeuhhlkamopldmpyie。打到 pl 时「盗走」应保留，「卡摩牌」仍能按编号选中。打到 py 时首选应为「盗走张某的上海卡摩牌电瓶」，补 ie、退格、再补 e，空格确认「盗走张某的上海卡摩牌电瓶车」。原写法「喀摩」仍可手选。不要沿用 V9 的候选编号。
+
+仅在 V9 有空余提议名额的完整纯双拼路径上，查看最多五个连续、原始编码匹配的完整音节端点。历史备选与本轮模型提议只差一个稳定字、词典支持旧字时，可沿用新右文补回备选。只有旧写法连续入围、该字至少三次稳定、另两条高位提议也支持旧字且同音字频更高，才有上限明确的加分。词典真词位于句末时，允许把本轮与前一轮都同意的前文接到同一真词上。候选仍由模型终排，真词保护不变。焦点、固定字、待定声母、显式辅助码不增加稳定度。无额外学习文件。
+
+回放与统计（沿用上面的环境变量）：
+
+    out="$(mktemp -d)"
+    lua scripts/phonoshape/graph.lua "$NOVA_APP/Contents/SharedSupport"
+    python3 -B scripts/phonoshape/check.py "$out/matrix"
+    python3 -B scripts/phonoshape/paired.py "$out/paired" --split eval2 --stride 4
+
+paired.json 的 stable_rewrites 按字位统计：连续三个完整音节端点显示相同字，下一完整端点改写时，区分改错、纠正、换成另一错字。四次显示长度都必须和音节数对齐；不同切分、单键过渡不计。此项不是整句准确率。保留报告后清理临时目录。
+
+### V9 候选召回与按键耗时实验
+
+在 nova-macos 目录指定隔离副本，不修改默认试打入口：
+
+    NOVA_APP="$PWD/.scratch/phonoshape-v9/Build/Products/Release/Squirrel.app" NOVA_PS_BUNDLED=1 python3 -B scripts/phonoshape/try.py --aux moqi --context '4、2015年1月8日凌晨，被告人华某窜至桐城市紫玉府小区，'
+
+输入 dkzbvhmbdeuhhlkamopldmpyie，检查备选中的「盗走张某的上海卡摩牌电瓶车」。退格后补 e，按面板编号选中。这里验证的是备选可选，不要求它成为首选。
+
+只有完整纯音路径居首且没有竞争性混输提议时，才把两个空余提议名额用于补选（最多 16 字）。保留第四条模型提议，另一个位置优先留给模型与词典都召回的候选。如果两条次选和词典同时支持改首选中的同一个字，允许形成一个沿用原始读音、边界和学习凭证的新候选。仍最多八个快照，不放宽显式约束。
+
+逐字 CPU 模型可将词典候选的少量前缀与最后一轮模型提议合批。只在有上文的纯音提议中对前六步按分差减少待展开的低分分支，原始缓存不剪短。不修改普通双拼、辅助码掩码或其他后端的搜索宽度。
+
+按键耗时对照：以 corpus.py 格式的纯双拼子集为输入，使用两个已构建副本（绝对路径）和未创建的输出目录。保持线程、模型、词库及设备一致，避免同时跑其他回放。
+
+    python3 -B scripts/phonoshape/cost.py plain.in "$before_app" "$after_app" "$out/cost"
+    python3 -B scripts/phonoshape/cost.py plain.in "$after_app" "$after_app" "$out/stock" --stock
+
+第一条比较版本，第二条比较同一副本的普通双拼与智能音形。四轮按前、后、后、前的顺序独立启动，使用各自包内资源。cost.json 合并逐键耗时计算分位数，另存单轮结果、末键首选差异编号、终排另起批次的次数和实际展开的纯音前缀数（旧版不提供的计数留空）。仅测引擎处理按键，不含空格上屏、系统事件和绘制。进程 CPU 时间包含多个工作线程，不等于用户等待时间。
+
+### V8 上下文复核实验
+
+使用本地单线程试打副本，不切换系统输入源，也不改变原试打入口：
+
+    NOVA_APP="$PWD/.scratch/phonoshape-v8/Build/Products/Release/Squirrel.app" NOVA_PS_BUNDLED=1 python3 -B scripts/phonoshape/try.py --context 她上小学了，
+
+先输入 tajnnmdodale，检查「她今年多大了」，按空格确认。再输入 uiys/ciys/，检查第二个斜线后仍能编辑，按空格才确认「诗词」。
+
+仅在有上文、逐字主模型略微偏向改写、词典首选排第二时，复核两个同音且只有一字之差的完整纯双拼候选（3 至 16 字）。句中改一字要求左右两个字对都更支持词典写法；句尾要求左侧支持。句首允许右侧持平，但不撤销上文已明确出现的首字。满足条件时，短暂建立无上文的公共前缀，结合字对支持度调整词典候选，随后仍执行句末保护。没有可用容量就跳过，不清空原树。显式分隔、辅助码、用户固定字、BPE 模型和普通输入方案不参加复核。
+
+在已设置 NOVA_APP 的终端中，用独立临时目录保存测试输出。plain.in 为 corpus.py 生成的纯双拼子集，必须保留原编号和上文：
+
+    export NOVA_PS_BUNDLED=1
+    out=$(mktemp -d)
+    lua scripts/phonoshape/beam-trial.lua "$NOVA_APP/Contents/SharedSupport" --recall <plain.in >"$out/plain.beam"
+    NOVA_PS_TRACE="$out/plain.trace" bash scripts/phonoshape/replay.sh <plain.in >"$out/plain.out" 2>"$out/plain.log"
+    python3 -B scripts/phonoshape/recall.py plain.in "$out/plain"
+    python3 -B scripts/phonoshape/soak.py "$out/soak" --seconds 1800
+
+plain.recall.json 区分词典 32 条路径、词典初选 8 条、模型提议、融合快照和实际末键首选。未召回只表示在这些有限集合里没看到目标，不代表词库没有。追踪文件包含测试候选，只能用于离线测试语料。
+
+soak.py 只使用 eval0–2，在一个禁学会话中连续上屏，交替执行纯双拼、随机混输和斜线退格重输。统计提前提交、空格与首选不一致及编辑错误；不以此代替整句准确率。脚本检查逐键计数，记录引擎耗时和进程 CPU 用时，macOS 另采样物理内存。含空格的压测分位数不是普通输入延迟门禁。
+
+### 长词保护实验
+
+纯双拼词典路径排第一时，如果新的模型提议只改动三字以上词的非首字，且两种写法都收录在同一读音下，按整词频次扣回部分借用的分数。新写法未收录时，仅保护四字以上、首尾不变、内部只改一字的词。词尾可能是下一个词的开头，例如「可以驱寒」不能因为词典有「可以去」就压低「驱寒」。每句只取最大一项且设上限，不锁字、不删除候选。带辅助码的路径、显式分隔或用户固定字不走这项调整。
+
+在本地隔离副本中试打（单线程，原版和默认试打入口不变）：
+
+    NOVA_APP="$PWD/.scratch/phonoshape-lexical/Build/Products/Release/Squirrel.app" NOVA_PS_BUNDLED=1 python3 -B scripts/phonoshape/try.py
+
+跨方案连续回放，指定已构建的 NOVA_APP，输出目录须尚未创建：
+
+    python3 -B scripts/phonoshape/continuity.py "$out/continuity" --rounds 6
+
+两次回放使用独立临时用户目录。对照会话只打普通全拼与双拼，另一会话在其间轮换十二组音形配置，交替测试带斜线的退格重输后上屏、仍有锁定和焦点时清空组合再切换。对照普通输入每键首选、提交和词块树，差异写入 continuity.json。回放通过引擎会话属性切换，不代表系统输入源或设置窗口的原生验收。
+
+### 多音词终排实验
+
+只对智能音形的纯双拼候选校验多音词。每条候选按自己的标准双拼读音判断，不套用其他候选的切分。例如「否」可读 pǐ，但输入 shi pi 不应因模型偏好「是否」而选错。模型提议阶段已考虑单字读音，终排不再重复扣分，以免误伤「目的」中的「的」。带辅助码的候选不参与校验；纯双拼候选中跳过含用户固定字的词。此处的本地试打副本固定单线程，便于高负载下验证文字，不代表默认线程设置下的延迟。
+
+本地另存的对照构建不改变默认试打入口。若有该构建，可在 nova-macos 目录试打：
+
+    NOVA_APP="$PWD/.scratch/phonoshape-word/Build/Products/Release/Squirrel.app" NOVA_PS_BUNDLED=1 python3 -B scripts/phonoshape/try.py --context 这根神经
+
+在英文键盘输入 uipiufjy，确认「是皮神经」。按空格后输入 uiys/ciys/，确认两次斜线均未提交，最后再按空格。
+
+### 同键上屏对照
+
+指定待测开发版的 NOVA_APP，在两个隔离会话内对同一批句子输入完整双拼并按空格。一句只测一种组合，按顺序轮换四种键位和三套辅助码。脚本拒绝提前提交、首选与提交不同、输入不配对等情况。输出目录必须不存在。
+
+    python3 -B scripts/phonoshape/test_paired.py
+    python3 -B scripts/phonoshape/paired.py "$out/paired" --split eval2 --stride 4
+
+paired.json 分开统计新增正确（gain）与原先正确、现在错误（loss），changes 保留两端结果。different_prefix 只计最终均正确、但中间某个完整音节末的首选曾不同的句子，不表示该步一定有错。该对照用于定位开发分片的退步，不替代同句全组合门禁或延迟测量。
+
 ### V5 性能对照版
 
 默认试打仍选择 V5。仅比较性能时，使用同一份 V5 的宿主、模型、词库和离线包。对照版在音形段不再创建普通整句、英文和单字组词三个仅转发候选的过滤协程；英文词库仍同步，切换方案后若有旧的全拼切分记录仍由原入口清理。不改打分、模型缓存或全局垃圾回收策略。

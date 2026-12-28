@@ -16,6 +16,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 using namespace std;
 int main(int argc, char** argv) {
   if (argc != 4) return 2;
@@ -51,12 +54,13 @@ int main(int argc, char** argv) {
       {"right", 0xff53}, {"del", 0xffff}, {"space", 32},   {"end", 0xff57}};
   // Optional diagnostics for benchmark datasets only. Never trace live typing.
   const bool measure = getenv("NOVA_PS_PERF") != nullptr;
+  const bool metrics = getenv("NOVA_PS_METRICS") != nullptr;
   ofstream trace;
   if (auto path = getenv("NOVA_PS_TRACE")) {
     trace.open(path);
     if (!trace) return 6;
   }
-  if (trace.is_open() || measure) put("nova_ps_measure", "1");
+  if (trace.is_open() || measure || metrics) put("nova_ps_measure", "1");
   string line;
   while (getline(cin, line)) {
     vector<string> f;
@@ -81,7 +85,8 @@ int main(int argc, char** argv) {
     }
     string committed, us;
     int ordinal = 0;
-    const bool sample = measure && f[0].find_first_not_of("0123456789") == string::npos;
+    const bool numeric = !f[0].empty() && f[0].find_first_not_of("0123456789") == string::npos;
+    const bool sample = numeric && (measure || metrics);
     while (p < line.size()) {
       int key = (unsigned char)line[p++];
       if (key == '{') {
@@ -90,17 +95,20 @@ int main(int argc, char** argv) {
         p = j + 1;
       }
       ++ordinal;
+      if (metrics && numeric) put("nova_ps_review", "");
       auto cpu = sample ? std::clock() : 0;
       auto before = chrono::steady_clock::now();
       a->process_key(s, key, 0);
       auto dt = chrono::duration_cast<chrono::microseconds>(
                     chrono::steady_clock::now() - before)
                     .count();
-      if (sample && dt > 50000 && cpu != -1) {
+      if (sample && (metrics || dt > 50000) && cpu != -1) {
         // Process CPU time includes worker threads; it can exceed elapsed time.
         auto cpu_us = (std::clock() - cpu) * 1000000.0 / CLOCKS_PER_SEC;
-        cerr << "slow_key\t" << f[0] << '\t' << ordinal << '\t' << dt << '\t'
-             << static_cast<long long>(cpu_us) << '\n';
+        cerr << (metrics ? "key\t" : "slow_key\t") << f[0] << '\t' << ordinal << '\t' << dt << '\t'
+             << static_cast<long long>(cpu_us);
+        if (metrics) cerr << '\t' << get("nova_ps_review");
+        cerr << '\n';
       }
       us += to_string(dt) + ",";
       RIME_STRUCT(RimeCommit, c);
@@ -116,6 +124,14 @@ int main(int argc, char** argv) {
       a->free_context(&cx);
     }
     auto tree = get("nova_tree");
+#ifdef __APPLE__
+    if (metrics && numeric) {
+      task_vm_info_data_t vm{};
+      mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+      if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS)
+        cerr << "footprint\t" << f[0] << '\t' << vm.phys_footprint << '\n';
+    }
+#endif
     if (f[0] == "private.live") {
       const char* raw = a->get_input(s);
       string choices;
@@ -161,9 +177,11 @@ int main(int argc, char** argv) {
     cout << f[0] << '\t' << top << '\t' << committed << '\t' << us << '\t'
          << tree << endl;
   }
-  if (trace.is_open() || measure) {
+  if (trace.is_open() || measure || metrics) {
     auto retries = get("nova_ps_retries");
     cerr << "ps_tree_retries=" << (retries.empty() ? "0" : retries) << endl;
+    if (metrics) cerr << "ps_rank_batches=" << get("nova_ps_batches") << endl;
+    if (metrics) cerr << "ps_parents=" << get("nova_ps_parents") << endl;
   }
   a->destroy_session(s);
   a->finalize();

@@ -79,13 +79,13 @@ end
 
 local function clear(ctx)
     for i=1,8 do
-        for _,part in ipairs({"proof","text","score","tree"}) do
+        for _,part in ipairs({"proof","text","score","tree","readings","pairs"}) do
             ctx:set_property("nova_ps_"..part.."_"..i,"")
         end
     end
     for _,k in ipairs({"nova_ps_focus","nova_ps_pins","nova_ps_pick","nova_cursor","nova_tree_input",
             "nova_tree","nova_ps_mode","nova_ps_focus_text","nova_ps_proposals","nova_ps_count",
-            "nova_ps_query","nova_ps_mask","nova_ps_manual","nova_ps_locks","nova_ps_tail_word","nova_alt_label_start"}) do
+            "nova_ps_query","nova_ps_mask","nova_ps_prefill","nova_ps_manual","nova_ps_locks","nova_ps_tail_word","nova_alt_label_start"}) do
         ctx:set_property(k,"")
     end
 end
@@ -268,7 +268,19 @@ local function compose(raw,env)
         if winner then
             -- Only the visible blocks are needed for pending initials. Do
             -- not retain old beam chains after a mid-sentence edit.
-            history[#old]={raw=old,path={text=winner.text,tail=winner.tail,blocks=winner.blocks}}
+            local frame={raw=old,path={text=winner.text,tail=winner.tail,blocks=winner.blocks}}
+            if prev.ranked and #old<=30 and winner.tail=="" and #winner.blocks*2==#old then
+                frame.options={}
+                for _,p in ipairs(prev.paths) do
+                    if p.tail=="" and #p.blocks*2==#old then frame.options[p.text]=true end
+                end
+            end
+            history[#old]=frame
+        end
+    end
+    if #raw<=#old or raw:sub(1,#old)~=old then
+        for size,frame in pairs(history) do
+            if size>#raw or frame.raw~=raw:sub(1,size) then history[size]=nil end
         end
     end
     local prefix=history[#raw-1]
@@ -283,7 +295,7 @@ local function compose(raw,env)
     local preceding=env.ps_cache.beam[#raw-1]
     local held=pending(raw,previous,paths,preference,preceding and preceding[1])
     if held~=true and covered==#raw then
-        decode.expand(ctx,paths,raw,preference,layout)
+        decode.expand(ctx,paths,raw,preference,layout,history)
         if held=="compete" or held=="mixed" then
             local found
             for _,p in ipairs(paths) do
@@ -312,6 +324,7 @@ local function compose(raw,env)
         if not paths[1].blocks[focus] then focus=0 end
     end
     local rank=held~=true and focus==0 and covered==#raw
+    env.ps_last.ranked=rank and mask=="" and ctx:get_property("nova_ps_pins")==""
     ctx:set_property("nova_tree_input",raw)
     ctx:set_property("nova_ps_pick","1")
     ctx:set_property("nova_ps_mode",layout.name)
@@ -324,6 +337,12 @@ local function compose(raw,env)
         local snapshot=tree(raw,p,paths,focus)
         ctx:set_property("nova_ps_tree_"..i,snapshot)
         ctx:set_property("nova_ps_text_"..i,p.text)
+        ctx:set_property("nova_ps_readings_"..i,rank and decode.readings(p) or "")
+        local delta,supported
+        if rank and i>1 and #raw==2*#p.blocks and #raw<=32 then
+            delta,supported=decode.pair_delta(paths[1],p)
+        end
+        ctx:set_property("nova_ps_pairs_"..i,supported and tostring(delta) or "")
         ctx:set_property("nova_ps_score_"..i,tostring(p.score-paths[1].score))
         ctx:set_property("nova_ps_proof_"..i,p.tail=="" and proof(layout,p) or "")
         if i==1 then ctx:set_property("nova_tree",snapshot) end
