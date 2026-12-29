@@ -41,7 +41,7 @@ swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macos13.0 \
 # 2. 放入自包含 libonnxruntime.1.dylib 到 Squirrel.app/Contents/Frameworks 并重写 @rpath
 mkdir -p "$FW"
 cp -L "$ORT_DYLIB" "$FW/libonnxruntime.1.dylib"
-chmod u+w "$FW/libonnxruntime.1.dylib"
+chmod 755 "$FW/libonnxruntime.1.dylib"
 install_name_tool -id @rpath/libonnxruntime.1.dylib "$FW/libonnxruntime.1.dylib"
 
 # 3. 编译 C++17 原生语音引擎（直接链接自包含 libonnxruntime.1.dylib 与主包 libggml，零外部路径）
