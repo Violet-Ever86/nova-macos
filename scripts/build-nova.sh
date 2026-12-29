@@ -203,7 +203,8 @@ codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents
 codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Helpers/NovaPlugins.app"
 if [ -d "$APP/Contents/Helpers/NovaVoice.app" ]; then
   codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Helpers/NovaVoice.app/Contents/MacOS/NovaVoiceEngine"
-  codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Helpers/NovaVoice.app"
+  codesign --force --timestamp --options runtime \
+    --entitlements resources/NovaVoice.entitlements --sign "$IDENTITY" "$APP/Contents/Helpers/NovaVoice.app"
 fi
 codesign --force --timestamp --options runtime \
   --entitlements resources/Squirrel.entitlements --sign "$IDENTITY" "$APP"

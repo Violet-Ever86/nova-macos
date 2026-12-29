@@ -78,7 +78,7 @@ sed "s/@VERSION@/${VERSION}/g" NovaVoiceApp/Info.plist > "$OUT/Contents/Info.pli
 plutil -lint "$OUT/Contents/Info.plist" > /dev/null
 codesign --force --sign - "$FW/libonnxruntime.1.dylib"
 codesign --force --sign - "$OUT/Contents/MacOS/NovaVoiceEngine"
-codesign --force --sign - "$OUT"
+codesign --force --sign - --entitlements resources/NovaVoice.entitlements "$OUT"
 
 # 6. 立即跑一遍零依赖 C++ 自测
 "$OUT/Contents/MacOS/NovaVoiceEngine" --self-test --charmap nova-lm/model/charmap.tsv
