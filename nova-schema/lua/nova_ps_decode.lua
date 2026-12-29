@@ -147,12 +147,20 @@ local function read_sp_table(ctx, sp_id, explicit_dir)
     for _, base in ipairs(plugin_dirs(ctx, sp_id, explicit_dir)) do
         local f = io.open(base .. "keys.tsv", "r")
         if f then
-            local map, has_semi = {}, false
+            local map, has_semi, ini_counts = {}, false, {}
             for line in f:lines() do
                 local pair, py = line:match("^([a-z;][a-z;])\t([a-z]+)")
                 if pair then
                     map[pair] = py
                     if pair:find(";", 1, true) then has_semi = true end
+                    local k1 = pair:sub(1, 1)
+                    local ini = py:match("^[zcs]h") or py:match("^[bcdfghjklmnpqrstwxyz]")
+                    if ini then
+                        local z_ini = ini == "zh" and "z" or ini == "ch" and "c" or ini == "sh" and "s" or ini
+                        local bucket = ini_counts[k1] or {}
+                        ini_counts[k1] = bucket
+                        bucket[z_ini] = (bucket[z_ini] or 0) + 1
+                    end
                 end
             end
             f:close()
@@ -166,7 +174,15 @@ local function read_sp_table(ctx, sp_id, explicit_dir)
                     end
                 end
             end
-            keymaps[dir_key] = { map = map, has_semi = has_semi }
+            local initial_map = {}
+            for k1, bucket in pairs(ini_counts) do
+                local best_i, best_n = nil, 0
+                for zi, n in pairs(bucket) do
+                    if n > best_n then best_i, best_n = zi, n end
+                end
+                if best_i then initial_map[k1] = best_i end
+            end
+            keymaps[dir_key] = { map = map, has_semi = has_semi, initial_map = initial_map }
             return keymaps[dir_key]
         end
     end
@@ -176,6 +192,30 @@ end
 
 local VALID_LEADS = { [""]=true, [";"]=true, ["["]=true, ["/"]=true }
 
+-- 全拼常见别名（与 nova_quanpin.lua 保持一致）。
+local SYLL_ALIAS = { nue = "nve", lue = "lve" }
+for _, initial in ipairs({ "j", "q", "x", "y" }) do
+    for _, final in ipairs({ "", "e", "an", "n" }) do
+        SYLL_ALIAS[initial .. "v" .. final] = initial .. "u" .. final
+    end
+end
+
+-- QWERTY 物理邻键表，用于双拼「大写或其它」模式下的硬错键纠错。
+local ADJ = {
+    q="wa", w="qase", e="wsdr", r="edft", t="rfgy", y="tghu", u="yhji", i="ujko", o="iklp", p="ol;",
+    a="qwsz", s="qwedxza", d="werfcxs", f="ertgvcd", g="rtyhbvf", h="tyujnbg", j="yuikmnh", k="uiolm,j", l="iop;k",
+    z="asx", x="zsdc", c="xdfv", v="cfgb", b="vghn", n="bhjm", m="njk",
+}
+
+local function fuzzy_enabled(groups, enabled)
+    if not groups or groups == "" then return true end
+    if not enabled then return false end
+    for g in groups:gmatch("[^,]+") do
+        if not enabled[g] then return false end
+    end
+    return true
+end
+
 function M.layout(ctx)
     local sp, aux = ctx:get_property("nova_ps_sp"), ctx:get_property("nova_ps_aux")
     if not safe_id(sp) or not safe_id(aux) or not init() then return end
@@ -184,22 +224,46 @@ function M.layout(ctx)
         tables, keymaps = {}, {}
         plugin_gen_seen = gen
     end
-    local sp_entry = read_sp_table(ctx, sp, ctx:get_property("nova_ps_sp_dir"))
     local aux_entry = read_aux_table(ctx, aux, ctx:get_property("nova_ps_aux_dir"))
-    if not sp_entry or not aux_entry then return end
+    if not aux_entry then return end
     local aux_id = aux_entry.id or (aux:match("^aux%-") and aux or ("aux-" .. aux))
     local aux_short = aux_id:match("^aux%-(.+)$") or aux_id
-    -- 未下发 nova_ps_aux_mode 时保持向后兼容（旧测试与脚本默认 lower）。
+    local is_quanpin = sp == "quanpin"
+    local sp_entry, qp_table, qp_fuzzy
+    if is_quanpin then
+        local ok_qp, qp = pcall(require, "nova_quanpin")
+        if not ok_qp or not qp._load then return end
+        qp_table = qp._load()
+        if not qp_table then return end
+        qp_fuzzy = qp._groups and qp._groups(ctx) or nil
+    else
+        sp_entry = read_sp_table(ctx, sp, ctx:get_property("nova_ps_sp_dir"))
+        if not sp_entry then return end
+    end
+    -- 全拼固定「大写或其它」（explicit）；双拼未下发 nova_ps_aux_mode 时保持兼容默认 lower。
     local raw_mode = ctx:get_property("nova_ps_aux_mode") or ""
-    local mode = raw_mode == "explicit" and "explicit" or "lower"
+    local mode = (is_quanpin or raw_mode == "explicit") and "explicit" or "lower"
     local raw_lead = ctx:get_property("nova_ps_lead") or ""
+    local has_semi = (not is_quanpin) and sp_entry.has_semi or false
     local lead = (mode == "explicit" and VALID_LEADS[raw_lead]) and raw_lead or ""
-    if lead == ";" and sp_entry.has_semi then lead = "" end
+    if lead == ";" and has_semi then lead = "" end
     local postfix_slash = not (mode == "explicit" and lead == "/")
-    return {name=sp .. ":" .. aux_short, sp_id=sp, aux_id=aux_id,
-            sp=sp_entry.map, has_semi=sp_entry.has_semi,
+    return {name=sp .. ":" .. aux_short, sp_id=sp, aux_id=aux_id, is_quanpin=is_quanpin,
+            sp=sp_entry and sp_entry.map or nil, has_semi=has_semi,
+            initial_map=sp_entry and sp_entry.initial_map or nil,
+            qp=qp_table, fuzzy=qp_fuzzy,
             aux=aux_entry.map, aux_first=aux_entry.first,
             codes=syllables, mode=mode, lead=lead, postfix_slash=postfix_slash}
+end
+
+-- 判断一条路径是否为纯拼音无辅码、无固定字、无纠错边（同时适配双拼和全拼）。
+function M.is_pure(path)
+    if not path or path.tail ~= "" or not path.blocks or #path.blocks == 0 then return false end
+    for _, b in ipairs(path.blocks) do
+        local e = b.edge
+        if not e or e.aux ~= "" or e.pin or e.typo then return false end
+    end
+    return true
 end
 
 -- 供候选注释插件按当前智能音形码表实时查单字辅助码。
@@ -212,7 +276,7 @@ end
 function M.sp_pair_to_zrm(ctx, raw)
     if not raw or raw == "" or #raw % 2 ~= 0 then return nil end
     local layout = M.layout(ctx)
-    if not layout then return nil end
+    if not layout or layout.is_quanpin or not layout.sp then return nil end
     local out = {}
     for i = 1, #raw, 2 do
         local py = layout.sp[raw:sub(i, i + 1)]
@@ -228,15 +292,11 @@ local function matches(layout, edge, ch)
         (edge.aux == "" or (layout.aux[ch] or ""):find("," .. edge.aux, 1, true))
 end
 
--- 边使用 0 基、左闭右开的原始按键坐标。/ 归前一条带辅助码的边（前置 / 引导时除外），' 不得跨越。
-local function edges(layout, raw, pos, pins)
-    local pair = raw:sub(pos+1,pos+2)
-    local z = layout.codes[layout.sp[pair]]
-    local out = {}
-    if not z then return out end
+-- 给定音节起点 pos、音节长度 py_len、目标自然码 z 和基础代价 base_cost，生成带辅助码尾巴的边。
+local function emit_aux_edges(layout, raw, pos, py_len, z, base_cost, pins, out, is_typo)
     local list = lookup(z)
-    if not list then return out end
-    local rest = raw:sub(pos+3)
+    if not list then return end
+    local rest = raw:sub(pos+py_len+1)
     local lead = layout.lead or ""
     local explicit_only = layout.mode == "explicit"
     local postfix_slash = layout.postfix_slash ~= false
@@ -249,7 +309,7 @@ local function edges(layout, raw, pos, pins)
     local lo = upper and max or (tick and 1 or 0)
     for n = lo, max do
         local aux = rest:sub(1,n):lower()
-        local at = pos+2+n+(tick and 1 or 0)
+        local at = pos+py_len+n+(tick and 1 or 0)
         local mark = raw:sub(at+1,at+1)
         local is_postfix_slash = postfix_slash and mark == "/"
         local stop = at + ((mark=="'" or is_postfix_slash) and 1 or 0)
@@ -260,8 +320,9 @@ local function edges(layout, raw, pos, pins)
             if pos < pin.to and stop > p and (p ~= pos or stop ~= pin.to) then valid=false end
         end
         if valid then
-            local e = {from=pos,to=stop,z=z,aux=aux,force=explicit or is_postfix_slash,
-                       slash=is_postfix_slash,pin=pins[pos] and pins[pos].text, chars={}}
+            local e = {from=pos,to=stop,py_len=py_len,z=z,aux=aux,force=explicit or is_postfix_slash,
+                       slash=is_postfix_slash,typo=is_typo or false,
+                       pin=pins[pos] and pins[pos].text, chars={}}
             for _, word in ipairs(list) do
                 if matches(layout,e,word[1]) then
                     e.chars[#e.chars+1] = word
@@ -271,8 +332,109 @@ local function edges(layout, raw, pos, pins)
             if #e.chars > 0 then
                 -- A selective shape is stronger evidence than a common radical.
                 local discount = n>0 and math.min(0.42,0.10*math.log(#list/#e.chars)) or 0
-                e.cost = e.force and 0 or n*1.65-discount
+                e.cost = (e.force and 0 or n*1.65-discount) + base_cost
                 out[#out+1]=e
+            end
+        end
+    end
+end
+
+-- 全拼变长音节边（含别名、11 对内置模糊音与全拼纠错表）。
+local function edges_quanpin(layout, raw, pos, pins)
+    local out = {}
+    local T = layout.qp
+    if not T then return out end
+    local fuzzy = layout.fuzzy
+    local rem = #raw - pos
+    local max_len = math.min(rem, math.max(T.maxl or 6, T.maxfix or 6, T.maxfuzzy or 6))
+    local seen = {}
+    local function add(py_len, z, base_cost, is_typo)
+        local k = py_len .. ":" .. z
+        local prev = seen[k]
+        if prev and prev <= base_cost then return end
+        seen[k] = base_cost
+        emit_aux_edges(layout, raw, pos, py_len, z, base_cost, pins, out, is_typo)
+    end
+    for len = 1, max_len do
+        local chunk = raw:sub(pos + 1, pos + len)
+        if not chunk:match("^[a-z]+$") then break end
+        local canon = SYLL_ALIAS[chunk] or chunk
+        local z = T.code[canon]
+        if z then
+            add(len, z, 0, false)
+            if fuzzy and T.fuzzy and T.fuzzy[canon] then
+                for _, alt in ipairs(T.fuzzy[canon]) do
+                    if fuzzy_enabled(alt.groups, fuzzy) then
+                        local az = T.code[alt.alt]
+                        if az then add(len, az, 1.5 * (alt.cost or 1), false) end
+                    end
+                end
+            end
+        else
+            if fuzzy and T.fuzzy_typo and T.fuzzy_typo[chunk] then
+                for _, item in pairs(T.fuzzy_typo[chunk]) do
+                    if fuzzy_enabled(item.groups, fuzzy) then
+                        local az = T.code[item.target]
+                        if az then add(len, az, 2.0 * (item.cost or 1), false) end
+                    end
+                end
+            end
+            if len >= 2 and T.fix and T.fix[chunk] then
+                local fixes = T.fix[chunk]
+                for i = 1, math.min(4, #fixes) do
+                    local syl = fixes[i]
+                    local az = T.code[syl]
+                    if az then
+                        local kind_pen = math.abs(fixes[syl] or 0) * 0.6
+                        add(len, az, 7.5 + kind_pen, true)
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- 边使用 0 基、左闭右开的原始按键坐标。/ 归前一条带辅助码的边（前置 / 引导时除外），' 不得跨越。
+local function edges(layout, raw, pos, pins)
+    if layout.is_quanpin then return edges_quanpin(layout, raw, pos, pins) end
+    local pair = raw:sub(pos+1,pos+2)
+    local out = {}
+    if #pair < 2 then return out end
+    local z = layout.codes[layout.sp[pair]]
+    if z then
+        emit_aux_edges(layout, raw, pos, 2, z, 0, pins, out, false)
+        return out
+    end
+    -- 双拼「大写或其它」模式下的硬错键纠错：只在非法双拼对上触发（合法双拼零打扰）。
+    if layout.mode == "explicit" and pair:match("^[a-z;][a-z;]$") then
+        local a, b = pair:sub(1, 1), pair:sub(2, 2)
+        local seen_z = {}
+        local function try_pair(cand_pair, cost)
+            local py = layout.sp[cand_pair]
+            local cz = py and layout.codes[py]
+            if cz and not seen_z[cz] then
+                seen_z[cz] = true
+                emit_aux_edges(layout, raw, pos, 2, cz, cost, pins, out, true)
+            end
+        end
+        -- 相邻两键换序优先于单键邻键替换。
+        if a ~= b then try_pair(b .. a, 8.5) end
+        local count = 0
+        for nb in (ADJ[a] or ""):gmatch(".") do
+            if count >= 4 then break end
+            local py = layout.sp[nb .. b]
+            if py and layout.codes[py] then
+                try_pair(nb .. b, 9.5)
+                count = count + 1
+            end
+        end
+        for nb in (ADJ[b] or ""):gmatch(".") do
+            if count >= 6 then break end
+            local py = layout.sp[a .. nb]
+            if py and layout.codes[py] then
+                try_pair(a .. nb, 9.5)
+                count = count + 1
             end
         end
     end
@@ -413,9 +575,10 @@ function M.decode(layout,raw,pins,preference,cache,locks)
     end
     local graph,reachable={}, {[0]=true}
     local last=0
+    local key_span = layout.is_quanpin and 11 or 6
     for pos=0,#raw-1 do
         if reachable[pos] then
-            local key=raw:sub(pos+1,pos+6)
+            local key=raw:sub(pos+1,pos+key_span)
             local old=cache[pos]
             local es=old and old.key==key and old.edges or edges(layout,raw,pos,pins)
             cache[pos]={key=key,edges=es}
@@ -430,11 +593,12 @@ function M.decode(layout,raw,pins,preference,cache,locks)
     -- invalidated that interval, prefer the longest remaining legal suffix.
     local chosen={}
     if layout.postfix_slash ~= false then
+        local lookback = layout.is_quanpin and 10 or 6
         for i=1,#raw do
             if raw:sub(i,i)=="/" then
                 local best
                 local preferred=locks and locks[i]
-                for p=math.max(0,i-6),i-1 do
+                for p=math.max(0,i-lookback),i-1 do
                     for _,e in ipairs(graph[p] or {}) do
                         if e.to==i and e.slash and (not best or p==preferred or
                             (best.from~=preferred and #e.aux>#best.aux)) then best=e end
@@ -442,7 +606,7 @@ function M.decode(layout,raw,pins,preference,cache,locks)
                 end
                 if best then
                     chosen[i]=best.from
-                    for p=math.max(0,i-6),i-1 do
+                    for p=math.max(0,i-lookback),i-1 do
                         local keep={}
                         for _,e in ipairs(graph[p] or {}) do
                             if e.to~=i or e==best then keep[#keep+1]=e end
@@ -459,10 +623,10 @@ function M.decode(layout,raw,pins,preference,cache,locks)
     while common<math.min(#old,#raw) and raw:byte(common+1)==old:byte(common+1) do
         common=common+1
     end
-    local frozen=math.max(0,common-1)
+    local frozen=math.max(0,common-(layout.is_quanpin and 7 or 1))
     -- Lowercase appends create edges ending at the new boundary, but
     -- never consume the preceding edge. Explicit markers can change it.
-    if common==#old and #raw==common+1 and raw:match("[a-z;]$")
+    if not layout.is_quanpin and common==#old and #raw==common+1 and raw:match("[a-z;]$")
         and not raw:find("[^a-z;]") and layout.lead~=";" and not learned.has_any() and not dicts.has_any() then
         frozen=common
     end
@@ -640,16 +804,16 @@ local function supplement(texts,base,existing)
     texts[5]=extra or texts[5]
 end
 
--- 只查看上一轮完整纯双拼的候选。稳定度按连续完整音节计算，
+-- 只查看上一轮完整纯拼音的候选。稳定度按连续完整音节端点计算，
 -- 不把待定声母的重复显示算作一次支持。离光标越近，上限越低。
 local function previous_frames(texts,base,raw,history)
-    if not history or #texts<3 or #raw<8 or raw:find("[^a-z;]") then return end
+    if not history or #texts<3 or #base.blocks<4 or raw:find("[^a-z;']") then return end
     local n=#base.blocks
     local frames={}
     for k=1,math.min(n-1,5) do
-        local size=#raw-2*k
+        local size=base.blocks[n-k].edge.to
         local frame=history[size]
-        if not frame or not frame.options or frame.raw~=raw:sub(1,size) then break end
+        if not frame or not frame.options or frame.raw~=raw:sub(1,size) or #frame.path.blocks~=n-k then break end
         frames[k]=frame
     end
     if #frames>=2 then return frames end
@@ -903,19 +1067,165 @@ local function same_readings(a,b)
 end
 
 -- 局部补码时尽量保住未改动字位。句中编辑使用编辑前原句；
--- 句末单处补码则回溯该音节未加辅前的完整历史帧。
+-- 句末单处补码则回溯该音节未加辅前的完整历史帧（支持双拼与全拼）。
 local function resolve_anchor(base,history,anchor)
     if anchor and anchor.blocks and same_readings(base.blocks,anchor.blocks) then
         return anchor
     end
     local n=#base.blocks
     local last=base.blocks[n]
-    if history and last and last.edge.force and last.edge.aux~="" and last.edge.from==2*(n-1) then
-        local f=history[last.edge.from+2]
+    if history and last and last.edge.force and last.edge.aux~="" then
+        for i=1,n-1 do
+            local e=base.blocks[i].edge
+            if e.aux~="" or e.force or e.slash or (e.to-e.from)~=(e.py_len or 2) then return nil end
+        end
+        local f=history[last.edge.from+(last.edge.py_len or 2)]
         if f and f.path and f.path.tail=="" and same_readings(base.blocks,f.path.blocks) then
             return f.path
         end
     end
+end
+
+local function matches_code(layout, ch, code)
+    return code ~= "" and (layout.aux[ch] or ""):find("," .. code, 1, true) ~= nil
+end
+
+-- 句末后置 ` 统一智能定位（免移光标补码 + V17 最小改写）：
+-- 末字优先；若处于 explicit 模式或末字无匹配，扫描敲 ` 前完整胜出句的全部字位，
+-- 单码定位任意字位，双码同时支持单字双码与跨两字顺序首码，只改命中位、保其余原字。
+function M.suffix_locate(layout, raw, paths, covered, history, preference, pins)
+    local stem, code = raw:match("^(.-)`([a-z][a-z]?)$")
+    if not stem or #stem < 2 or not code then return paths, covered, false end
+    local tail_matched = covered == #raw
+    -- lower 兼容模式下若末字本身已合法匹配，保持原有严格就近单字筛选行为。
+    if tail_matched and layout.mode ~= "explicit" then return paths, covered, false end
+    local anchor = history and history[#stem] and history[#stem].path
+    if not anchor or anchor.tail ~= "" or #anchor.blocks < 2 then
+        local stem_paths, stem_cov = M.decode(layout, stem, pins or {}, preference, {})
+        if stem_cov == #stem and stem_paths[1] and stem_paths[1].tail == "" then
+            anchor = stem_paths[1]
+        end
+    end
+    if not anchor or anchor.tail ~= "" or #anchor.blocks < 2 then return paths, covered, false end
+    local n = #anchor.blocks
+    local orig_chars, readings = {}, {}
+    for i = 1, n do
+        orig_chars[i] = anchor.blocks[i].text
+        readings[i] = anchor.blocks[i].edge.z
+    end
+    local z_all = table.concat(readings)
+    local candidates, seen = {}, {}
+    if tail_matched then
+        for _, p in ipairs(paths) do seen[p.text] = true end
+    end
+    local function push_cand(chars, weight, priority)
+        local text = table.concat(chars)
+        if seen[text] then return end
+        seen[text] = true
+        candidates[#candidates + 1] = { chars = chars, text = text, weight = weight, priority = priority }
+    end
+
+    if #code == 1 then
+        for j = n, 1, -1 do
+            if not anchor.blocks[j].edge.pin then
+                local list = lookup(readings[j]) or {}
+                local picked = 0
+                for _, item in ipairs(list) do
+                    local ch, freq = item[1], item[2]
+                    if ch ~= orig_chars[j] and matches_code(layout, ch, code) then
+                        local chars = { table.unpack(orig_chars) }
+                        chars[j] = ch
+                        -- 近光标优先 + 字频权重。
+                        push_cand(chars, math.log(1 + freq) + 0.15 * j, 2)
+                        picked = picked + 1
+                        if picked >= 2 then break end
+                    end
+                end
+            end
+        end
+    else
+        -- 路线 1：单字双码精确定位（优先）。
+        for j = n, 1, -1 do
+            if not anchor.blocks[j].edge.pin then
+                local list = lookup(readings[j]) or {}
+                local picked = 0
+                for _, item in ipairs(list) do
+                    local ch, freq = item[1], item[2]
+                    if matches_code(layout, ch, code) then
+                        local chars = { table.unpack(orig_chars) }
+                        chars[j] = ch
+                        local bonus = ch ~= orig_chars[j] and 1.0 or 0.0
+                        push_cand(chars, math.log(1 + freq) + bonus + 0.15 * j, 3)
+                        picked = picked + 1
+                        if picked >= 2 then break end
+                    end
+                end
+            end
+        end
+        -- 路线 2：跨两字顺序首码定位（c1 在第 i 位，c2 在第 j 位，相邻优先）。
+        local c1, c2 = code:sub(1, 1), code:sub(2, 2)
+        local hits1, hits2 = {}, {}
+        for i = 1, n do
+            if not anchor.blocks[i].edge.pin then
+                local list = lookup(readings[i]) or {}
+                local l1, l2 = {}, {}
+                for _, item in ipairs(list) do
+                    if #l1 < 2 and matches_code(layout, item[1], c1) then l1[#l1 + 1] = item end
+                    if #l2 < 2 and matches_code(layout, item[1], c2) then l2[#l2 + 1] = item end
+                    if #l1 >= 2 and #l2 >= 2 then break end
+                end
+                if #l1 > 0 then hits1[i] = l1 end
+                if #l2 > 0 then hits2[i] = l2 end
+            end
+        end
+        for j = n, 2, -1 do
+            if hits2[j] then
+                for i = j - 1, 1, -1 do
+                    if hits1[i] then
+                        local adj_bonus = (j == i + 1) and 2.5 or 0.0
+                        local a1, a2 = hits1[i][1], hits2[j][1]
+                        local chars = { table.unpack(orig_chars) }
+                        chars[i], chars[j] = a1[1], a2[1]
+                        local diff = (a1[1] ~= orig_chars[i] or a2[1] ~= orig_chars[j]) and 0.6 or 0.0
+                        push_cand(chars, 0.5 * (math.log(1 + a1[2]) + math.log(1 + a2[2])) + adj_bonus + diff, 1)
+                    end
+                end
+            end
+        end
+    end
+
+    if #candidates == 0 then return paths, covered, false end
+    table.sort(candidates, function(a, b)
+        if a.priority ~= b.priority then return a.priority > b.priority end
+        if a.weight ~= b.weight then return a.weight > b.weight end
+        return a.text < b.text
+    end)
+
+    local base_score = (tail_matched and paths[1] and paths[1].score) or anchor.score or 0
+    local out = {}
+    if tail_matched then
+        -- 末字优先：保留前 3 条末字匹配路径。
+        for i = 1, math.min(3, #paths) do out[#out + 1] = paths[i] end
+    end
+    for idx, c in ipairs(candidates) do
+        if #out >= 8 then break end
+        local blocks = {}
+        for i = 1, n do
+            local oe = anchor.blocks[i].edge
+            local e = i == n
+                and { from = oe.from, to = #raw, py_len = oe.py_len, z = oe.z, aux = code, force = true, slash = false, pin = oe.pin, chars = oe.chars }
+                or oe
+            blocks[i] = { edge = e, text = c.chars[i] }
+        end
+        local score = tail_matched and (base_score - 0.8 - 0.3 * idx) or (base_score - 0.3 * (idx - 1))
+        -- 跨位补码路径不生成逐字学习凭证（no_proof=true），避免把全句尾 `code 错写到末字上。
+        out[#out + 1] = {
+            text = c.text, blocks = blocks, tail = "", score = score,
+            prev = {}, token = { text = c.text, z = z_all, raw = raw },
+            no_proof = true, cross_suffix = true,
+        }
+    end
+    return out, #raw, true
 end
 
 local function edited_positions(layout,base,anchor)
@@ -1141,7 +1451,7 @@ function M.expand(ctx,paths,raw,preference,layout,history,edit_anchor)
                 for j,b in ipairs(base.blocks) do
                     blocks[j]={edge=b.edge,text=text:sub(utf8.offset(text,j),utf8.offset(text,j+1)-1)}
                 end
-                if layout and not masked and base==paths[1] and #raw==#codes*2 then
+                if layout and not masked and base==paths[1] and M.is_pure(base) then
                     prior=prior-word_cost(base,blocks)
                 end
                 p={text=text,blocks=blocks,tail="",score=prior+preference(z,raw,text),
@@ -1176,8 +1486,8 @@ function M.expand(ctx,paths,raw,preference,layout,history,edit_anchor)
     if mixed then
         propose(shape,true,plain and 2 or 3)
     end
-    local spare=layout and not mixed and plain and plain==paths[1] and #raw==2*#plain.blocks and #raw<=128
-    propose(plain,false,spare and #raw<=32 and 5 or 3,spare)
+    local spare=layout and not mixed and plain and plain==paths[1] and M.is_pure(plain) and #plain.blocks<=64
+    propose(plain,false,spare and #plain.blocks<=16 and 5 or 3,spare)
     local slot=8
     for _,p in ipairs(added) do
         while slot>=1 and paths[slot] and keep[paths[slot]] do slot=slot-1 end

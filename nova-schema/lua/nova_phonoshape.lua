@@ -4,6 +4,8 @@ local undo = require("nova_undo")
 local dicts = require("nova_dicts")
 local phrases_ok, phrases = pcall(require, "nova_phrases")
 if not phrases_ok then phrases = nil end
+local qp_ok, quanpin = pcall(require, "nova_quanpin")
+if not qp_ok then quanpin = nil end
 local M = {}
 local SEP = string.char(31)
 local FILE = "nova_phonoshape_choices.tsv"
@@ -155,15 +157,28 @@ end
 -- A pending initial is a separate display hypothesis, never a decoded word.
 -- Use the previous *winning* snapshot, not the dictionary leader. It has no
 -- learning proof, cannot feed the beam, and lives for just one extra key.
-local function pending(raw,previous,paths,preference,prior,lead)
+local function pending(raw,previous,paths,preference,prior,layout,history)
+    local lead = layout and layout.lead or ""
+    local best = paths[1]
+    -- 全拼未完成半截音节（1–5 键，如 zhongg 里的 g）：从历史帧保住已完成前文，避免闪烁。
+    if layout and layout.is_quanpin and best and best.tail ~= "" and best.tail:match("^[a-z]+$") then
+        local done_len = #raw - #best.tail
+        local frame = history and done_len > 0 and history[done_len]
+        local prev_path = frame and frame.raw == raw:sub(1, done_len) and frame.path
+        if prev_path and prev_path.tail == "" and #prev_path.blocks > 0 then
+            local path = { blocks = prev_path.blocks, text = prev_path.text, tail = best.tail, score = best.score }
+            table.insert(paths, 1, path)
+            paths[9] = nil
+            return true
+        end
+    end
     if not previous or previous.tail~="" then return false end
     local last_ch=raw:sub(-1)
-    local is_lead_tail=last_ch=="`" or (lead and lead~="" and last_ch==lead)
+    local is_lead_tail=last_ch=="`" or (lead~="" and last_ch==lead)
     if not is_lead_tail and not last_ch:match("%l") then return false end
     local n=#previous.blocks
     local last=previous.blocks[n]
     if not last then return false end
-    local best=paths[1]
     if is_lead_tail then
         if #best.tail==1 and last.edge.to==#raw-1 then
             local path={blocks=previous.blocks,text=previous.text,tail=last_ch,score=best.score}
@@ -173,6 +188,7 @@ local function pending(raw,previous,paths,preference,prior,lead)
         end
         return false
     end
+    if layout and layout.is_quanpin then return false end
     local tail=best.blocks[#best.blocks]
     if tail and tail.edge.to==#raw and tail.edge.force then return false end
     -- A lone initial cannot by itself add a complete syllable. If a
@@ -254,7 +270,8 @@ local function continuation(ctx,raw,paths,frame)
     if #paths~=8 or not frame then return end
     local base,last=paths[1],frame.path.text
     local n=#base.blocks
-    if frame.raw~=raw:sub(1,-3) or #last==0 then return end
+    local prev_to=n>=2 and base.blocks[n-1] and base.blocks[n-1].edge.to
+    if not prev_to or frame.raw~=raw:sub(1,prev_to) or #last==0 then return end
     local present,prefixes={},{}
     for _,p in ipairs(paths) do
         present[p.text]=true
@@ -283,6 +300,103 @@ local function continuation(ctx,raw,paths,frame)
               token={text=text,z=decode.readings(base),raw=raw}}
 end
 
+-- 只读查 script_translator 的简拼词表（nova_wx_jp）：
+-- 1) 全拼含声母简拼（无法切为完整全拼时，如 wm/zgr/zhonggr）；
+-- 2) 双拼「大写或其它」模式、非完整双拼时的声母简拼备选（完整双拼零打扰）。
+local function query_jianpin(env, ctx, layout, raw, paths, covered)
+    if layout.mode ~= "explicit" or raw:find("[^a-z']") or (ctx:get_property("nova_ps_pins") or "") ~= "" then
+        return paths, covered, false
+    end
+    local jp_code, unit_ranges
+    if layout.is_quanpin then
+        if covered == #raw or not quanpin or not quanpin._tokenize then return paths, covered, false end
+        local fz = layout.fuzzy and next(layout.fuzzy) and layout.fuzzy or nil
+        local ok, units = pcall(quanpin._tokenize, raw, "", false, "quanpin", fz)
+        if not ok or type(units) ~= "table" or #units == 0 then return paths, covered, false end
+        local parts, has_abbr, pos = {}, false, 0
+        unit_ranges = {}
+        for _, u in ipairs(units) do
+            if u.kind == "g" then return paths, covered, false end
+            if u.kind == "j" then has_abbr = true end
+            if u.code and u.code ~= "" then
+                parts[#parts + 1] = u.code
+                unit_ranges[#unit_ranges + 1] = { from = pos, to = pos + #u.raw, z = u.code }
+            end
+            pos = pos + #u.raw
+        end
+        if not has_abbr or #parts == 0 then return paths, covered, false end
+        jp_code = table.concat(parts)
+    else
+        if not raw:match("^[a-z]+$") or #raw < 2 or #raw > 8 then return paths, covered, false end
+        -- 完整双拼零打扰。
+        if decode.sp_pair_to_zrm(ctx, raw) ~= nil then return paths, covered, false end
+        local imap = layout.initial_map
+        if not imap then return paths, covered, false end
+        local parts = {}
+        unit_ranges = {}
+        for i = 1, #raw do
+            local zi = imap[raw:sub(i, i)]
+            if not zi then return paths, covered, false end
+            local code = zi .. "V"
+            parts[#parts + 1] = code
+            unit_ranges[#unit_ranges + 1] = { from = i - 1, to = i, z = code }
+        end
+        jp_code = table.concat(parts)
+    end
+
+    if not env.jp_translator and Component and Component.Translator then
+        local ok_tr, tr = pcall(Component.Translator, env.engine, "", "script_translator@translator")
+        if ok_tr then env.jp_translator = tr end
+    end
+    if not env.jp_translator or not Segment or not Set then return paths, covered, false end
+    local jp_seg = Segment(0, #jp_code)
+    jp_seg.tags = Set { "abc" }
+    local ok_q, xlation = pcall(function() return env.jp_translator:query(jp_code, jp_seg) end)
+    if not ok_q or not xlation then return paths, covered, false end
+    local want_len = #unit_ranges
+    local hits, seen = {}, {}
+    for _, p in ipairs(paths) do if p.tail == "" then seen[p.text] = true end end
+    local checked = 0
+    for cand in xlation:iter() do
+        checked = checked + 1
+        if checked > 24 then break end
+        if cand._end == #jp_code and utf8.len(cand.text) == want_len and not seen[cand.text] then
+            seen[cand.text] = true
+            local blocks = {}
+            local idx = 0
+            for _, cp in utf8.codes(cand.text) do
+                idx = idx + 1
+                local r = unit_ranges[idx]
+                local ch = utf8.char(cp)
+                blocks[idx] = {
+                    edge = { from = r.from, to = r.to, z = r.z, aux = "", force = false, slash = false, chars = { { ch, 1 } } },
+                    text = ch,
+                }
+            end
+            hits[#hits + 1] = {
+                text = cand.text, blocks = blocks, tail = "",
+                score = (paths[1] and paths[1].score or 0) - 0.3 * (#hits),
+                prev = {}, token = { text = cand.text, z = jp_code, raw = raw },
+                no_proof = true,
+            }
+            if #hits >= (covered < #raw and 6 or 3) then break end
+        end
+    end
+    if #hits == 0 then return paths, covered, false end
+    if covered < #raw then
+        return hits, #raw, true
+    end
+    -- 已有合法完整路径（如双拼硬错键纠错）：简拼词只作为只读备选挂在末尾，不抢首位。
+    local out = {}
+    for _, p in ipairs(paths) do out[#out + 1] = p end
+    for _, h in ipairs(hits) do
+        if #out >= 8 then break end
+        h.score = (out[#out] and out[#out].score or 0) - 1.5
+        out[#out + 1] = h
+    end
+    return out, covered, false
+end
+
 -- librime may stop consuming a translation before the last yield. Finish
 -- the entire graph-building frame first: a suspended coroutine should keep
 -- candidate strings, not every old beam, edge and history snapshot.
@@ -304,6 +418,7 @@ local function compose(raw,env)
         return 2*math.log(1+exact)+math.min(0.8,0.25*math.log(1+(cuts[prefix] or 0)))+style
     end
     local stamp=table.concat({layout.name,layout.mode or "",layout.lead or "",
+        layout.is_quanpin and (ctx:get_property("nova_fuzzy") or "") or "",
         ctx:get_property("nova_ps_pins"),ctx:get_property("nova_plugins_gen") or "",
         dicts.generation(),revision},"|")
     local old=ctx:get_property("nova_tree_input")
@@ -319,11 +434,11 @@ local function compose(raw,env)
             -- Only the visible blocks are needed for pending initials. Do
             -- not retain old beam chains after a mid-sentence edit.
             local frame={raw=old,path={text=winner.text,tail=winner.tail,blocks=winner.blocks}}
-            if prev.ranked and #old<=126 and winner.tail=="" and #winner.blocks*2==#old then
+            if prev.ranked and #winner.blocks<=63 and decode.is_pure(winner) then
                 frame.options={}
                 for i,p in ipairs(prev.paths) do
                     if i>8 then break end
-                    if p.tail=="" and #p.blocks*2==#old then frame.options[p.text]=true end
+                    if decode.is_pure(p) then frame.options[p.text]=true end
                 end
             end
             history[#old]=frame
@@ -360,16 +475,23 @@ local function compose(raw,env)
     if env.ps_cache_stamp~=cache_stamp then
         env.ps_cache,env.ps_cache_stamp={},cache_stamp
     end
-    local paths,covered=decode.decode(layout,raw,pins(ctx),preference,env.ps_cache,locks(ctx))
+    local cur_pins = pins(ctx)
+    local paths,covered=decode.decode(layout,raw,cur_pins,preference,env.ps_cache,locks(ctx))
     if env.ps_anchor and ctx:get_property("nova_cursor")=="" and #raw>#old
         and raw:sub(1,#old)==old and raw:sub(-1)~="/" and #paths[1].blocks>#env.ps_anchor.blocks then
         env.ps_anchor=nil
     end
+    local cross_hit = false
+    paths, covered, cross_hit = decode.suffix_locate(layout, raw, paths, covered, history, preference, cur_pins)
+    local jp_only = false
+    if not cross_hit then
+        paths, covered, jp_only = query_jianpin(env, ctx, layout, raw, paths, covered)
+    end
     -- Scores before model proposal/term bonuses, both from this graph.
     local preceding=env.ps_cache.beam[#raw-1]
-    local held=pending(raw,previous,paths,preference,preceding and preceding[1],layout.lead)
+    local held=(cross_hit or jp_only) and false or pending(raw,previous,paths,preference,preceding and preceding[1],layout,history)
     local frame
-    if held~=true and covered==#raw then
+    if not cross_hit and not jp_only and held~=true and covered==#raw then
         frame=decode.expand(ctx,paths,raw,preference,layout,history,env.ps_anchor)
         if held=="compete" or held=="mixed" then
             local found
@@ -385,11 +507,11 @@ local function compose(raw,env)
             end
         end
     end
-    if held~=true and covered==#raw then
+    if not cross_hit and not jp_only and held~=true and covered==#raw then
         for _,path in ipairs(paths) do path.score=path.score+decode.term_bonus(path) end
     end
     env.ps_last={raw=raw,paths=paths,mask=mask}
-    ctx:set_property("nova_ps_tail_word",paths[1].token and paths[1].token.text or "")
+    ctx:set_property("nova_ps_tail_word",(not cross_hit and not jp_only and paths[1].token) and paths[1].token.text or "")
     local focus=tonumber(ctx:get_property("nova_ps_focus")) or 0
     if focus>0 then
         local current=ctx:get_property("nova_ps_focus_text")
@@ -398,8 +520,8 @@ local function compose(raw,env)
         end
         if not paths[1].blocks[focus] then focus=0 end
     end
-    local rank=held~=true and focus==0 and covered==#raw
-    env.ps_last.ranked=rank and mask=="" and ctx:get_property("nova_ps_pins")==""
+    local rank=held~=true and focus==0 and covered==#raw and not jp_only
+    env.ps_last.ranked=rank and mask=="" and not cross_hit and ctx:get_property("nova_ps_pins")==""
     if env.ps_last.ranked then continuation(ctx,raw,paths,frame) end
     ctx:set_property("nova_tree_input",raw)
     ctx:set_property("nova_ps_pick","1")
@@ -413,14 +535,14 @@ local function compose(raw,env)
         local snapshot=tree(raw,p,paths,focus)
         ctx:set_property("nova_ps_tree_"..i,snapshot)
         ctx:set_property("nova_ps_text_"..i,p.text)
-        ctx:set_property("nova_ps_readings_"..i,rank and i<=8 and decode.readings(p) or "")
+        ctx:set_property("nova_ps_readings_"..i,rank and i<=8 and not p.cross_suffix and decode.readings(p) or "")
         local delta,supported
-        if rank and i>1 and i<=8 and #raw==2*#p.blocks and #raw<=32 then
+        if rank and i>1 and i<=8 and not layout.is_quanpin and #raw==2*#p.blocks and #raw<=32 then
             delta,supported=decode.pair_delta(paths[1],p)
         end
         ctx:set_property("nova_ps_pairs_"..i,supported and tostring(delta) or "")
         ctx:set_property("nova_ps_score_"..i,tostring(p.score-paths[1].score))
-        ctx:set_property("nova_ps_proof_"..i,p.tail=="" and proof(layout,p) or "")
+        ctx:set_property("nova_ps_proof_"..i,(p.tail=="" and not p.no_proof) and proof(layout,p) or "")
         if i==1 then ctx:set_property("nova_tree",snapshot) end
     end
     return texts,rank
@@ -591,7 +713,7 @@ function M.keys(key,ctx)
     elseif ins==";" then
         local layout=decode.layout(ctx)
         if not layout then return 2 end
-        local as_sp = layout.sp[raw:sub(cursor,cursor)..";"] ~= nil
+        local as_sp = (not layout.is_quanpin) and layout.sp and layout.sp[raw:sub(cursor,cursor)..";"] ~= nil
         local as_lead = layout.mode=="explicit" and layout.lead==";" and not layout.has_semi and cursor>0
         if not as_sp and not as_lead then return 2 end
     elseif ins=="[" then

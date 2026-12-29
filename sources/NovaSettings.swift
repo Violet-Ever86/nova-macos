@@ -119,6 +119,9 @@ enum NovaOptions {
     if !list.contains(where: { $0.id == "zrm" }) {
       list.insert((id: "zrm", name: "自然码双拼", usesSemicolon: false), at: 0)
     }
+    let classic = ["zrm", "flypy", "mspy", "sogou"]
+    let at = (list.lastIndex { classic.contains($0.id) }).map { $0 + 1 } ?? list.count
+    list.insert((id: quanpin.id, name: quanpin.name, usesSemicolon: false), at: at)
     return list
   }
 
@@ -159,13 +162,19 @@ enum NovaOptions {
     return psLeadKeys.contains(where: { $0.id == saved }) ? saved : ""
   }
 
+  static var psIsQuanpin: Bool { psSp == quanpin.id }
+
+  /// 全拼固定「大写或其它」模式，不覆盖用户为双拼保存的 NovaPSAuxMode 记忆。
+  static var psEffectiveAuxMode: String { psIsQuanpin ? "explicit" : psAuxMode }
+
   static var psSpUsesSemicolon: Bool {
-    psSpChoices.first(where: { $0.id == psSp })?.usesSemicolon ?? (psSp == "mspy" || psSp == "sogou")
+    if psIsQuanpin { return false }
+    return psSpChoices.first(where: { $0.id == psSp })?.usesSemicolon ?? (psSp == "mspy" || psSp == "sogou")
   }
 
   /// 智能音形处于「小写直输」模式时，自动暂停冲突项（中英混输等），不覆写用户原设置。
   static var psLowerConflictActive: Bool {
-    layout == psID && psPlugin != nil && psAuxMode == "lower"
+    layout == psID && psPlugin != nil && psEffectiveAuxMode == "lower"
   }
 
   static var layouts: [(id: String, name: String, hint: String)] {
@@ -414,9 +423,9 @@ enum NovaOptions {
     }.map { $0.url.path + "/" }.joined(separator: "\n")
     let psSpID = ps ? psSp : ""
     let psAuxID = ps ? psAux : ""
-    let psSpDir = ps ? (store.plugin(psSpID, type: "shuangpin").map { $0.url.path + "/" } ?? "") : ""
+    let psSpDir = (ps && psSpID != quanpin.id) ? (store.plugin(psSpID, type: "shuangpin").map { $0.url.path + "/" } ?? "") : ""
     let psAuxDir = ps ? (store.plugin(psAuxID, type: "aux").map { $0.url.path + "/" } ?? "") : ""
-    let psMode = ps ? psAuxMode : ""
+    let psMode = ps ? psEffectiveAuxMode : ""
     let psLead = (ps && psMode == "explicit" && !(psLeadKey == ";" && psSpUsesSemicolon)) ? psLeadKey : ""
     let phraseDirs = store.usable("phrase").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
     let keymapDirs = store.usable("keymap").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
@@ -686,28 +695,32 @@ private final class NovaLayoutPane: NovaSettingsPane {
     if spChoices.map(\.id) != psSpIDs {
       psSpIDs = spChoices.map(\.id)
       psSp.removeAllItems()
-      psSp.addItems(withTitles: spChoices.map { "双拼：\($0.name)" })
+      psSp.addItems(withTitles: spChoices.map { "拼音：\($0.name)" })
     }
     if auxChoices.map(\.id) != psAuxIDs {
       psAuxIDs = auxChoices.map(\.id)
       psAux.removeAllItems()
       psAux.addItems(withTitles: auxChoices.map { "辅助码：\($0.name)" })
     }
-    let mode = NovaOptions.psAuxMode
+    let isQP = NovaOptions.psIsQuanpin
+    let mode = NovaOptions.psEffectiveAuxMode
     let lead = NovaOptions.psLeadKey
     psSp.selectItem(at: psSpIDs.firstIndex(of: NovaOptions.psSp) ?? 0)
     psAux.selectItem(at: psAuxIDs.firstIndex(of: NovaOptions.psAux) ?? 0)
     psAuxMode.selectItem(at: NovaOptions.psAuxModes.firstIndex(where: { $0.id == mode }) ?? 0)
+    psAuxMode.isEnabled = active && !isQP
     psLead.selectItem(at: NovaOptions.psLeadKeys.firstIndex(where: { $0.id == lead }) ?? 0)
     psLead.isEnabled = active && mode == "explicit"
-    if mode == "lower" {
+    if isQP {
+      psHint.stringValue = "全拼固定使用「大写或其它」模式；支持声母简拼、模糊音、智能纠错、中英混输与句末反引号 ` 跨位补码。"
+    } else if mode == "lower" {
       psHint.stringValue = "「小写直输」支持无引导连打辅助码；已自动暂停中英混输、简拼与纠错，切回「大写或其它」即恢复。"
     } else if lead == ";" && NovaOptions.psSpUsesSemicolon {
       psHint.stringValue = "当前双拼占用分号键，已自动避让分号引导；仍支持 Shift 大写、反引号 ` 与后置斜杠 /。"
     } else if lead == "/" {
       psHint.stringValue = "前置斜杠 / 引导已启用（自动停用后置斜杠确认）；同时支持 Shift 大写、反引号 ` 与中英混输。"
     } else {
-      psHint.stringValue = "「大写或其它」支持 Shift 大写、反引号 `、后置斜杠 / 与可选引导键；中英混输照常生效。"
+      psHint.stringValue = "「大写或其它」支持 Shift 大写、反引号 ` 跨位补码、后置斜杠 / 与可选引导键；中英混输、简拼与硬错键纠错照常生效。"
     }
     if aux.isHidden != active || psPanel.isHidden == active {
       aux.isHidden = active

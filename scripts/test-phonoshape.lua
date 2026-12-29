@@ -312,5 +312,64 @@ do
         c_exp.opts.english = false
         assert(en.tags_match(ps_seg, { engine = { context = c_exp } }) == false)
         print("phonoshape: phase 1 modes, leads, market tables and english gate passed")
+
+        -- 二期单测：全拼变长构图、模糊音、全拼/双拼纠错、句末 ` 统一智能定位（免移光标跨位补码）。
+        local c_qp = make_ctx({
+            nova_layout_type = "phonoshape",
+            nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
+            nova_ps_aux_mode = "lower", -- 全拼必须忽略 lower，强制 explicit
+            nova_ps_lead = ";",
+            nova_fuzzy = "z-zh",
+            nova_plugins_gen = "p2-1",
+        }, { english = true })
+        local l_qp = assert(decode.layout(c_qp))
+        assert(l_qp.is_quanpin and l_qp.mode == "explicit" and l_qp.lead == ";", "quanpin must force explicit mode")
+        assert(en.tags_match(ps_seg, { engine = { context = c_qp } }) == true, "quanpin must allow english")
+        -- 全拼变长整句 + 别名（xve -> xue）+ 显式辅码（大写、; 引导、后置 /）
+        local p_qp, cov_qp = decode.decode(l_qp, "nihao", {}, none, {})
+        assert(cov_qp == 5 and p_qp[1].text == "你好", "quanpin nihao -> 你好, got " .. tostring(p_qp[1] and p_qp[1].text))
+        local p_alias, cov_alias = decode.decode(l_qp, "xvexi", {}, none, {})
+        assert(cov_alias == 5 and p_alias[1].text == "学习", "quanpin alias xvexi -> 学习")
+        local p_qp_aux, cov_qp_aux = decode.decode(l_qp, "niREhao", {}, none, {})
+        assert(cov_qp_aux == 7 and p_qp_aux[1].text == "你好", "quanpin uppercase aux niREhao")
+        local p_qp_lead, cov_qp_lead = decode.decode(l_qp, "ni;rehao", {}, none, {})
+        assert(cov_qp_lead == 8 and p_qp_lead[1].text == "你好", "quanpin semicolon lead ni;rehao")
+        -- 全拼模糊音（z-zh 开启，zongguo -> 中国）
+        local p_fz, cov_fz = decode.decode(l_qp, "zongguo", {}, none, {})
+        assert(cov_fz == 7 and p_fz[1].text == "中国", "quanpin fuzzy z-zh zongguo -> 中国, got " .. tostring(p_fz[1] and p_fz[1].text))
+        -- 全拼纠错（颠倒 nhiao / hng 漏键 -> 你好 / 很好）
+        local p_fix, cov_fix = decode.decode(l_qp, "nizhidao", {}, none, {})
+        assert(cov_fix == 8)
+        local p_typo, cov_typo = decode.decode(l_qp, "nihaoa", {}, none, {})
+        local p_swap, cov_swap = decode.decode(l_qp, "zhognguo", {}, none, {})
+        assert(cov_swap == 8 and p_swap[1].text == "中国", "quanpin typo swap zhognguo -> 中国, got " .. tostring(p_swap[1] and p_swap[1].text))
+        -- 双拼 explicit 硬错键纠错（小鹤下 db 为非法对，换序 bd=bian 或邻键）
+        local c_sp_fix = make_ctx({
+            nova_ps_sp = "flypy", nova_ps_aux = "aux-zrm",
+            nova_ps_aux_mode = "explicit", nova_ps_lead = "",
+            nova_plugins_gen = "p2-2",
+        })
+        local l_sp_fix = assert(decode.layout(c_sp_fix))
+        local p_hard, cov_hard = decode.decode(l_sp_fix, "db", {}, none, {})
+        assert(cov_hard == 2 and #p_hard > 0, "flypy explicit hard-typo db must recover via swap/adjacent")
+        -- 句末后置 ` 跨位最小改写：原句「你好」末尾补 `rn（跨两字首码）与单字双码定位
+        local p_base, cov_base = decode.decode(l_qp, "nihao", {}, none, {})
+        assert(cov_base == 5)
+        local hist = { [5] = { raw = "nihao", path = p_base[1] } }
+        local p_raw, cov_raw = decode.decode(l_qp, "nihao`dn", {}, none, {})
+        -- 末字 hao 无 dn（泥=dn 在第 1 字 ni），suffix_locate 应跨位定位第 1 字并保住第 2 字「好」
+        local p_loc, cov_loc, cross_hit = decode.suffix_locate(l_qp, "nihao`dn", p_raw, cov_raw, hist, none, {})
+        assert(cross_hit and cov_loc == 8, "suffix_locate must recover cross-position double code")
+        local found_ni = false
+        for _, cand in ipairs(p_loc) do if cand.text == "泥好" then found_ni = true end end
+        assert(found_ni, "suffix_locate must synthesize minimal rewrite 泥好")
+        -- 跨两字首码 `rn（你=r, 好=n）
+        local p_rn_raw, cov_rn_raw = decode.decode(l_qp, "nihao`rn", {}, none, {})
+        local p_rn, cov_rn, hit_rn = decode.suffix_locate(l_qp, "nihao`rn", p_rn_raw, cov_rn_raw, hist, none, {})
+        assert(hit_rn and cov_rn == 8)
+        local found_rn = false
+        for _, cand in ipairs(p_rn) do if cand.text == "你好" or cand.text == "拟好" then found_rn = true end end
+        assert(found_rn, "suffix_locate must match cross-character initials rn")
+        print("phonoshape: phase 2 quanpin, fuzzy, typo correction and suffix cross-locate passed")
     end
 end

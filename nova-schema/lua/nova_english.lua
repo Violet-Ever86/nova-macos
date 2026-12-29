@@ -647,7 +647,13 @@ local function quanpin_pick(env, word, tree)
         -- 整串是英文词、也切得成音节时，看中文是不是一个字一个字凑出来的：树里每块是一个词，
         -- 块数等于音节数就是没有一个多字词（meeting 是「么 额 挺」、time 是「提 么」）。
         -- 马克、那么、我们是一块，照旧中文。
-        if words[word] and #units >= 2 and line_count(tree) == #units then return word, nil end
+        local ctx = env.engine.context
+        local is_ps_qp = ctx:get_property("nova_layout_type") == "phonoshape"
+            and ctx:get_property("nova_ps_sp") == "quanpin"
+        local single_chars = is_ps_qp
+            and ((utf8.len(ctx:get_property("nova_ps_tail_word") or "") or 0) < 2)
+            or (not is_ps_qp and line_count(tree) == #units)
+        if words[word] and #units >= 2 and single_chars then return word, nil end
         local okr, parts = pcall(lexicon_run, env, units)
         if okr and parts then return nil, parts end
         if words[word] then return nil, nil end
@@ -1035,19 +1041,20 @@ local function func(input, env)
     sync_plugin_en_dicts(ctx)
     local seg = not ctx.composition:empty() and ctx.composition:back() or nil
     local is_ps = seg and seg:has_tag("nova_ps") or false
+    local ps_qp = is_ps and ctx:get_property("nova_ps_sp") == "quanpin"
     local word = typed(ctx)
     if not words or not ctx:get_option("english") or not seg or seg._start ~= 0 or seg._end ~= #ctx.input
         or (not seg:has_tag("abc") and not is_ps) or seg:has_tag("date")
-        or (is_ps and (ctx:get_property("nova_ps_aux_mode") ~= "explicit"
+        or (is_ps and (not ps_qp and ctx:get_property("nova_ps_aux_mode") ~= "explicit"
                        or (ctx:get_property("nova_ps_pins") or "") ~= ""
                        or (ctx:get_property("nova_ps_focus") or "") ~= ""))
-        or not (word:match("^%l%l+$") or (ctx:get_option("quanpin") and word:match("^%l+'%l%l%l%l+$"))) then
+        or not (word:match("^%l%l+$") or ((ctx:get_option("quanpin") or ps_qp) and word:match("^%l+'%l%l%l%l+$"))) then
         for cand in input:iter() do yield(cand) end
         return
     end
-    local is_quanpin = not is_ps and ctx:get_option("quanpin")
+    local is_quanpin = ps_qp or (not is_ps and ctx:get_option("quanpin"))
     local ps_pair_fn
-    if is_ps then
+    if is_ps and not ps_qp then
         local ok_ps, ps_decode = pcall(require, "nova_ps_decode")
         if ok_ps and ps_decode.sp_pair_to_zrm then
             ps_pair_fn = function(s) return ps_decode.sp_pair_to_zrm(ctx, s) end
@@ -1179,7 +1186,9 @@ local function tags_match(seg, env)
     if not seg:has_tag("nova_ps") then return true end
     local ctx = env.engine.context
     sync_plugin_en_dicts(ctx)
-    return ctx:get_property("nova_ps_aux_mode") == "explicit" and ctx.get_option ~= nil and ctx:get_option("english")
+    local explicit = ctx:get_property("nova_ps_sp") == "quanpin"
+        or ctx:get_property("nova_ps_aux_mode") == "explicit"
+    return explicit and ctx.get_option ~= nil and ctx:get_option("english")
 end
 
 return { init = init, func = func, typed = typed, has = has, tags_match = tags_match }
