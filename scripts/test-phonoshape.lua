@@ -157,3 +157,48 @@ end
 ctx.split="old"
 assert(require("nova_sentences").tags_match(segment("nova_ps"),env))
 print("phonoshape: filter routing passed")
+
+-- V17 局部补码最小改写：句中编辑锚点、纯双拼句末补码回溯、非纯前缀不误触。
+do
+    local edit_anchor=path("你你你",0)
+    local base=path("妮泥妮",0)
+    base.blocks[2].edge.aux="db"
+    base.blocks[2].edge.force=true
+    base.blocks[2].edge.mask="泥"
+    base.blocks[2].edge.from,base.blocks[2].edge.to=2,6
+    base.blocks[3].edge.from,base.blocks[3].edge.to=6,8
+    local paths={base}
+    local ctx=model({"妮泥妮","妮泥你"})
+    decode.expand(ctx,paths,"ninidb/ni",none,layout,{},edit_anchor)
+    local by_text={}
+    for _,p in ipairs(paths) do by_text[p.text]=p end
+    assert(by_text["你泥你"], "minimal edit candidate must be synthesized")
+    assert(by_text["你泥你"].score>by_text["妮泥妮"].score, "drifted candidate must be penalized")
+    -- 句末单处纯双拼补 /（前面全为纯双拼）可从 history 回溯锚点。
+    local tail_base=path("妮妮泥",0)
+    tail_base.blocks[3].edge.aux="db"
+    tail_base.blocks[3].edge.force=true
+    tail_base.blocks[3].edge.mask="泥"
+    tail_base.blocks[3].edge.from,tail_base.blocks[3].edge.to=4,8
+    local history={[6]={raw="ninini",path=path("你你你",0)}}
+    local tail_paths={tail_base}
+    decode.expand(model({"妮妮泥"}),tail_paths,"nininidb/",none,layout,history)
+    local tail_by={}
+    for _,p in ipairs(tail_paths) do tail_by[p.text]=p end
+    assert(tail_by["你你泥"] and tail_by["你你泥"].score>tail_by["妮妮泥"].score)
+    -- 前面已有 /（last.edge.from ~= 2*(n-1)）时禁止误触发句末历史回溯。
+    local multi_base=path("妮妮泥",0)
+    multi_base.blocks[1].edge.from,multi_base.blocks[1].edge.to=0,4
+    multi_base.blocks[2].edge.from,multi_base.blocks[2].edge.to=4,6
+    multi_base.blocks[3].edge.from,multi_base.blocks[3].edge.to=6,10
+    multi_base.blocks[3].edge.aux="db"
+    multi_base.blocks[3].edge.force=true
+    multi_base.blocks[3].edge.mask="泥"
+    local multi_hist={[8]={raw="nire/nini",path=path("你你你",0)}}
+    local multi_paths={multi_base}
+    decode.expand(model({"妮妮泥"}),multi_paths,"nire/ninidb/",none,layout,multi_hist)
+    local multi_by={}
+    for _,p in ipairs(multi_paths) do multi_by[p.text]=p end
+    assert(not multi_by["你你泥"], "must not backfill anchor when earlier slash exists")
+    print("phonoshape: V17 minimal-edit repair passed")
+end

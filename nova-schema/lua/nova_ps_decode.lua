@@ -779,9 +779,53 @@ local function word_peer(base,frames,lead)
     end
 end
 
+local function split_chars(text)
+    local out={}
+    for _,cp in utf8.codes(text) do out[#out+1]=utf8.char(cp) end
+    return out
+end
+
+local function same_readings(a,b)
+    if not a or not b or #a~=#b then return false end
+    for i=1,#a do
+        if a[i].edge.z~=b[i].edge.z then return false end
+    end
+    return true
+end
+
+-- 局部补码时尽量保住未改动字位。句中编辑使用编辑前原句；
+-- 句末单处补码则回溯该音节未加辅前的完整历史帧。
+local function resolve_anchor(base,history,anchor)
+    if anchor and anchor.blocks and same_readings(base.blocks,anchor.blocks) then
+        return anchor
+    end
+    local n=#base.blocks
+    local last=base.blocks[n]
+    if history and last and last.edge.force and last.edge.aux~="" and last.edge.from==2*(n-1) then
+        local f=history[last.edge.from+2]
+        if f and f.path and f.path.tail=="" and same_readings(base.blocks,f.path.blocks) then
+            return f.path
+        end
+    end
+end
+
+local function edited_positions(layout,base,anchor)
+    local edited,n_edited,n_kept={},0,0
+    for i,b in ipairs(base.blocks) do
+        local e,ab=b.edge,anchor.blocks[i]
+        if e.aux~=ab.edge.aux or (e.force and e.aux~="") or not matches(layout,e,ab.text) then
+            edited[i]=true
+            n_edited=n_edited+1
+        else
+            n_kept=n_kept+1
+        end
+    end
+    if n_edited>0 and n_kept>0 then return edited end
+end
+
 -- 先圈定需要保留的路径，再替换末尾候选。不能边去重边覆盖：
 -- 模型首选可能恰好在词典第七位，若让后续提议覆盖该槽位就会丢掉首选。
-function M.expand(ctx,paths,raw,preference,layout,history)
+function M.expand(ctx,paths,raw,preference,layout,history,edit_anchor)
     ctx:set_property("nova_ps_recheck","")
     local plain,shape
     local existing={}
@@ -855,7 +899,7 @@ function M.expand(ctx,paths,raw,preference,layout,history)
         for text in ctx:get_property("nova_ps_proposals"):gmatch("[^\n]+") do
             if utf8.len(text)==#codes and (not masked or allow(layout,parts,text)) then
                 texts[#texts+1]=text
-                if #texts==(limit==5 and 10 or limit) then break end
+                if #texts==((not masked and limit==5) and 10 or limit) then break end
             end
         end
         local carried,bonus,anchor
@@ -896,6 +940,45 @@ function M.expand(ctx,paths,raw,preference,layout,history)
                 ctx:set_property("nova_ps_recheck",table.concat({texts[1],peer,evidence},"\n"))
             end
         end
+        local repair_anchor,edited,anchor_chars
+        if masked and not plain and layout then
+            repair_anchor=resolve_anchor(base,history,edit_anchor)
+            if repair_anchor then
+                edited=edited_positions(layout,base,repair_anchor)
+                if edited then
+                    anchor_chars={}
+                    for i,b in ipairs(repair_anchor.blocks) do anchor_chars[i]=b.text end
+                end
+            end
+        end
+        -- 局部补码最小改写：对模型提议与词典首路径合成「仅改补码位、
+        -- 其余位沿用原句」的合法候选，确保进入终排候选池。
+        local minimal_set={}
+        if edited then
+            local sources={}
+            for i=1,math.min(#texts,limit) do sources[#sources+1]=texts[i] end
+            sources[#sources+1]=base.text
+            local present={}
+            for _,text in ipairs(texts) do present[text]=true end
+            local synthesized=0
+            for _,src in ipairs(sources) do
+                local chars=split_chars(src)
+                if #chars==#anchor_chars then
+                    local out={}
+                    for i=1,#chars do out[i]=edited[i] and chars[i] or anchor_chars[i] end
+                    local cand=table.concat(out)
+                    if allow(layout,parts,cand) then
+                        minimal_set[cand]=true
+                        if not present[cand] and synthesized<3 then
+                            present[cand]=true
+                            synthesized=synthesized+1
+                            texts[#texts+1]=cand
+                        end
+                    end
+                end
+            end
+            limit=math.max(limit,#texts)
+        end
         -- 纯双拼沿用 advance/review；显式筛字不叠加稳定奖励。
         local restored,weight
         if masked and not plain and texts[1] and not raw:find("/",1,true) then
@@ -925,8 +1008,20 @@ function M.expand(ctx,paths,raw,preference,layout,history)
                 limit=math.max(limit,#texts)
             end
         end
+        local minimal_rank=0
+        local order={}
         for i=1,math.min(#texts,limit) do
+            if minimal_set[texts[i]] then order[#order+1]=i end
+        end
+        for i=1,math.min(#texts,limit) do
+            if not minimal_set[texts[i]] then order[#order+1]=i end
+        end
+        for _,i in ipairs(order) do
             local text,rank=texts[i],i-1
+            if minimal_set[text] then
+                rank=minimal_rank
+                minimal_rank=minimal_rank+1
+            end
             local p=existing[text]
             local prior=base.score+(text==carried and bonus or -0.6*rank)
             if text==restored then prior=base.score+weight end
@@ -934,8 +1029,8 @@ function M.expand(ctx,paths,raw,preference,layout,history)
                 p.score=math.max(p.score,prior)
             else
                 local blocks={}
-                for i,b in ipairs(base.blocks) do
-                    blocks[i]={edge=b.edge,text=text:sub(utf8.offset(text,i),utf8.offset(text,i+1)-1)}
+                for j,b in ipairs(base.blocks) do
+                    blocks[j]={edge=b.edge,text=text:sub(utf8.offset(text,j),utf8.offset(text,j+1)-1)}
                 end
                 if layout and not masked and base==paths[1] and #raw==#codes*2 then
                     prior=prior-word_cost(base,blocks)
@@ -946,6 +1041,24 @@ function M.expand(ctx,paths,raw,preference,layout,history)
                 added[#added+1]=p
             end
             keep[p]=true
+        end
+        if edited then
+            local penalized={}
+            local function penalize(p)
+                if not p or penalized[p] or p.tail~="" or not same_readings(p.blocks,base.blocks) then return end
+                penalized[p]=true
+                local drifted=0
+                for j=1,#anchor_chars do
+                    if not edited[j] and p.blocks[j].text~=anchor_chars[j] then
+                        drifted=drifted+1
+                    end
+                end
+                if drifted>0 then
+                    p.score=p.score-math.min(24,drifted*8.5)
+                end
+            end
+            for _,p in ipairs(paths) do penalize(p) end
+            for _,p in ipairs(added) do penalize(p) end
         end
     end
     -- At most three dictionary anchors + five proposals. Plain and mixed
@@ -958,7 +1071,8 @@ function M.expand(ctx,paths,raw,preference,layout,history)
     propose(plain,false,spare and #raw<=32 and 5 or 3,spare)
     local slot=8
     for _,p in ipairs(added) do
-        while paths[slot] and keep[paths[slot]] do slot=slot-1 end
+        while slot>=1 and paths[slot] and keep[paths[slot]] do slot=slot-1 end
+        if slot<1 then break end
         paths[math.min(#paths+1,slot)]=p
     end
     review(paths,frames,proposals)

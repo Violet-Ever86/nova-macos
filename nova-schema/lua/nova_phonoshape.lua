@@ -293,7 +293,7 @@ local function compose(raw,env)
         dicts.generation(),revision},"|")
     local old=ctx:get_property("nova_tree_input")
     if env.ps_stamp~=stamp or old=="" then
-        env.ps_history,env.ps_last,env.ps_edit={},nil,nil
+        env.ps_history,env.ps_last,env.ps_edit,env.ps_anchor={},nil,nil,nil
         env.ps_stamp=stamp
     end
     local history=env.ps_history
@@ -320,10 +320,14 @@ local function compose(raw,env)
     -- 用原历史重新解码；普通追加和末尾退格不额外复制历史。
     local edit=env.ps_edit
     if edit and edit.raw==raw and edit.mask==mask then
-        history,env.ps_edit=edit.history,nil
+        history,env.ps_edit,env.ps_anchor=edit.history,nil,nil
         env.ps_history=history
     elseif not edit and prev and prev.raw==old and raw:sub(1,#old)~=old and old:sub(1,#raw)~=raw then
         env.ps_edit={raw=old,mask=prev.mask,history=history}
+        local winner=prev.paths[tonumber(ctx:get_property("nova_ps_pick")) or 1]
+        if not env.ps_anchor and winner and winner.tail=="" and #winner.blocks>=2 then
+            env.ps_anchor={text=winner.text,blocks=winner.blocks}
+        end
         history={}
         for size,frame in pairs(env.ps_edit.history) do history[size]=frame end
         env.ps_history=history
@@ -342,12 +346,16 @@ local function compose(raw,env)
         env.ps_cache,env.ps_cache_stamp={},cache_stamp
     end
     local paths,covered=decode.decode(layout,raw,pins(ctx),preference,env.ps_cache,locks(ctx))
+    if env.ps_anchor and ctx:get_property("nova_cursor")=="" and #raw>#old
+        and raw:sub(1,#old)==old and raw:sub(-1)~="/" and #paths[1].blocks>#env.ps_anchor.blocks then
+        env.ps_anchor=nil
+    end
     -- Scores before model proposal/term bonuses, both from this graph.
     local preceding=env.ps_cache.beam[#raw-1]
     local held=pending(raw,previous,paths,preference,preceding and preceding[1])
     local frame
     if held~=true and covered==#raw then
-        frame=decode.expand(ctx,paths,raw,preference,layout,history)
+        frame=decode.expand(ctx,paths,raw,preference,layout,history,env.ps_anchor)
         if held=="compete" or held=="mixed" then
             local found
             for _,p in ipairs(paths) do
