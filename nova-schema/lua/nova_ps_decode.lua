@@ -292,6 +292,145 @@ local function matches(layout, edge, ch)
         (edge.aux == "" or (layout.aux[ch] or ""):find("," .. edge.aux, 1, true))
 end
 
+local function allow(layout,parts,text)
+    if utf8.len(text)~=#parts then return false end
+    local i=0
+    for _,cp in utf8.codes(text) do
+        i=i+1
+        if not matches(layout,parts[i],utf8.char(cp)) then return false end
+    end
+    return true
+end
+
+-- 查询某音节串下指定词的词典频次（供主行分词合并词块用）。
+function M.word_freq(z, text)
+    local hits = lookup(z)
+    if not hits then return 0 end
+    for _, v in ipairs(hits) do
+        if v[1] == text then return v[2] end
+    end
+    return 0
+end
+
+-- 枚举词块区间 blocks[first..last] 的合法同音词备选（严格满足区间内每字的辅码与 pin 约束）。
+function M.word_alts(layout, blocks, first, last, exclude, limit)
+    limit = limit or 8
+    local n = last - first + 1
+    if n < 1 then return {} end
+    local parts, codes = {}, {}
+    for i = first, last do
+        local e = blocks[i].edge
+        parts[#parts + 1] = e
+        codes[#codes + 1] = e.z
+    end
+    local z = table.concat(codes)
+    local out, seen = {}, {}
+    if exclude then
+        if type(exclude) == "table" then
+            for k in pairs(exclude) do seen[k] = true end
+        else
+            seen[exclude] = true
+        end
+    end
+    local function push(text)
+        if not text or seen[text] or #out >= limit then return end
+        seen[text] = true
+        out[#out + 1] = text
+    end
+    if n == 1 then
+        for _, v in ipairs(parts[1].chars or {}) do
+            push(v[1])
+            if #out >= limit then break end
+        end
+        if #out < limit then
+            for _, v in ipairs(lookup(z) or {}) do
+                if matches(layout, parts[1], v[1]) then push(v[1]) end
+                if #out >= limit then break end
+            end
+        end
+        return out
+    end
+    for _, v in ipairs(lookup(z) or {}) do
+        if allow(layout, parts, v[1]) then push(v[1]) end
+        if #out >= limit then break end
+    end
+    return out
+end
+
+-- 把逐字 path.blocks 按词典分词合并成自然的词块列表（供树状面板主行与底部编码分组渲染）。
+function M.segment_words(path, raw)
+    local blocks = path and path.blocks
+    local n = blocks and #blocks or 0
+    if n == 0 then return {} end
+    -- 用词典做 O(4n) 轻量 DP 分词，合并「暂时」「得到」「一些」「想法」等常见多字词；
+    -- 不跨越用户显式隔音符 ' 或带多候选的显式辅助码单字。
+    local dp = { [0] = { score = 0 } }
+    for j = 1, n do
+        local best_sc, best_i = -1e18, j
+        local max_l = math.min(4, j)
+        for l = 1, max_l do
+            local i = j - l + 1
+            local ok = true
+            if l > 1 then
+                for k = i, j do
+                    local e = blocks[k].edge
+                    if e.force and e.aux ~= "" and #(e.chars or {}) > 1 then ok = false; break end
+                    if k < j and raw and raw:sub(e.to, e.to) == "'" then ok = false; break end
+                end
+            end
+            if ok then
+                local sc
+                if l == 1 then
+                    local f = M.word_freq(blocks[j].edge.z, blocks[j].text)
+                    sc = dp[i - 1].score - 19.5 + math.log(1 + f)
+                else
+                    local z, txt = "", ""
+                    for k = i, j do
+                        z = z .. blocks[k].edge.z
+                        txt = txt .. blocks[k].text
+                    end
+                    local f = M.word_freq(z, txt)
+                    if f > 0 then
+                        sc = dp[i - 1].score - 16.0 + math.log(1 + f)
+                    end
+                end
+                if sc and sc > best_sc then
+                    best_sc, best_i = sc, i
+                end
+            end
+        end
+        dp[j] = { score = best_sc, prev = best_i - 1 }
+    end
+    local rev = {}
+    local idx = n
+    while idx > 0 do
+        local first = dp[idx].prev + 1
+        rev[#rev + 1] = { first = first, last = idx }
+        idx = first - 1
+    end
+    local out = {}
+    for i = #rev, 1, -1 do
+        local s = rev[i]
+        local parts, zparts = {}, {}
+        local pinned = true
+        local force_aux = false
+        for j = s.first, s.last do
+            local b = blocks[j]
+            parts[#parts + 1] = b.text
+            zparts[#zparts + 1] = b.edge.z
+            if not b.edge.pin then pinned = false end
+            if b.edge.force and b.edge.aux ~= "" then force_aux = true end
+        end
+        out[#out + 1] = {
+            first = s.first, last = s.last,
+            from = blocks[s.first].edge.from, to = blocks[s.last].edge.to,
+            text = table.concat(parts), z = table.concat(zparts),
+            pinned = pinned, force_aux = force_aux,
+        }
+    end
+    return out
+end
+
 -- 给定音节起点 pos、音节长度 py_len、目标自然码 z 和基础代价 base_cost，生成带辅助码尾巴的边。
 local function emit_aux_edges(layout, raw, pos, py_len, z, base_cost, pins, out, is_typo)
     local list = lookup(z)
@@ -508,16 +647,6 @@ local function prune(paths,limit,pool)
         end
     end
     return out
-end
-
-local function allow(layout,parts,text)
-    if utf8.len(text)~=#parts then return false end
-    local i=0
-    for _,cp in utf8.codes(text) do
-        i=i+1
-        if not matches(layout,parts[i],utf8.char(cp)) then return false end
-    end
-    return true
 end
 
 -- 把一条词典匹配当作一条跨音节边；只展开仍有前缀的部分。

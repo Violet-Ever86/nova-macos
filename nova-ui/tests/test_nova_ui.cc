@@ -928,6 +928,13 @@ static void TestLetterBreaks() {
   CHECK(Breaks("woxyzq", Line("0", 0, 2, "wo", "我") + Line("0t", 2, 6, "xyzq", "xyzq")) == V({2}));
   // 只有一个字母（树是空行）：没有空隙
   CHECK(Breaks("w", "\n").empty());
+  // 智能音形变长音节（小写辅码/全拼）：第 4 列带空格标出真实音节边界（wop he ni -> 3, 5；单块 wop / xiang 不误切）
+  CHECK(Breaks("wophenizlyiqi",
+               Line("0", 0, 7, "wop he ni", "我和你") + Line("0", 7, 13, "zl yi qi", "在一起")) ==
+        V({3, 5, 7, 9, 11}));
+  CHECK(Breaks("woxiang", Line("0", 0, 7, "wo xiang", "我想")) == V({2}));
+  CHECK(Breaks("wop", Line("0", 0, 3, "wop ", "我")).empty());
+  CHECK(Breaks("xiang", Line("0", 0, 5, "xiang ", "想")).empty());
 
   // 排版：字母宽 8，空隙 4。woni 在 2 前面有空隙：n 从 18 + 2*8 + 4 开始
   std::string tree = Line("0", 0, 2, "wo", "我") + Line("0f", 2, 4, "ni", "你");

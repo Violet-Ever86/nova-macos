@@ -371,5 +371,18 @@ do
         for _, cand in ipairs(p_rn) do if cand.text == "你好" or cand.text == "拟好" then found_rn = true end end
         assert(found_rn, "suffix_locate must match cross-character initials rn")
         print("phonoshape: phase 2 quanpin, fuzzy, typo correction and suffix cross-locate passed")
+
+        -- 词块树分词与面板收敛单测：多字词合并、不跨隔音符 '、单块短词不堆非词噪声。
+        local p_seg, cov_seg = decode.decode(l_exp, "zjuidedkyixxrfdexdfa", {}, none, {})
+        assert(cov_seg == 20)
+        local seg_words = decode.segment_words(p_seg[1], "zjuidedkyixxrfdexdfa")
+        assert(#seg_words < #p_seg[1].blocks, "segment_words must merge multi-char dictionary words")
+        assert(seg_words[1].text == "暂时" and seg_words[#seg_words].text == "想法",
+            "expected merged words 暂时..想法, got " .. tostring(seg_words[1].text) .. ".." .. tostring(seg_words[#seg_words].text))
+        local p_sep, cov_sep = decode.decode(l_exp, "ye'ui", {}, none, {})
+        assert(cov_sep == 5)
+        local sep_words = decode.segment_words(p_sep[1], "ye'ui")
+        assert(#sep_words == 2, "segment_words must not merge across explicit separator '")
+        print("phonoshape: word-segmented tree invariants passed")
     end
 end

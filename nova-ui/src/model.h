@@ -18,6 +18,8 @@ int Utf16Length(const std::string& s);
 
 struct BlockStore {
   std::string flags, page, word;
+  std::vector<int> breaks;
+  bool has_breaks = false;
   std::vector<std::string> alt_texts;
   NovaUIBlock block;
   std::vector<NovaUIChoice> alts;

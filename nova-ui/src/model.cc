@@ -113,6 +113,17 @@ NovaUITree* nova_ui_tree_parse(const char* tree_text) {
     b.from = fields.size() > 1 && nova::ParseInt(fields[1], &value) ? value : 0;
     value = 0;
     b.to = fields.size() > 2 && nova::ParseInt(fields[2], &value) ? value : 0;
+    if (fields.size() > 3 && fields[3].find(' ') != std::string::npos) {
+      store.has_breaks = true;
+      int offset = 0;
+      for (char ch : fields[3]) {
+        if (ch == ' ') {
+          if (offset > 0 && b.from + offset < b.to) store.breaks.push_back(b.from + offset);
+        } else {
+          offset++;
+        }
+      }
+    }
     const std::string& flags = store.flags;
     b.pinned = !flags.empty() && flags[0] == '1';
     b.focused = nova::Contains(flags, 'f');
@@ -242,6 +253,10 @@ static std::vector<int> LetterBreaks(const std::string& code, const NovaUITree& 
     if (to > from && to < n) code_breaks.push_back(to);  // 后面还有字母（没打完的音节也算）
     const std::string flags = block.flags ? block.flags : "";
     if (nova::Contains(flags, 'e') || nova::Contains(flags, 't')) continue;
+    if (b < tree.stores.size() && tree.stores[b].has_breaks) {
+      for (int p : tree.stores[b].breaks) code_breaks.push_back(p);
+      continue;
+    }
     int i = from;
     while (i < to) {
       if (!lower(code[i])) { i++; continue; }  // 撇号等分隔符本身就把音节隔开了

@@ -4,8 +4,6 @@ local undo = require("nova_undo")
 local dicts = require("nova_dicts")
 local phrases_ok, phrases = pcall(require, "nova_phrases")
 if not phrases_ok then phrases = nil end
-local qp_ok, quanpin = pcall(require, "nova_quanpin")
-if not qp_ok then quanpin = nil end
 local M = {}
 local SEP = string.char(31)
 local FILE = "nova_phonoshape_choices.tsv"
@@ -110,31 +108,304 @@ local function save(ctx,selected)
     ctx:set_property("nova_ps_pins",table.concat(lines,"\n"))
 end
 
-local function tree(raw,p,paths,focus)
-    local lines={}
-    for i,b in ipairs(p.blocks) do
-        local e=b.edge
-        local selected=i==focus
-        local overview=focus==0 and i==1 and #paths>1
-        local flag=(e.pin and "1" or "0")..(selected and "f" or overview and "o" or "").."a0"
-        local row={flag,e.from,e.to,raw:sub(e.from+1,e.to),b.text..SEP}
-        if selected then
-            for j,word in ipairs(e.chars) do
-                if j>8 then break end
-                row[#row+1]=table.concat({word[1],"",e.to,e.from},SEP)
-            end
-        elseif overview then
-            for _,other in ipairs(paths) do
-                if other~=p then row[#row+1]=table.concat({other.text,"",#raw,0},SEP) end
+local COLUMN_ALTS = 4
+
+local function tree(ctx,layout,raw,p,paths,focus)
+    local words = decode.segment_words(p, raw)
+    local n_words = #words
+    local overview_mode = ctx and (ctx:get_property("nova_overview_mode") or "") or ""
+    local overview_allowed = overview_mode ~= "off" and overview_mode ~= "focus_only"
+    -- 收集各词块来自竞争整句（前 8 条，忽略第 9 条手选续写噪声）的局部替换词，并区分真词与低分噪声。
+    local rivals, real_rivals = {}, {}
+    local cross_len = {}
+    local n_chars = #p.blocks
+    local has_sep = raw:find("'", 1, true) ~= nil
+    local own_freqs = {}
+    for k, w in ipairs(words) do
+        own_freqs[k] = decode.word_freq(w.z, w.text)
+    end
+    local max_scan = math.min(8, #paths)
+    for idx = 1, max_scan do
+        local other = paths[idx]
+        if other ~= p then
+            local gap = (p.score or 0) - (other.score or 0)
+            if #other.blocks ~= n_chars or other.tail ~= p.tail then
+                -- 仅对单块短词保留有竞争力的异长候选，过滤极低分保底路径。
+                if n_words == 1 and gap <= 6.0 then
+                    cross_len[#cross_len + 1] = other
+                elseif n_words >= 2 and other.tail == p.tail and gap <= 3.5 then
+                    -- 多词长句中的高分异长读法（如某 4 键词块解成 1 字双辅）：按字节区间挂到对应词块，绝不污染成整句列表。
+                    for k, w in ipairs(words) do
+                        local a, b
+                        for j, ob in ipairs(other.blocks) do
+                            if ob.edge.from == w.from then a = j end
+                            if ob.edge.to == w.to then b = j; break end
+                        end
+                        if a and b and a <= b then
+                            local parts = {}
+                            for j = a, b do parts[#parts + 1] = other.blocks[j].text end
+                            local sub = table.concat(parts)
+                            if sub ~= w.text then
+                                local list = rivals[k] or {}
+                                rivals[k] = list
+                                local dup = false
+                                for _, x in ipairs(list) do if x == sub then dup = true; break end end
+                                if not dup then
+                                    list[#list + 1] = sub
+                                    local rlist = real_rivals[k] or {}
+                                    real_rivals[k] = rlist
+                                    rlist[#rlist + 1] = sub
+                                end
+                            end
+                        end
+                    end
+                end
+            else
+                for k, w in ipairs(words) do
+                    if other.blocks[w.first].edge.from == w.from and other.blocks[w.last].edge.to == w.to then
+                        local parts = {}
+                        for j = w.first, w.last do parts[#parts + 1] = other.blocks[j].text end
+                        local sub = table.concat(parts)
+                        if sub ~= w.text then
+                            local list = rivals[k] or {}
+                            rivals[k] = list
+                            local dup = false
+                            for _, x in ipairs(list) do if x == sub then dup = true; break end end
+                            if not dup then
+                                list[#list + 1] = sub
+                                local sub_freq = decode.word_freq(w.z, sub)
+                                local own_f = own_freqs[k]
+                                local is_multi = w.last > w.first
+                                local competitive
+                                if is_multi then
+                                    if own_f > 0 then
+                                        competitive = sub_freq > 0 and (sub_freq >= own_f * 0.08 or gap < 0 or (gap <= 1.2 and sub_freq >= own_f * 0.01))
+                                    else
+                                        competitive = sub_freq > 0 or gap <= 2.0
+                                    end
+                                else
+                                    competitive = sub_freq >= math.max(500, own_f * 0.25) and gap <= 2.0
+                                end
+                                if competitive then
+                                    local rlist = real_rivals[k] or {}
+                                    real_rivals[k] = rlist
+                                    rlist[#rlist + 1] = sub
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
-        lines[#lines+1]=table.concat(row,"\t")
     end
-    if p.tail~="" then
-        local flags=#p.tail==1 and "0a0" or "0ta0"
-        lines[#lines+1]=table.concat({flags,#raw-#p.tail,#raw,p.tail,p.tail..SEP},"\t")
+
+    -- 仅对多词长句中存在真实竞争词的未固定块标橙（u）；单块短词（如 你/你好/我更/其中）保持平静蓝块。
+    local last_pinned = 0
+    local aux_idx = 0
+    for k, w in ipairs(words) do
+        if w.pinned then last_pinned = k end
+        if n_words >= 2 and not w.pinned and real_rivals[k] and #real_rivals[k] > 0 then
+            w.uncertain = true
+        end
+        if w.force_aux then
+            local cands = decode.word_alts(layout, p.blocks, w.first, w.last, w.text, 2)
+            if #cands > 0 then aux_idx = k end
+        end
     end
-    return table.concat(lines,"\n")
+
+    local whole_overview = n_chars == 1 or n_words == 1 or (n_chars == 2 and has_sep)
+    -- 预计算总览列的实际条目，无实质备选时不标 o，避免空挂或堆满低频散字。
+    local overview_idx, overview_alts = 0, nil
+    if focus == 0 then
+        if aux_idx > 0 and #cross_len == 0 then
+            local w = words[aux_idx]
+            local seen = { [w.text] = true }
+            local alts = {}
+            if n_chars <= 2 then
+                seen[p.text] = true
+                for idx = 1, max_scan do
+                    local other = paths[idx]
+                    if other ~= p and #other.blocks == n_chars and not seen[other.text] then
+                        seen[other.text] = true
+                        alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
+                    end
+                end
+            else
+                for _, sub in ipairs(rivals[aux_idx] or {}) do
+                    if not seen[sub] and #alts < 7 then
+                        seen[sub] = true
+                        alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
+                    end
+                end
+                if #alts < 7 then
+                    for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, 7 - #alts)) do
+                        alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
+                    end
+                end
+            end
+            if #alts > 0 then overview_idx, overview_alts = aux_idx, alts end
+        elseif overview_allowed then
+            if whole_overview then
+                local seen = { [p.text] = true }
+                local alts = {}
+                if n_chars == 1 then
+                    -- 纯单音节（#raw <= 2）保留最多 7 个同音字（满足数字键 1–7 直选）；
+                    -- 已进入第 3/4 键或待定尾字母时最多 COLUMN_ALTS 条，并过滤低频生僻扩展区鬼字与带尾字母的半截项。
+                    local lim = (#raw <= 2 and p.tail == "") and 7 or COLUMN_ALTS
+                    for idx = 1, max_scan do
+                        local other = paths[idx]
+                        if other ~= p and not seen[other.text] and #alts < lim then
+                            local keep = true
+                            if p.tail ~= "" then
+                                -- 正在敲下一音节声母（如 wog / wom / nih）：绝不挂带尾字母的项（我g），
+                                -- 且仅保留真正高频的常用单字（如 uiy -> 式/诗/试/识），屏蔽 㦱/𢦴/𣂽 等生僻字。
+                                if other.tail ~= "" then
+                                    keep = false
+                                elseif #other.blocks == 1 then
+                                    local f = decode.word_freq(other.blocks[1].edge.z, other.blocks[1].text)
+                                    keep = f >= 500
+                                end
+                            elseif #raw > 2 and #other.blocks == 1 then
+                                local gap = (p.score or 0) - (other.score or 0)
+                                local f = decode.word_freq(other.blocks[1].edge.z, other.blocks[1].text)
+                                keep = f >= 500 or (f >= 50 and gap <= 4.0)
+                            end
+                            if keep then
+                                seen[other.text] = true
+                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
+                            end
+                        end
+                    end
+                elseif #cross_len > 0 then
+                    -- 单块短词异长竞争（如小写混输中 使用 vs 诗）：优先列有竞争力的异长候选，再用真词补齐至多 COLUMN_ALTS 条。
+                    local w = words[1]
+                    for _, other in ipairs(cross_len) do
+                        if not seen[other.text] and #alts < COLUMN_ALTS then
+                            seen[other.text] = true
+                            alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
+                        end
+                    end
+                    for idx = 1, max_scan do
+                        local other = paths[idx]
+                        if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
+                            local gap = (p.score or 0) - (other.score or 0)
+                            if decode.word_freq(w.z, other.text) > 0 or gap <= 1.5 then
+                                seen[other.text] = true
+                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
+                            end
+                        end
+                    end
+                    if #alts < COLUMN_ALTS then
+                        for _, sub in ipairs(decode.word_alts(layout, p.blocks, 1, n_chars, seen, COLUMN_ALTS - #alts)) do
+                            alts[#alts + 1] = { text = sub, from = 0, to = #raw }
+                        end
+                    end
+                elseif n_words == 1 then
+                    -- 单块多字词（如 你好/其中/我更）：只列真词或极接近的同音词，最多 COLUMN_ALTS 条；无真词则零弹窗。
+                    local w = words[1]
+                    for idx = 1, max_scan do
+                        local other = paths[idx]
+                        if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
+                            local gap = (p.score or 0) - (other.score or 0)
+                            if decode.word_freq(w.z, other.text) > 0 or gap <= 1.5 then
+                                seen[other.text] = true
+                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
+                            end
+                        end
+                    end
+                    if #alts < COLUMN_ALTS then
+                        for _, sub in ipairs(decode.word_alts(layout, p.blocks, 1, n_chars, seen, COLUMN_ALTS - #alts)) do
+                            alts[#alts + 1] = { text = sub, from = 0, to = #raw }
+                        end
+                    end
+                else
+                    -- 带显式隔音符的 2 字输入（如 ye'ui）：仅列相近 2 字备选，不跨越分隔符，最多 COLUMN_ALTS 条。
+                    for idx = 1, max_scan do
+                        local other = paths[idx]
+                        if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
+                            local gap = (p.score or 0) - (other.score or 0)
+                            if gap <= 2.5 then
+                                seen[other.text] = true
+                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
+                            end
+                        end
+                    end
+                end
+                if #alts > 0 then overview_idx, overview_alts = 1, alts end
+            else
+                -- 多词长句：从最后一个已选词块右边起，挑最左 1 个真实分歧的橙块挂局部词备选（先竞争词，再词典同音词，最多 COLUMN_ALTS 条）。
+                for k = last_pinned + 1, n_words do
+                    if words[k].uncertain and real_rivals[k] and #real_rivals[k] > 0 then
+                        local w = words[k]
+                        local seen = { [w.text] = true }
+                        local alts = {}
+                        for _, sub in ipairs(real_rivals[k]) do
+                            if not seen[sub] and #alts < COLUMN_ALTS then
+                                seen[sub] = true
+                                alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
+                            end
+                        end
+                        if #alts < COLUMN_ALTS then
+                            for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, COLUMN_ALTS - #alts)) do
+                                alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
+                            end
+                        end
+                        if #alts > 0 then overview_idx, overview_alts = k, alts; break end
+                    end
+                end
+            end
+        end
+    end
+
+    local lines = {}
+    for k, w in ipairs(words) do
+        local selected = k == focus
+        local is_aux_show = focus == 0 and aux_idx == k and overview_idx == k
+        local overview = focus == 0 and overview_idx == k
+        local flag = (w.pinned and "1" or "0")
+            .. (selected and "f" or overview and "o" or "")
+            .. (is_aux_show and "x" or "")
+            .. ((w.uncertain and not selected and not is_aux_show) and "u" or "")
+            .. "a0"
+        -- 第 4 列用空格标出块内真实音节边界（供 nova-ui 正确切分变长小写辅码/全拼字母行，避免 wopheni 错切为 wo ph en i）。
+        local code_parts = {}
+        for j = w.first, w.last do
+            local e = p.blocks[j].edge
+            code_parts[#code_parts + 1] = raw:sub(e.from + 1, e.to)
+        end
+        local code_col = #code_parts > 1 and table.concat(code_parts, " ")
+            or (#code_parts[1] ~= 2 and (code_parts[1] .. " ") or code_parts[1])
+        local row = { flag, w.from, w.to, code_col, w.text .. SEP }
+        if selected then
+            -- 焦点词块：先列真词/竞争词，再用词典同音词补齐（最多 8 条）。
+            local seen = { [w.text] = true }
+            local alts = {}
+            for _, sub in ipairs(real_rivals[k] or {}) do
+                if not seen[sub] and #alts < 8 then seen[sub] = true; alts[#alts + 1] = sub end
+            end
+            for _, sub in ipairs(rivals[k] or {}) do
+                if not seen[sub] and #alts < 8 then seen[sub] = true; alts[#alts + 1] = sub end
+            end
+            if #alts < 8 then
+                for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, 8 - #alts)) do
+                    alts[#alts + 1] = sub
+                end
+            end
+            for _, sub in ipairs(alts) do
+                row[#row + 1] = table.concat({ sub, "", w.to, w.from }, SEP)
+            end
+        elseif overview and overview_alts then
+            for _, item in ipairs(overview_alts) do
+                row[#row + 1] = table.concat({ item.text, "", item.to, item.from }, SEP)
+            end
+        end
+        lines[#lines + 1] = table.concat(row, "\t")
+    end
+    if p.tail ~= "" and (#words == 0 or #p.tail > 1) then
+        local flags = #p.tail == 1 and "0a0" or "0ta0"
+        lines[#lines + 1] = table.concat({ flags, #raw - #p.tail, #raw, p.tail, p.tail .. SEP }, "\t")
+    end
+    return table.concat(lines, "\n")
 end
 
 -- Slash positions are one-based, edge starts zero-based. These are session
@@ -300,6 +571,67 @@ local function continuation(ctx,raw,paths,frame)
               token={text=text,z=decode.readings(base),raw=raw}}
 end
 
+local QP_INITIAL_KEY = {
+    b="b", p="p", m="m", f="f", d="d", t="t", n="n", l="l",
+    g="g", k="k", h="h", j="j", q="q", x="x", r="r", z="z",
+    c="c", s="s", y="y", w="w", zh="v", ch="i", sh="u",
+}
+
+-- 全拼简拼确定性切分（精确全拼音节优先，不让纠错表吞并后继声母；单独尾声母留给半截音节）。
+local function qp_jianpin_units(qp_code_map, raw)
+    local n = #raw
+    local dp = { [0] = { cost = 0, abbr = 0, count = 0 } }
+    for i = 0, n - 1 do
+        local cur = dp[i]
+        if cur then
+            if raw:sub(i + 1, i + 1) == "'" then
+                local nxt = dp[i + 1]
+                if not nxt or cur.cost < nxt.cost then
+                    dp[i + 1] = { cost = cur.cost, abbr = cur.abbr, count = cur.count, prev = i, skip = true }
+                end
+            else
+                local max_l = math.min(6, n - i)
+                for len = 1, max_l do
+                    local chunk = raw:sub(i + 1, i + len)
+                    if chunk:find("'", 1, true) then break end
+                    local z = qp_code_map[chunk]
+                    local cand_cost, cand_abbr, cand_code
+                    if z then
+                        cand_cost, cand_abbr, cand_code = cur.cost - 0.01 * len, cur.abbr, z
+                    elseif len <= 2 and QP_INITIAL_KEY[chunk] then
+                        cand_cost, cand_abbr, cand_code = cur.cost + 1.0 - 0.01 * len, cur.abbr + 1, QP_INITIAL_KEY[chunk] .. "V"
+                    end
+                    if cand_code then
+                        local j = i + len
+                        local nxt = dp[j]
+                        if not nxt or cand_cost < nxt.cost - 1e-9 then
+                            dp[j] = {
+                                cost = cand_cost, abbr = cand_abbr, count = cur.count + 1,
+                                prev = i, from = i, to = j, z = cand_code, is_abbr = (z == nil),
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local tail = dp[n]
+    if not tail or tail.abbr == 0 or tail.count < 2 then return nil end
+    -- 仅末尾有一个未打完声母且前面全是完整音节（如 nihaosh / zhongg）时不当简拼，留给半截音节保前缀。
+    if tail.abbr == 1 and tail.is_abbr then return nil end
+    local rev = {}
+    local idx = n
+    while idx > 0 do
+        local node = dp[idx]
+        if not node then return nil end
+        if not node.skip then rev[#rev + 1] = { from = node.from, to = node.to, z = node.z } end
+        idx = node.prev
+    end
+    local out = {}
+    for i = #rev, 1, -1 do out[#out + 1] = rev[i] end
+    return out
+end
+
 -- 只读查 script_translator 的简拼词表（nova_wx_jp）：
 -- 1) 全拼含声母简拼（无法切为完整全拼时，如 wm/zgr/zhonggr）；
 -- 2) 双拼「大写或其它」模式、非完整双拼时的声母简拼备选（完整双拼零打扰）。
@@ -309,22 +641,11 @@ local function query_jianpin(env, ctx, layout, raw, paths, covered)
     end
     local jp_code, unit_ranges
     if layout.is_quanpin then
-        if covered == #raw or not quanpin or not quanpin._tokenize then return paths, covered, false end
-        local fz = layout.fuzzy and next(layout.fuzzy) and layout.fuzzy or nil
-        local ok, units = pcall(quanpin._tokenize, raw, "", false, "quanpin", fz)
-        if not ok or type(units) ~= "table" or #units == 0 then return paths, covered, false end
-        local parts, has_abbr, pos = {}, false, 0
-        unit_ranges = {}
-        for _, u in ipairs(units) do
-            if u.kind == "g" then return paths, covered, false end
-            if u.kind == "j" then has_abbr = true end
-            if u.code and u.code ~= "" then
-                parts[#parts + 1] = u.code
-                unit_ranges[#unit_ranges + 1] = { from = pos, to = pos + #u.raw, z = u.code }
-            end
-            pos = pos + #u.raw
-        end
-        if not has_abbr or #parts == 0 then return paths, covered, false end
+        if covered == #raw or not layout.qp or not layout.qp.code then return paths, covered, false end
+        unit_ranges = qp_jianpin_units(layout.qp.code, raw)
+        if not unit_ranges or #unit_ranges == 0 then return paths, covered, false end
+        local parts = {}
+        for _, r in ipairs(unit_ranges) do parts[#parts + 1] = r.z end
         jp_code = table.concat(parts)
     else
         if not raw:match("^[a-z]+$") or #raw < 2 or #raw > 8 then return paths, covered, false end
@@ -518,7 +839,8 @@ local function compose(raw,env)
         for j,p in ipairs(paths) do
             if p.text==current then paths[1],paths[j]=p,paths[1];break end
         end
-        if not paths[1].blocks[focus] then focus=0 end
+        local w_cnt=#decode.segment_words(paths[1], raw)
+        if focus>w_cnt then focus=0 end
     end
     local rank=held~=true and focus==0 and covered==#raw and not jp_only
     env.ps_last.ranked=rank and mask=="" and not cross_hit and ctx:get_property("nova_ps_pins")==""
@@ -532,7 +854,7 @@ local function compose(raw,env)
     local texts={}
     for i,p in ipairs(paths) do
         texts[i]=p.text
-        local snapshot=tree(raw,p,paths,focus)
+        local snapshot=tree(ctx,layout,raw,p,paths,focus)
         ctx:set_property("nova_ps_tree_"..i,snapshot)
         ctx:set_property("nova_ps_text_"..i,p.text)
         ctx:set_property("nova_ps_readings_"..i,rank and i<=8 and not p.cross_suffix and decode.readings(p) or "")
@@ -586,11 +908,50 @@ local function displayed(ctx)
         local flag,a,b,code,body=line:match("^([^\t]+)\t(%d+)\t(%d+)\t([^\t]+)\t(.+)$")
         if flag and not flag:find("t") and #code>=2 then
             local choices={}
-            for text in body:gmatch("\t([^\31]+)\31") do choices[#choices+1]=text end
-            list[#list+1]={from=tonumber(a),to=tonumber(b),choices=choices}
+            for entry in body:gmatch("\t([^\t]+)") do
+                local text,_,cto,cfrom=entry:match("^([^\31]+)\31([^\31]*)\31(%d+)\31(%d+)$")
+                if text then
+                    choices[#choices+1]={text=text,from=tonumber(cfrom),to=tonumber(cto)}
+                else
+                    local t=entry:match("^([^\31]+)\31")
+                    if t then choices[#choices+1]={text=t,from=tonumber(a),to=tonumber(b)} end
+                end
+            end
+            list[#list+1]={flag=flag,from=tonumber(a),to=tonumber(b),choices=choices}
         end
     end
     return list
+end
+
+-- 将选中的词块文本拆成逐字 pin 写入 nova_ps_pins，兼容单字与多字词块锁定。
+local function apply_word_pin(ctx,layout,raw,from,to,word_text)
+    local p=pins(ctx)
+    -- 清掉与当前词块重叠的旧 pin。
+    for a,v in pairs(p) do
+        if a<to and v.to>from then p[a]=nil end
+    end
+    local chars={}
+    for _,cp in utf8.codes(word_text) do chars[#chars+1]=utf8.char(cp) end
+    if #chars==1 then
+        p[from]={to=to,text=chars[1]}
+    elseif layout then
+        local span_raw=raw:sub(from+1,to)
+        local sub_locks={}
+        for pos,start in pairs(locks(ctx)) do
+            if pos>from and pos<=to and start>=from then sub_locks[pos-from]=start-from end
+        end
+        local span_paths,cov=decode.decode(layout,span_raw,{},function() return 0 end,{},sub_locks)
+        local best=cov==#span_raw and span_paths[1]
+        if best and #best.blocks==#chars then
+            for i,b in ipairs(best.blocks) do
+                p[from+b.edge.from]={to=from+b.edge.to,text=chars[i]}
+            end
+        else
+            -- 兜底：无法重切时整段固定（极罕见边界）。
+            p[from]={to=to,text=word_text}
+        end
+    end
+    save(ctx,p)
 end
 
 local function pick(ctx,n)
@@ -651,16 +1012,29 @@ function M.keys(key,ctx)
         local first=ctx:get_property("nova_alt_label_start")=="2" and 50 or 49
         if k<first then ctx:commit();return 1 end
         local n=k-first+1
+        local blocks=displayed(ctx)
         if focus>0 then
-            local b=displayed(ctx)[focus]
-            if b and b.choices[n] then
-                local p=pins(ctx)
-                p[b.from]={to=b.to,text=b.choices[n]}
-                save(ctx,p)
+            local b=blocks[focus]
+            local ch=b and b.choices[n]
+            if ch then
+                apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text)
                 ctx:set_property("nova_ps_focus","")
                 ctx:refresh_non_confirmed_composition()
             end
-        else pick(ctx,n) end
+        else
+            -- 优先检查总览列（o）：若是长句局部词块备选，直接锁定该词块并刷新；若覆盖整串则整句选词上屏。
+            local ov
+            for _,b in ipairs(blocks) do
+                if b.flag:find("o") then ov=b;break end
+            end
+            local ch=ov and ov.choices[n]
+            if ch and (ch.from>0 or ch.to<#raw) then
+                apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text)
+                ctx:refresh_non_confirmed_composition()
+            else
+                pick(ctx,n)
+            end
+        end
         return 1
     end
     if k==0xff1b then
@@ -693,9 +1067,13 @@ function M.keys(key,ctx)
             local prefix=raw:sub(1,cursor).."/"
             local current=locks(ctx)
             local starts={}
-            for _,b in ipairs(displayed(ctx)) do
-                if b.to==cursor and b.to-b.from>=3 then current[cursor+1]=b.from end
-                if b.to<=cursor then starts[b.to]=true end
+            -- 后置 / 锁区间使用单音节真实边界（而非合并后的多字词块边界），避免把多字词误当单字双辅。
+            local pre_paths,pre_cov=decode.decode(layout,raw:sub(1,cursor),pins(ctx),function() return 0 end,{},current)
+            local char_blocks=pre_cov==cursor and pre_paths[1] and pre_paths[1].blocks or {}
+            for _,b in ipairs(char_blocks) do
+                local e=b.edge
+                if e.to==cursor and e.to-e.from>=3 then current[cursor+1]=e.from end
+                if e.to<=cursor then starts[e.to]=true end
             end
             -- When the displayed tail is pure, prefer a legal interpretation
             -- starting on an existing visible boundary. Double shape wins ties.
