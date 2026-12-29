@@ -5,6 +5,7 @@ local learned = require("nova_learned")
 local dicts = require("nova_dicts")
 local index, lex, pages, order, tables = nil, nil, {}, {}, {}
 local names, name_prefix, syllables = {}, {}, {}
+local plugin_gen_seen = nil
 local function init()
     if index then return true end
     local dir = rime_api.get_shared_data_dir()
@@ -91,37 +92,135 @@ local function lookup(code)
     return hits, bucket and bucket.prefix[code]
 end
 
-local schemes = {zrm=true, flypy=true, mspy=true, sogou=true}
-local shapes = {zrm=true, flypy=true, moqi=true}
+local function norm_dir(dir)
+    if not dir or dir == "" then return nil end
+    return dir:match("[/\\]$") and dir or (dir .. "/")
+end
+
+local function safe_id(id)
+    return type(id) == "string" and id:match("^[a-z0-9][a-z0-9_-]*$") ~= nil
+end
+
+local function plugin_dirs(ctx, id, explicit_dir)
+    local out = {}
+    local d = norm_dir(explicit_dir)
+    if d then out[#out+1] = d end
+    if safe_id(id) then
+        local udir = norm_dir(rime_api.get_user_data_dir and rime_api.get_user_data_dir())
+        if udir then out[#out+1] = udir .. "plugins/" .. id .. "/" end
+        local sdir = norm_dir(rime_api.get_shared_data_dir and rime_api.get_shared_data_dir())
+        if sdir then out[#out+1] = sdir .. "plugins/" .. id .. "/" end
+    end
+    return out
+end
+
+local function read_aux_table(ctx, aux_id, explicit_dir)
+    local dir_key = (explicit_dir or "") .. "|" .. aux_id
+    if tables[dir_key] ~= nil then return tables[dir_key] or nil end
+    local candidates = { aux_id }
+    if not aux_id:match("^aux%-") then candidates[#candidates+1] = "aux-" .. aux_id end
+    for _, cid in ipairs(candidates) do
+        for _, base in ipairs(plugin_dirs(ctx, cid, explicit_dir)) do
+            local f = io.open(base .. "codes.tsv", "r")
+            if f then
+                local t, first = {}, {}
+                for line in f:lines() do
+                    local c, codes = line:match("^([^\t]+)\t([a-z,]+)")
+                    if c then
+                        t[c] = "," .. codes
+                        first[c] = codes:match("^([a-z]+)")
+                    end
+                end
+                f:close()
+                tables[dir_key] = { map = t, first = first, id = cid }
+                return tables[dir_key]
+            end
+        end
+    end
+    tables[dir_key] = false
+    return nil
+end
+
+local function read_sp_table(ctx, sp_id, explicit_dir)
+    local dir_key = (explicit_dir or "") .. "|" .. sp_id
+    if keymaps[dir_key] ~= nil then return keymaps[dir_key] or nil end
+    for _, base in ipairs(plugin_dirs(ctx, sp_id, explicit_dir)) do
+        local f = io.open(base .. "keys.tsv", "r")
+        if f then
+            local map, has_semi = {}, false
+            for line in f:lines() do
+                local pair, py = line:match("^([a-z;][a-z;])\t([a-z]+)")
+                if pair then
+                    map[pair] = py
+                    if pair:find(";", 1, true) then has_semi = true end
+                end
+            end
+            f:close()
+            if not has_semi then
+                local mf = io.open(base .. "manifest.yaml", "r")
+                if mf then
+                    local body = mf:read("a") or ""
+                    mf:close()
+                    if body:match("\nsemicolon:%s*true") or body:match("^semicolon:%s*true") then
+                        has_semi = true
+                    end
+                end
+            end
+            keymaps[dir_key] = { map = map, has_semi = has_semi }
+            return keymaps[dir_key]
+        end
+    end
+    keymaps[dir_key] = false
+    return nil
+end
+
+local VALID_LEADS = { [""]=true, [";"]=true, ["["]=true, ["/"]=true }
+
 function M.layout(ctx)
     local sp, aux = ctx:get_property("nova_ps_sp"), ctx:get_property("nova_ps_aux")
-    if not schemes[sp] or not shapes[aux] or not init() then return end
-    local root = rime_api.get_shared_data_dir() .. "/plugins/"
-    if not tables[aux] then
-        local f = io.open(root .. "aux-" .. aux .. "/codes.tsv", "r")
-        if not f then return end
-        local t = {}
-        for line in f:lines() do
-            local c, codes = line:match("^([^\t]+)\t([a-z,]+)")
-            if c then t[c] = "," .. codes end
-        end
-        f:close()
-        tables[aux] = t
+    if not safe_id(sp) or not safe_id(aux) or not init() then return end
+    local gen = ctx:get_property("nova_plugins_gen") or ""
+    if plugin_gen_seen ~= gen then
+        tables, keymaps = {}, {}
+        plugin_gen_seen = gen
     end
-    -- 只读随包键表，不能覆盖普通双拼会话已解析的同名插件或回退到用户目录。
-    if not keymaps[sp] then
-        local f=io.open(root..sp.."/keys.tsv","r")
-        if not f then return end
-        local map={}
-        for line in f:lines() do
-            local pair,py=line:match("^([a-z;][a-z;])\t([a-z]+)")
-            if pair then map[pair]=py end
-        end
-        f:close()
-        keymaps[sp]=map
+    local sp_entry = read_sp_table(ctx, sp, ctx:get_property("nova_ps_sp_dir"))
+    local aux_entry = read_aux_table(ctx, aux, ctx:get_property("nova_ps_aux_dir"))
+    if not sp_entry or not aux_entry then return end
+    local aux_id = aux_entry.id or (aux:match("^aux%-") and aux or ("aux-" .. aux))
+    local aux_short = aux_id:match("^aux%-(.+)$") or aux_id
+    -- 未下发 nova_ps_aux_mode 时保持向后兼容（旧测试与脚本默认 lower）。
+    local raw_mode = ctx:get_property("nova_ps_aux_mode") or ""
+    local mode = raw_mode == "explicit" and "explicit" or "lower"
+    local raw_lead = ctx:get_property("nova_ps_lead") or ""
+    local lead = (mode == "explicit" and VALID_LEADS[raw_lead]) and raw_lead or ""
+    if lead == ";" and sp_entry.has_semi then lead = "" end
+    local postfix_slash = not (mode == "explicit" and lead == "/")
+    return {name=sp .. ":" .. aux_short, sp_id=sp, aux_id=aux_id,
+            sp=sp_entry.map, has_semi=sp_entry.has_semi,
+            aux=aux_entry.map, aux_first=aux_entry.first,
+            codes=syllables, mode=mode, lead=lead, postfix_slash=postfix_slash}
+end
+
+-- 供候选注释插件按当前智能音形码表实时查单字辅助码。
+function M.aux_code(ctx, ch)
+    local layout = M.layout(ctx)
+    return layout and layout.aux_first and layout.aux_first[ch] or nil
+end
+
+-- 供中英混输按当前智能音形双拼表校验两两对齐串并转为标准自然码。
+function M.sp_pair_to_zrm(ctx, raw)
+    if not raw or raw == "" or #raw % 2 ~= 0 then return nil end
+    local layout = M.layout(ctx)
+    if not layout then return nil end
+    local out = {}
+    for i = 1, #raw, 2 do
+        local py = layout.sp[raw:sub(i, i + 1)]
+        local z = py and layout.codes[py]
+        if not z then return nil end
+        out[#out+1] = z
     end
-    return {name=sp .. ":" .. aux, sp=keymaps[sp], aux=tables[aux],
-            codes=syllables}
+    return table.concat(out)
 end
 
 local function matches(layout, edge, ch)
@@ -129,7 +228,7 @@ local function matches(layout, edge, ch)
         (edge.aux == "" or (layout.aux[ch] or ""):find("," .. edge.aux, 1, true))
 end
 
--- 边使用 0 基、左闭右开的原始按键坐标。/ 归前一条带辅助码的边，' 不得跨越。
+-- 边使用 0 基、左闭右开的原始按键坐标。/ 归前一条带辅助码的边（前置 / 引导时除外），' 不得跨越。
 local function edges(layout, raw, pos, pins)
     local pair = raw:sub(pos+1,pos+2)
     local z = layout.codes[layout.sp[pair]]
@@ -138,23 +237,31 @@ local function edges(layout, raw, pos, pins)
     local list = lookup(z)
     if not list then return out end
     local rest = raw:sub(pos+3)
-    local tick = rest:sub(1,1) == "`"
+    local lead = layout.lead or ""
+    local explicit_only = layout.mode == "explicit"
+    local postfix_slash = layout.postfix_slash ~= false
+    local first_ch = rest:sub(1,1)
+    local tick = first_ch == "`" or (lead ~= "" and first_ch == lead)
     if tick then rest = rest:sub(2) end
-    local upper = rest:match("^%u") ~= nil
+    local upper = not tick and rest:match("^%u") ~= nil
     local explicit = upper or tick
     local max = #(rest:match(upper and "^%u%u?" or "^%l%l?") or "")
-    for n = explicit and max or 0, max do
+    local lo = upper and max or (tick and 1 or 0)
+    for n = lo, max do
         local aux = rest:sub(1,n):lower()
         local at = pos+2+n+(tick and 1 or 0)
         local mark = raw:sub(at+1,at+1)
-        local stop = at + ((mark=="'" or mark=="/") and 1 or 0)
-        local valid = (mark ~= "/" or n > 0) and not (tick and n == 0)
+        local is_postfix_slash = postfix_slash and mark == "/"
+        local stop = at + ((mark=="'" or is_postfix_slash) and 1 or 0)
+        local valid = (not is_postfix_slash or n > 0) and not (tick and n == 0)
+        -- 「大写或其它」模式下，关闭无引导小写自动猜辅码（保留后置 / 强制补码）。
+        if explicit_only and not explicit and n > 0 and not is_postfix_slash then valid = false end
         for p, pin in pairs(pins) do
             if pos < pin.to and stop > p and (p ~= pos or stop ~= pin.to) then valid=false end
         end
         if valid then
-            local e = {from=pos,to=stop,z=z,aux=aux,force=explicit or mark=="/",
-                       slash=mark=="/",pin=pins[pos] and pins[pos].text, chars={}}
+            local e = {from=pos,to=stop,z=z,aux=aux,force=explicit or is_postfix_slash,
+                       slash=is_postfix_slash,pin=pins[pos] and pins[pos].text, chars={}}
             for _, word in ipairs(list) do
                 if matches(layout,e,word[1]) then
                     e.chars[#e.chars+1] = word
@@ -322,24 +429,26 @@ function M.decode(layout,raw,pins,preference,cache,locks)
     -- A slash remembers an interval, never its character. If an edit has
     -- invalidated that interval, prefer the longest remaining legal suffix.
     local chosen={}
-    for i=1,#raw do
-        if raw:sub(i,i)=="/" then
-            local best
-            local preferred=locks and locks[i]
-            for p=math.max(0,i-6),i-1 do
-                for _,e in ipairs(graph[p] or {}) do
-                    if e.to==i and e.slash and (not best or p==preferred or
-                        (best.from~=preferred and #e.aux>#best.aux)) then best=e end
-                end
-            end
-            if best then
-                chosen[i]=best.from
+    if layout.postfix_slash ~= false then
+        for i=1,#raw do
+            if raw:sub(i,i)=="/" then
+                local best
+                local preferred=locks and locks[i]
                 for p=math.max(0,i-6),i-1 do
-                    local keep={}
                     for _,e in ipairs(graph[p] or {}) do
-                        if e.to~=i or e==best then keep[#keep+1]=e end
+                        if e.to==i and e.slash and (not best or p==preferred or
+                            (best.from~=preferred and #e.aux>#best.aux)) then best=e end
                     end
-                    if graph[p] then graph[p]=keep end
+                end
+                if best then
+                    chosen[i]=best.from
+                    for p=math.max(0,i-6),i-1 do
+                        local keep={}
+                        for _,e in ipairs(graph[p] or {}) do
+                            if e.to~=i or e==best then keep[#keep+1]=e end
+                        end
+                        if graph[p] then graph[p]=keep end
+                    end
                 end
             end
         end
@@ -354,7 +463,7 @@ function M.decode(layout,raw,pins,preference,cache,locks)
     -- Lowercase appends create edges ending at the new boundary, but
     -- never consume the preceding edge. Explicit markers can change it.
     if common==#old and #raw==common+1 and raw:match("[a-z;]$")
-        and not raw:find("[^a-z;]") and not learned.has_any() and not dicts.has_any() then
+        and not raw:find("[^a-z;]") and layout.lead~=";" and not learned.has_any() and not dicts.has_any() then
         frozen=common
     end
     local pool=cache.pool or {}

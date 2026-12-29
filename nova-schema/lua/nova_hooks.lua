@@ -1654,6 +1654,7 @@ end
 
 function processor.func(key, env)
     local ctx = env.engine.context
+    if ctx:get_property("nova_layout_type") == "phonoshape" then return 2 end
     M.sync(ctx)
     check_output_owner(ctx)
 
@@ -1717,6 +1718,7 @@ end
 
 function translator.func(input, seg, env)
     local ctx = env.engine.context
+    if ctx:get_property("nova_layout_type") == "phonoshape" then return end
     M.sync(ctx)
     if #plugins == 0 then return end
     local c_proxy = make_ctx_proxy(ctx)
@@ -1790,6 +1792,12 @@ local function annotate(ctx, env)
         if not text then return nil end
         if codes[text] ~= nil then return codes[text] or nil end
         codes[text] = false
+        if ctx:get_property("nova_layout_type") == "phonoshape" then
+            local ok_ps, ps_decode = pcall(require, "nova_ps_decode")
+            local code = ok_ps and ps_decode.aux_code and ps_decode.aux_code(ctx, text) or nil
+            codes[text] = code or false
+            return code
+        end
         local stamp = loaded_stamp .. "\n" .. (ctx:get_property("nova_aux_scheme") or "")
         if not env.annotation_reader or env.annotation_reader.stamp ~= stamp then
             local ok, reverse = pcall(ReverseLookup, "nova_wx")
@@ -1840,11 +1848,14 @@ function filter.func(translation, env)
     local ctx = env.engine.context
     M.sync(ctx)
     check_output_owner(ctx)
+    local ps_mode = ctx:get_property("nova_layout_type") == "phonoshape"
     local has_filter = false
-    for _, p in ipairs(plugins) do
-        if not p.disabled and type(p.hooks.on_filter) == "function" then
-            has_filter = true
-            break
+    if not ps_mode then
+        for _, p in ipairs(plugins) do
+            if not p.disabled and type(p.hooks.on_filter) == "function" then
+                has_filter = true
+                break
+            end
         end
     end
     if not has_filter then

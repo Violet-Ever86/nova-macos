@@ -2,6 +2,8 @@
 local decode = require("nova_ps_decode")
 local undo = require("nova_undo")
 local dicts = require("nova_dicts")
+local phrases_ok, phrases = pcall(require, "nova_phrases")
+if not phrases_ok then phrases = nil end
 local M = {}
 local SEP = string.char(31)
 local FILE = "nova_phonoshape_choices.tsv"
@@ -153,12 +155,24 @@ end
 -- A pending initial is a separate display hypothesis, never a decoded word.
 -- Use the previous *winning* snapshot, not the dictionary leader. It has no
 -- learning proof, cannot feed the beam, and lives for just one extra key.
-local function pending(raw,previous,paths,preference,prior)
-    if not previous or previous.tail~="" or not raw:match("%l$") then return false end
+local function pending(raw,previous,paths,preference,prior,lead)
+    if not previous or previous.tail~="" then return false end
+    local last_ch=raw:sub(-1)
+    local is_lead_tail=last_ch=="`" or (lead and lead~="" and last_ch==lead)
+    if not is_lead_tail and not last_ch:match("%l") then return false end
     local n=#previous.blocks
     local last=previous.blocks[n]
     if not last then return false end
     local best=paths[1]
+    if is_lead_tail then
+        if #best.tail==1 and last.edge.to==#raw-1 then
+            local path={blocks=previous.blocks,text=previous.text,tail=last_ch,score=best.score}
+            table.insert(paths,1,path)
+            paths[9]=nil
+            return true
+        end
+        return false
+    end
     local tail=best.blocks[#best.blocks]
     if tail and tail.edge.to==#raw and tail.edge.force then return false end
     -- A lone initial cannot by itself add a complete syllable. If a
@@ -289,7 +303,8 @@ local function compose(raw,env)
         end
         return 2*math.log(1+exact)+math.min(0.8,0.25*math.log(1+(cuts[prefix] or 0)))+style
     end
-    local stamp=table.concat({layout.name,ctx:get_property("nova_ps_pins"),
+    local stamp=table.concat({layout.name,layout.mode or "",layout.lead or "",
+        ctx:get_property("nova_ps_pins"),ctx:get_property("nova_plugins_gen") or "",
         dicts.generation(),revision},"|")
     local old=ctx:get_property("nova_tree_input")
     if env.ps_stamp~=stamp or old=="" then
@@ -352,7 +367,7 @@ local function compose(raw,env)
     end
     -- Scores before model proposal/term bonuses, both from this graph.
     local preceding=env.ps_cache.beam[#raw-1]
-    local held=pending(raw,previous,paths,preference,preceding and preceding[1])
+    local held=pending(raw,previous,paths,preference,preceding and preceding[1],layout.lead)
     local frame
     if held~=true and covered==#raw then
         frame=decode.expand(ctx,paths,raw,preference,layout,history,env.ps_anchor)
@@ -427,9 +442,16 @@ function M.translate(raw,seg,env)
     end
 end
 
-function M.seg(segmentation)
+function M.seg(segmentation, ctx)
     local raw=segmentation.input
-    if segmentation:get_current_start_position()~=0 or not raw:match("^[a-z][%a;'/`]*$") then return true end
+    if segmentation:get_current_start_position()~=0 or not raw:match("^[a-z][%a;'/`%[]*$") then return true end
+    -- 空输入引导类符号插件（o 引导如 orq/ofh/obq）与置顶自定义短语直接放行给标准通道。
+    if ctx and phrases and raw:match("^[a-z]+$") then
+        if (phrases.is_symbol_code and phrases.is_symbol_code(ctx, raw))
+            or (phrases.has_top_phrase and phrases.has_top_phrase(ctx, raw)) then
+            return true
+        end
+    end
     local s=Segment(0,#raw)
     s.tags=Set{"nova_ps"}
     segmentation:add_segment(s)
@@ -450,24 +472,44 @@ local function displayed(ctx)
 end
 
 local function pick(ctx,n)
-    local winner=tonumber(ctx:get_property("nova_ps_pick"))
-    if not winner then return end
-    local id=n>=winner and n+1 or n
-    if id>tonumber(ctx:get_property("nova_ps_count")) then return end
     local seg=ctx.composition:back()
-    if seg and seg.menu:prepare(n+1)>n then
-        ctx:set_property("nova_ps_manual","1")
-        ctx:set_property("nova_ps_pick",tostring(id))
-        ctx:set_property("nova_tree",ctx:get_property("nova_ps_tree_"..id))
+    if not seg or seg.menu:prepare(n+1)<=n then return end
+    local top=seg.menu:get_candidate_at(0)
+    local cand=seg.menu:get_candidate_at(n)
+    -- 中英混输或短语候选排入列表时，避免用错位索引覆写音形树或误写入中文学习表。
+    if not cand or (cand.type~="nova_ps" and cand.type~="nova_ps_local")
+        or (top and top.type~="nova_ps" and top.type~="nova_ps_local") then
+        ctx:set_property("nova_ps_pick","")
         ctx:select(n)
+        return
     end
+    local total=tonumber(ctx:get_property("nova_ps_count")) or 0
+    local id
+    for i=1,total do
+        if ctx:get_property("nova_ps_text_"..i)==cand.text then id=i;break end
+    end
+    if not id then
+        local winner=tonumber(ctx:get_property("nova_ps_pick"))
+        if not winner then return end
+        id=n>=winner and n+1 or n
+        if id>total then return end
+    end
+    ctx:set_property("nova_ps_manual","1")
+    ctx:set_property("nova_ps_pick",tostring(id))
+    ctx:set_property("nova_tree",ctx:get_property("nova_ps_tree_"..id))
+    ctx:select(n)
 end
 
 function M.keys(key,ctx)
     if key:release() or key:super() or key:alt() or key:ctrl() or ctx:get_option("ascii_mode") then return 2 end
     local k,raw=key.keycode,ctx.input
-    if raw~="" and not raw:match("^[a-z][%a;'/`]*$") then return 2 end
+    if raw~="" and not raw:match("^[a-z][%a;'/`%[]*$") then return 2 end
     if raw=="" and (k<97 or k>122 or key:shift()) then return 2 end
+    local seg=not ctx.composition:empty() and ctx.composition:back() or nil
+    local in_ps_seg=not seg or seg:has_tag("nova_ps")
+    if raw~="" and not in_ps_seg and (k==32 or (k>=49 and k<=57) or k==0xff09 or k==0xfe20 or k==0xff1b) then
+        return 2
+    end
     local focus=tonumber(ctx:get_property("nova_ps_focus")) or 0
     local cursor=math.min(#raw,tonumber(ctx:get_property("nova_cursor")) or #raw)
     if k==0xff09 or k==0xfe20 or k==0xffd1 then
@@ -521,29 +563,40 @@ function M.keys(key,ctx)
         remove=1
     elseif ins=="/" then
         local layout=decode.layout(ctx)
-        local prefix=raw:sub(1,cursor).."/"
         if not layout then return 2 end
-        local current=locks(ctx)
-        local starts={}
-        for _,b in ipairs(displayed(ctx)) do
-            if b.to==cursor and b.to-b.from>=3 then current[cursor+1]=b.from end
-            if b.to<=cursor then starts[b.to]=true end
-        end
-        -- When the displayed tail is pure, prefer a legal interpretation
-        -- starting on an existing visible boundary. Double shape wins ties.
-        if not current[cursor+1] and starts[cursor-3] and not starts[cursor-4] then
-            current[cursor+1]=cursor-3
-        end
-        local _,n,chosen=decode.decode(layout,prefix,pins(ctx),function() return 0 end,{},current)
-        lock=chosen[cursor+1]
-        if n~=#prefix then
-            -- 不让未匹配的 / 被 speller 吞进编码区，交给原标点处理器。
-            ctx:commit()
-            return 2
+        if layout.lead=="/" and layout.mode=="explicit" then
+            -- 前置 / 引导模式：直接收入编码串（停用后置 / 锁区间），要求前面有已输入内容。
+            if cursor==0 then return 2 end
+        else
+            local prefix=raw:sub(1,cursor).."/"
+            local current=locks(ctx)
+            local starts={}
+            for _,b in ipairs(displayed(ctx)) do
+                if b.to==cursor and b.to-b.from>=3 then current[cursor+1]=b.from end
+                if b.to<=cursor then starts[b.to]=true end
+            end
+            -- When the displayed tail is pure, prefer a legal interpretation
+            -- starting on an existing visible boundary. Double shape wins ties.
+            if not current[cursor+1] and starts[cursor-3] and not starts[cursor-4] then
+                current[cursor+1]=cursor-3
+            end
+            local _,n,chosen=decode.decode(layout,prefix,pins(ctx),function() return 0 end,{},current)
+            lock=chosen[cursor+1]
+            if n~=#prefix then
+                -- 不让未匹配的 / 被 speller 吞进编码区，交给原标点处理器。
+                ctx:commit()
+                return 2
+            end
         end
     elseif ins==";" then
         local layout=decode.layout(ctx)
-        if not layout or not layout.sp[raw:sub(cursor,cursor)..";"] then return 2 end
+        if not layout then return 2 end
+        local as_sp = layout.sp[raw:sub(cursor,cursor)..";"] ~= nil
+        local as_lead = layout.mode=="explicit" and layout.lead==";" and not layout.has_semi and cursor>0
+        if not as_sp and not as_lead then return 2 end
+    elseif ins=="[" then
+        local layout=decode.layout(ctx)
+        if not layout or layout.mode~="explicit" or layout.lead~="[" or cursor==0 then return 2 end
     elseif not ins:match("^[%a'`]$") then
         if ins=="." or ins=="@" or ins==":" then
             if ins=="@" or raw=="www" or raw=="http" or raw=="https" or

@@ -435,9 +435,19 @@ local function slash_categories(ctx)
     return load_shared_symbols(ctx).slash
 end
 
--- 给 nova_quanpin 用：code 是不是某个启用的符号插件 o 引导的编码（如 orq、ofh）。全拼、别家双拼据此整段原样交过来。
+-- 给 nova_quanpin / nova_phonoshape 用：code 是不是某个启用的符号插件 o 引导的编码（如 orq、ofh）。
 local function is_symbol_code(ctx, code)
     return code:sub(1, 1) == "o" and load_shared_symbols(ctx).codes[code] ~= nil
+end
+
+-- 给 nova_phonoshape 用：code 是否命中置顶的自定义/插件短语（排除被中英混输让出的短码）。
+local function has_top_phrase(ctx, code)
+    if not code or code == "" or not code:match("^[a-z]+$") then return false end
+    local default_alt = global_alt_mode(ctx)
+    local u = filter_entries(load_shared_user_phrases(ctx)[code], "top", default_alt)
+    if #u > 0 then return true end
+    local p = filter_entries(load_shared_plugin_phrases(ctx)[code], "top", default_alt)
+    return #p > 0
 end
 
 return {
@@ -445,5 +455,6 @@ return {
     func = func,
     slash_categories = slash_categories,
     is_symbol_code = is_symbol_code,
+    has_top_phrase = has_top_phrase,
     alt_matches = alt_matches,
 }

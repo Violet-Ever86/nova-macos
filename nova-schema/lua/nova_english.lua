@@ -160,6 +160,7 @@ end
 -- 用户打的字母。全拼和别家双拼在引擎里已经换成了自然码，原样的字母在 nova_qp_raw。
 -- 自然码平时没有 nova_qp_raw；打开双拼简拼（sp_abbrev）时也经过 nova_quanpin，有就用它（末尾的 l 在引擎里是 lV）。
 local function typed(ctx)
+    if ctx:get_property("nova_layout_type") == "phonoshape" then return ctx.input end
     local raw = ctx:get_property("nova_qp_raw") or ""
     if ctx:get_option("zrm") and raw == "" then return ctx.input end
     return raw
@@ -771,10 +772,15 @@ end
 
 -- 双拼下的英文路由：返回 (pure_en, attach_alt)。
 -- 非法双拼（奇数长度或含非法双拼对）的英文词直接置顶；合法双拼的英文词不抢首位，挂进树备选。
-local function shuangpin_pick(ctx, word)
+local function shuangpin_pick(ctx, word, pair_fn)
     if not words[word] then return nil, false end
-    local lid = quanpin.active_layout and quanpin.active_layout(ctx) or "zrm"
-    local valid_sp = quanpin.sp_pair_to_zrm and quanpin.sp_pair_to_zrm(word, lid) ~= nil
+    local valid_sp
+    if pair_fn then
+        valid_sp = pair_fn(word) ~= nil
+    else
+        local lid = quanpin.active_layout and quanpin.active_layout(ctx) or "zrm"
+        valid_sp = quanpin.sp_pair_to_zrm and quanpin.sp_pair_to_zrm(word, lid) ~= nil
+    end
     if not valid_sp then
         local tail_prop = ctx:get_property("nova_qp_tail") or ""
         if tail_prop ~= "" and tail_prop == ctx.input then
@@ -799,11 +805,11 @@ local function sentence_word(w)
     return #w > 3 or THREE[w] == true or (base_words ~= nil and not base_words[w])
 end
 
-local function sp_units(raw, lid, from, to)
+local function sp_units(raw, lid, from, to, pair_fn)
     local units, i = {}, from
     while i < to do
         local pair = raw:sub(i + 1, math.min(i + 2, to))
-        local z = #pair == 2 and quanpin.sp_pair_to_zrm(pair, lid) or nil
+        local z = #pair == 2 and (pair_fn and pair_fn(pair) or quanpin.sp_pair_to_zrm(pair, lid)) or nil
         if #pair == 2 and not z then return nil, i end
         units[#units + 1] = { c0 = i, c1 = i + #pair, code = z or pair, tail = #pair == 1 }
         i = i + 2
@@ -820,11 +826,11 @@ local function is_pending(w, from, cuts)
     return #w >= PENDING_MIN and prefixes[w] == true and not words[w] and cuts[from] == true
 end
 
-local function sp_split(raw, lid, from, memo, cuts)
+local function sp_split(raw, lid, from, memo, cuts, pair_fn)
     if memo[from] ~= nil then return memo[from] or nil end
     memo[from] = false
     local n = #raw
-    local units, bad = sp_units(raw, lid, from, n)
+    local units, bad = sp_units(raw, lid, from, n, pair_fn)
     if units then
         memo[from] = { cost = (#units > 0 and units[#units].tail) and 2 or 0, segs = { { units = units } } }
         return memo[from]
@@ -835,17 +841,17 @@ local function sp_split(raw, lid, from, memo, cuts)
         if cuts and (s > from or from == 0) and is_pending(tail, s, cuts) then
             local cost = 10000 - #tail
             if not best or cost < best.cost then
-                best = { cost = cost, segs = { { units = sp_units(raw, lid, from, s) },
+                best = { cost = cost, segs = { { units = sp_units(raw, lid, from, s, pair_fn) },
                                                { en = tail, c0 = s, c1 = n, pending = true } } }
             end
         end
         for e = math.min(n, s + max_len), math.max(bad + 1, s + 3), -1 do
             local w = raw:sub(s + 1, e)
             if (s > from or from == 0) and sentence_word(w) then
-                local rest = sp_split(raw, lid, e, memo, cuts)
+                local rest = sp_split(raw, lid, e, memo, cuts, pair_fn)
                 local cost = rest and rest.cost + 10000 - (e - s)
                 if rest and (not best or cost < best.cost) then
-                    local segs = { { units = sp_units(raw, lid, from, s) }, { en = w, c0 = s, c1 = e } }
+                    local segs = { { units = sp_units(raw, lid, from, s, pair_fn) }, { en = w, c0 = s, c1 = e } }
                     for _, seg in ipairs(rest.segs) do segs[#segs + 1] = seg end
                     best = { cost = cost, segs = segs }
                 end
@@ -874,9 +880,9 @@ end
 
 -- 末尾只打了一半的英文词：满 PENDING_MIN 个字母、上游又判成打错键时，原样字母成英文块，改错键的备选留在这一块上。
 -- 不满的照旧让给改错键：四个字母的词头（evid、unim）打错键时常常撞上，五个的几乎没有。
-local function shuangpin_mixed(env, raw, code, lid, tree)
-    if #raw < 5 or #raw ~= #code or not quanpin.sp_pair_to_zrm then return nil end
-    local units, bad = sp_units(raw, lid, 0, #raw)
+local function shuangpin_mixed(env, raw, code, lid, tree, pair_fn)
+    if #raw < 5 or #raw ~= #code or (not pair_fn and not quanpin.sp_pair_to_zrm) then return nil end
+    local units, bad = sp_units(raw, lid, 0, #raw, pair_fn)
     if units then return nil end
     local fixes, cuts = typo_alts(tree)
     -- 末尾还在打一个更长的英文词（docke 不拆成 doc + 可）。
@@ -884,7 +890,7 @@ local function shuangpin_mixed(env, raw, code, lid, tree)
         local tail = raw:sub(s + 1)
         if #tail >= 4 and prefixes[tail] and not words[tail] and not (fixes and is_pending(tail, s, cuts)) then return nil end
     end
-    local split = sp_split(raw, lid, 0, {}, cuts)
+    local split = sp_split(raw, lid, 0, {}, cuts, pair_fn)
     if not split then return nil end
     -- 整串一个英文词加一个键（qwert + y）：多半是词库里没有的词，不拆。
     if #split.segs == 3 and #split.segs[1].units == 0 and #split.segs[3].units == 1 and split.segs[3].units[1].tail then
@@ -973,8 +979,8 @@ function quanpin_bounds(units)
     return out
 end
 
-local function shuangpin_bounds(raw, lid)
-    local units = sp_units(raw, lid, 0, #raw)
+local function shuangpin_bounds(raw, lid, pair_fn)
+    local units = sp_units(raw, lid, 0, #raw, pair_fn)
     if not units then return nil end
     for _, u in ipairs(units) do u.r0, u.r1 = u.c0, u.c1 end
     return units
@@ -1028,14 +1034,25 @@ local function func(input, env)
     local ctx = env.engine.context
     sync_plugin_en_dicts(ctx)
     local seg = not ctx.composition:empty() and ctx.composition:back() or nil
+    local is_ps = seg and seg:has_tag("nova_ps") or false
     local word = typed(ctx)
     if not words or not ctx:get_option("english") or not seg or seg._start ~= 0 or seg._end ~= #ctx.input
-        or not seg:has_tag("abc") or seg:has_tag("date")
+        or (not seg:has_tag("abc") and not is_ps) or seg:has_tag("date")
+        or (is_ps and (ctx:get_property("nova_ps_aux_mode") ~= "explicit"
+                       or (ctx:get_property("nova_ps_pins") or "") ~= ""
+                       or (ctx:get_property("nova_ps_focus") or "") ~= ""))
         or not (word:match("^%l%l+$") or (ctx:get_option("quanpin") and word:match("^%l+'%l%l%l%l+$"))) then
         for cand in input:iter() do yield(cand) end
         return
     end
-    local is_quanpin = ctx:get_option("quanpin")
+    local is_quanpin = not is_ps and ctx:get_option("quanpin")
+    local ps_pair_fn
+    if is_ps then
+        local ok_ps, ps_decode = pcall(require, "nova_ps_decode")
+        if ok_ps and ps_decode.sp_pair_to_zrm then
+            ps_pair_fn = function(s) return ps_decode.sp_pair_to_zrm(ctx, s) end
+        end
+    end
     local known = words[word] == true
     local code = ctx.input:sub(seg._start + 1, seg._end)
     local first, after = nil, 0
@@ -1054,13 +1071,13 @@ local function func(input, env)
             if is_quanpin then
                 pure_en, mixed_parts, second = quanpin_pick(env, word, tree)
             else
-                pure_en, attach_alt = shuangpin_pick(ctx, word)
+                pure_en, attach_alt = shuangpin_pick(ctx, word, ps_pair_fn)
                 if not known then
                     local lid = quanpin.active_layout and quanpin.active_layout(ctx) or "zrm"
-                    local ok, parts = pcall(shuangpin_mixed, env, word, code, lid, tree)
+                    local ok, parts = pcall(shuangpin_mixed, env, word, code, lid, tree, ps_pair_fn)
                     if not ok then log.error("nova_english: " .. tostring(parts)) end
                     mixed_parts = ok and parts or nil
-                    local bounds = not mixed_parts and #word == #code and shuangpin_bounds(word, lid)
+                    local bounds = not mixed_parts and #word == #code and shuangpin_bounds(word, lid, ps_pair_fn)
                     local text = bounds and doubtful_english(word, bounds, tree, true)
                     if text then second = { whole = text } end
                 end
@@ -1157,11 +1174,12 @@ local function has(word)
     return words and words[word] == true or false
 end
 
--- 音形段不走英文重排。仍同步插件词库，避免切回普通方案时读取旧词表。
+-- 音形段只在「大写或其它」模式且开启中英混输时放行；「小写直输」与兼容默认态仍同步词库后跳过。
 local function tags_match(seg, env)
     if not seg:has_tag("nova_ps") then return true end
-    sync_plugin_en_dicts(env.engine.context)
-    return false
+    local ctx = env.engine.context
+    sync_plugin_en_dicts(ctx)
+    return ctx:get_property("nova_ps_aux_mode") == "explicit" and ctx.get_option ~= nil and ctx:get_option("english")
 end
 
 return { init = init, func = func, typed = typed, has = has, tags_match = tags_match }

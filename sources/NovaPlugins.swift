@@ -1753,6 +1753,10 @@ struct NovaPlugin: Identifiable, Hashable {
   var modelRerankerWeight = ""
   var modelSizeBytes: Int64 = 0
   var modelEval = ""
+  /// 双拼插件是否占用分号键（manifest 的 semicolon: true）。
+  var usesSemicolon = false
+  /// 钩子插件是否声明 candidate_annotation 只读候选注释能力。
+  var hasCandidateAnnotation = false
   /// 用户插件，id 和某个内置插件相同（盖住了它）。
   var overrides = false
   /// 不能用的原因（文件缺了、改过）。非空时不出现在输入方式、辅助码的选项里。
@@ -1901,6 +1905,12 @@ enum NovaPlugins {
         unit: "",
         hint: "默认仅作备选（不抢日常首选），手选一次即由当前 App 记忆提权；仅建议个人小词库或术语表开启。",
         options: []))
+    }
+    if plugin.type == "shuangpin" {
+      plugin.usesSemicolon = m["semicolon"] == "true"
+    } else if plugin.type == "hook" {
+      let caps: [String] = m.lists["capabilities"] ?? (m["capabilities"] ?? "").split(separator: ",").map { NovaManifest.asciiTrim($0) }.filter { !$0.isEmpty }
+      plugin.hasCandidateAnnotation = caps.contains("candidate_annotation")
     }
     if plugin.type == "model" {
       plugin.modelArch = m["arch"] ?? "gpt2"

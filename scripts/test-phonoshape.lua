@@ -202,3 +202,115 @@ do
     assert(not multi_by["你你泥"], "must not backfill anchor when earlier slash exists")
     print("phonoshape: V17 minimal-edit repair passed")
 end
+
+-- 一期单测：辅助码输入模式（explicit / lower）、多前缀引导键、分号避让、市场插件加载、注码查询与中英门控。
+do
+    local shared_dir = os.getenv("NOVA_TEST_SHARED")
+        or "/Users/chenyibin/Documents/prj/nova-ime/nova-macos/.scratch/phonoshape-v16/Build/Products/Release/Squirrel.app/Contents/SharedSupport"
+    local market_root = "../nova-plugins/plugins/"
+    local has_shared = io.open(shared_dir .. "/nova_aux/phonoshape.idx", "rb")
+    if has_shared then
+        has_shared:close()
+        _G.rime_api = {
+            get_shared_data_dir = function() return shared_dir end,
+            get_user_data_dir = function() return "/nonexistent-nova-test-user" end,
+        }
+        local function make_ctx(props, opts)
+            local c = { props = props or {}, opts = opts or {} }
+            function c:get_property(k) return self.props[k] or "" end
+            function c:set_property(k, v) self.props[k] = v end
+            function c:get_option(k) return self.opts[k] == true end
+            return c
+        end
+
+        -- 1. 「大写或其它」（explicit）关闭无引导小写猜辅码，保留大写、`、后置 /。
+        local c_exp = make_ctx({
+            nova_layout_type = "phonoshape",
+            nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+            nova_ps_aux_mode = "explicit", nova_ps_lead = "",
+            nova_plugins_gen = "p1-1",
+        }, { english = true })
+        local l_exp = assert(decode.layout(c_exp))
+        assert(l_exp.mode == "explicit" and l_exp.lead == "" and l_exp.postfix_slash == true)
+        -- 自然码 ni + 单个小写字母 r：explicit 下不得猜成辅码，应留 tail="r"。
+        local paths_no_guess, cov_no_guess = decode.decode(l_exp, "nir", {}, none, {})
+        assert(cov_no_guess == 2 and paths_no_guess[1].tail == "r", "explicit mode must not guess bare lowercase aux")
+        -- 后置 /、大写、反引号均强制筛字（完整覆盖）。
+        local _, cov_slash = decode.decode(l_exp, "nir/", {}, none, {})
+        assert(cov_slash == 4, "postfix slash must work in explicit mode")
+        local _, cov_upper = decode.decode(l_exp, "niR", {}, none, {})
+        assert(cov_upper == 3, "uppercase aux must work in explicit mode")
+        local _, cov_tick = decode.decode(l_exp, "ni`r", {}, none, {})
+        assert(cov_tick == 4, "backtick lead must work in explicit mode")
+
+        -- 2. 自定义前缀引导键：分号 ;（自然码可用，微软自动避让）、左括号 [、前置 /（停用后置 /）。
+        local c_semi = make_ctx({
+            nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+            nova_ps_aux_mode = "explicit", nova_ps_lead = ";",
+            nova_plugins_gen = "p1-2",
+        })
+        local l_semi = assert(decode.layout(c_semi))
+        assert(l_semi.lead == ";" and not l_semi.has_semi)
+        local _, cov_semi = decode.decode(l_semi, "ni;r", {}, none, {})
+        assert(cov_semi == 4, "semicolon lead must work on zrm")
+
+        local c_mspy_semi = make_ctx({
+            nova_ps_sp = "mspy", nova_ps_aux = "aux-zrm",
+            nova_ps_aux_mode = "explicit", nova_ps_lead = ";",
+            nova_plugins_gen = "p1-3",
+        })
+        local l_mspy = assert(decode.layout(c_mspy_semi))
+        assert(l_mspy.has_semi and l_mspy.lead == "", "semicolon lead must auto-yield on mspy")
+
+        local c_brk = make_ctx({
+            nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+            nova_ps_aux_mode = "explicit", nova_ps_lead = "[",
+            nova_plugins_gen = "p1-4",
+        })
+        local l_brk = assert(decode.layout(c_brk))
+        local _, cov_brk = decode.decode(l_brk, "ni[r", {}, none, {})
+        assert(cov_brk == 4, "bracket lead must work in explicit mode")
+
+        local c_pslash = make_ctx({
+            nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+            nova_ps_aux_mode = "explicit", nova_ps_lead = "/",
+            nova_plugins_gen = "p1-5",
+        })
+        local l_pslash = assert(decode.layout(c_pslash))
+        assert(l_pslash.lead == "/" and l_pslash.postfix_slash == false)
+        local _, cov_pre = decode.decode(l_pslash, "ni/r", {}, none, {})
+        assert(cov_pre == 4, "prefix slash lead must work")
+        local _, cov_post_off = decode.decode(l_pslash, "nir/", {}, none, {})
+        assert(cov_post_off < 4, "postfix slash must be disabled when prefix slash is selected")
+
+        -- 3. 市场双拼与市场辅助码动态加载 + 候选注码查询 + 双拼转自然码。
+        local tiger_f = io.open(market_root .. "aux-tiger/codes.tsv", "r")
+        local abc_f = io.open(market_root .. "abc/keys.tsv", "r")
+        if tiger_f and abc_f then
+            tiger_f:close(); abc_f:close()
+            local c_mkt = make_ctx({
+                nova_ps_sp = "abc", nova_ps_sp_dir = market_root .. "abc/",
+                nova_ps_aux = "aux-tiger", nova_ps_aux_dir = market_root .. "aux-tiger/",
+                nova_ps_aux_mode = "explicit", nova_ps_lead = "",
+                nova_plugins_gen = "p1-6",
+            })
+            local l_mkt = assert(decode.layout(c_mkt))
+            assert(l_mkt.sp_id == "abc" and l_mkt.aux_id == "aux-tiger")
+            local code = assert(decode.aux_code(c_mkt, "啊"))
+            assert(code == "dz", "expected tiger aux code dz for 啊, got " .. tostring(code))
+            assert(decode.sp_pair_to_zrm(c_mkt, "ni") == "ni")
+            assert(decode.sp_pair_to_zrm(c_mkt, "github") == nil)
+        end
+
+        -- 4. 中英混输门控：explicit + english=true 放行，lower 暂停。
+        local en = require("nova_english")
+        local ps_seg = { has_tag = function(_, name) return name == "nova_ps" end }
+        assert(en.tags_match(ps_seg, { engine = { context = c_exp } }) == true)
+        c_exp.props.nova_ps_aux_mode = "lower"
+        assert(en.tags_match(ps_seg, { engine = { context = c_exp } }) == false)
+        c_exp.props.nova_ps_aux_mode = "explicit"
+        c_exp.opts.english = false
+        assert(en.tags_match(ps_seg, { engine = { context = c_exp } }) == false)
+        print("phonoshape: phase 1 modes, leads, market tables and english gate passed")
+    end
+end
