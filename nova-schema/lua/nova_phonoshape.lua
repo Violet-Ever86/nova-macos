@@ -42,7 +42,9 @@ local function proof(layout,p)
     local rows={}
     while p.token do
         local t=p.token
-        rows[#rows+1]=table.concat({layout.name,t.z,t.raw,t.text},"\t")
+        if t.z and t.z~="" and not t.z:find("[^a-z]") then
+            rows[#rows+1]=table.concat({layout.name,t.z,t.raw,t.text},"\t")
+        end
         p=p.prev
     end
     return table.concat(rows,"\n")
@@ -50,8 +52,11 @@ end
 
 function M.commit(ctx)
     if ctx:get_property("nova_learn_off")=="1" or ctx.input~=ctx:get_property("nova_tree_input") then return end
+    local cur_tree=ctx:get_property("nova_tree") or ""
+    if ("\n"..cur_tree):find("\n[01]e") then return end
     local id=ctx:get_property("nova_ps_pick")
-    if id=="" or ctx:get_commit_text()~=ctx:get_property("nova_ps_text_"..id) then return end
+    local committed=ctx:get_commit_text()
+    if id=="" or committed:find("%a") or committed~=ctx:get_property("nova_ps_text_"..id) then return end
     local records=ctx:get_property("nova_ps_proof_"..id)
     if records=="" then return end
     store:load(true)
@@ -199,12 +204,16 @@ local function tree(ctx,layout,raw,p,paths,focus)
         end
     end
 
-    -- 仅对多词长句中存在真实竞争词的未固定块标橙（u）；单块短词（如 你/你好/我更/其中）保持平静蓝块。
+    -- 双拼 explicit 弱软错键：孤立低频单字若经换序/邻键可与邻块成高频多字真词，仅挂橙块局部备选，不抢首选。
+    local soft_alts = decode.soft_typo_alts(layout, raw, p, words)
+
+    -- 仅对多词长句中存在真实竞争词或弱软错键备选的未固定块标橙（u）；单块短词（如 你/你好/我更/其中）保持平静蓝块。
     local last_pinned = 0
     local aux_idx = 0
     for k, w in ipairs(words) do
         if w.pinned then last_pinned = k end
-        if n_words >= 2 and not w.pinned and real_rivals[k] and #real_rivals[k] > 0 then
+        if n_words >= 2 and not w.pinned
+            and ((real_rivals[k] and #real_rivals[k] > 0) or (soft_alts and soft_alts[k] and #soft_alts[k] > 0)) then
             w.uncertain = true
         end
         if w.force_aux then
@@ -333,16 +342,28 @@ local function tree(ctx,layout,raw,p,paths,focus)
                 end
                 if #alts > 0 then overview_idx, overview_alts = 1, alts end
             else
-                -- 多词长句：从最后一个已选词块右边起，挑最左 1 个真实分歧的橙块挂局部词备选（先竞争词，再词典同音词，最多 COLUMN_ALTS 条）。
+                -- 多词长句：从最后一个已选词块右边起，挑最左 1 个真实分歧或弱软错键的橙块挂局部词备选（最多 COLUMN_ALTS 条）。
                 for k = last_pinned + 1, n_words do
-                    if words[k].uncertain and real_rivals[k] and #real_rivals[k] > 0 then
+                    local has_rivals = real_rivals[k] and #real_rivals[k] > 0
+                    local has_soft = soft_alts and soft_alts[k] and #soft_alts[k] > 0
+                    if words[k].uncertain and (has_rivals or has_soft) then
                         local w = words[k]
                         local seen = { [w.text] = true }
                         local alts = {}
-                        for _, sub in ipairs(real_rivals[k]) do
-                            if not seen[sub] and #alts < COLUMN_ALTS then
-                                seen[sub] = true
-                                alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
+                        if has_soft then
+                            for _, item in ipairs(soft_alts[k]) do
+                                if not seen[item.text] and #alts < COLUMN_ALTS then
+                                    seen[item.text] = true
+                                    alts[#alts + 1] = item
+                                end
+                            end
+                        end
+                        if has_rivals then
+                            for _, sub in ipairs(real_rivals[k]) do
+                                if not seen[sub] and #alts < COLUMN_ALTS then
+                                    seen[sub] = true
+                                    alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
+                                end
                             end
                         end
                         if #alts < COLUMN_ALTS then
@@ -377,22 +398,36 @@ local function tree(ctx,layout,raw,p,paths,focus)
             or (#code_parts[1] ~= 2 and (code_parts[1] .. " ") or code_parts[1])
         local row = { flag, w.from, w.to, code_col, w.text .. SEP }
         if selected then
-            -- 焦点词块：先列真词/竞争词，再用词典同音词补齐（最多 8 条）。
+            -- 焦点词块：先列弱软错键纠错词与竞争词，再用词典同音词补齐（最多 8 条）。
             local seen = { [w.text] = true }
-            local alts = {}
-            for _, sub in ipairs(real_rivals[k] or {}) do
-                if not seen[sub] and #alts < 8 then seen[sub] = true; alts[#alts + 1] = sub end
-            end
-            for _, sub in ipairs(rivals[k] or {}) do
-                if not seen[sub] and #alts < 8 then seen[sub] = true; alts[#alts + 1] = sub end
-            end
-            if #alts < 8 then
-                for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, 8 - #alts)) do
-                    alts[#alts + 1] = sub
+            local alt_items = {}
+            if soft_alts and soft_alts[k] then
+                for _, item in ipairs(soft_alts[k]) do
+                    if not seen[item.text] and #alt_items < 8 then
+                        seen[item.text] = true
+                        alt_items[#alt_items + 1] = item
+                    end
                 end
             end
-            for _, sub in ipairs(alts) do
-                row[#row + 1] = table.concat({ sub, "", w.to, w.from }, SEP)
+            for _, sub in ipairs(real_rivals[k] or {}) do
+                if not seen[sub] and #alt_items < 8 then
+                    seen[sub] = true
+                    alt_items[#alt_items + 1] = { text = sub, from = w.from, to = w.to }
+                end
+            end
+            for _, sub in ipairs(rivals[k] or {}) do
+                if not seen[sub] and #alt_items < 8 then
+                    seen[sub] = true
+                    alt_items[#alt_items + 1] = { text = sub, from = w.from, to = w.to }
+                end
+            end
+            if #alt_items < 8 then
+                for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, 8 - #alt_items)) do
+                    alt_items[#alt_items + 1] = { text = sub, from = w.from, to = w.to }
+                end
+            end
+            for _, item in ipairs(alt_items) do
+                row[#row + 1] = table.concat({ item.text, "", item.to, item.from }, SEP)
             end
         elseif overview and overview_alts then
             for _, item in ipairs(overview_alts) do
@@ -577,6 +612,13 @@ local QP_INITIAL_KEY = {
     c="c", s="s", y="y", w="w", zh="v", ch="i", sh="u",
 }
 
+local QP_SYLL_ALIAS = { nue = "nve", lue = "lve" }
+for _, initial in ipairs({ "j", "q", "x", "y" }) do
+    for _, final in ipairs({ "", "e", "an", "n" }) do
+        QP_SYLL_ALIAS[initial .. "v" .. final] = initial .. "u" .. final
+    end
+end
+
 -- 全拼简拼确定性切分（精确全拼音节优先，不让纠错表吞并后继声母；单独尾声母留给半截音节）。
 local function qp_jianpin_units(qp_code_map, raw)
     local n = #raw
@@ -594,7 +636,8 @@ local function qp_jianpin_units(qp_code_map, raw)
                 for len = 1, max_l do
                     local chunk = raw:sub(i + 1, i + len)
                     if chunk:find("'", 1, true) then break end
-                    local z = qp_code_map[chunk]
+                    local canon = QP_SYLL_ALIAS[chunk] or chunk
+                    local z = qp_code_map[canon]
                     local cand_cost, cand_abbr, cand_code
                     if z then
                         cand_cost, cand_abbr, cand_code = cur.cost - 0.01 * len, cur.abbr, z
@@ -621,10 +664,16 @@ local function qp_jianpin_units(qp_code_map, raw)
     if tail.abbr == 1 and tail.is_abbr then return nil end
     local rev = {}
     local idx = n
+    local pending_to = nil
     while idx > 0 do
         local node = dp[idx]
         if not node then return nil end
-        if not node.skip then rev[#rev + 1] = { from = node.from, to = node.to, z = node.z } end
+        if node.skip then
+            pending_to = pending_to or idx
+        else
+            rev[#rev + 1] = { from = node.from, to = pending_to or node.to, z = node.z, is_abbr = node.is_abbr }
+            pending_to = nil
+        end
         idx = node.prev
     end
     local out = {}
@@ -632,90 +681,437 @@ local function qp_jianpin_units(qp_code_map, raw)
     return out
 end
 
+-- 双拼 explicit 含隔音符 ' 的简拼切分（如 wo'm -> wo + mV，ye'ui 全完整对返回 nil 零打扰）。
+local function sp_sep_units(layout, raw)
+    if not raw:find("'", 1, true) then return nil end
+    local imap = layout.initial_map
+    if not imap or not layout.sp then return nil end
+    local units, abbr_count = {}, 0
+    local pos, n = 0, #raw
+    while pos < n do
+        local sep = raw:find("'", pos + 1, true)
+        local seg_end = sep and (sep - 1) or n
+        local seg_str = raw:sub(pos + 1, seg_end)
+        if #seg_str == 0 then
+            if #units > 0 and sep then units[#units].to = sep end
+            pos = sep or n
+        elseif #seg_str == 1 then
+            local zi = imap[seg_str]
+            if not zi then return nil end
+            units[#units + 1] = { from = pos, to = sep or seg_end, z = zi .. "V", is_abbr = true }
+            abbr_count = abbr_count + 1
+            pos = sep or n
+        else
+            local all_full = (#seg_str % 2 == 0)
+            local full_list
+            if all_full then
+                full_list = {}
+                for j = 0, #seg_str - 2, 2 do
+                    local pair = seg_str:sub(j + 1, j + 2)
+                    local py = layout.sp[pair]
+                    local z = py and layout.codes[py]
+                    if not z then all_full = false; break end
+                    full_list[#full_list + 1] = { from = pos + j, to = pos + j + 2, z = z, is_abbr = false }
+                end
+            end
+            if all_full then
+                for _, u in ipairs(full_list) do units[#units + 1] = u end
+                if sep and #units > 0 then units[#units].to = sep end
+            else
+                for j = 0, #seg_str - 1 do
+                    local ch = seg_str:sub(j + 1, j + 1)
+                    local zi = imap[ch]
+                    if not zi then return nil end
+                    units[#units + 1] = { from = pos + j, to = pos + j + 1, z = zi .. "V", is_abbr = true }
+                    abbr_count = abbr_count + 1
+                end
+                if sep and #units > 0 then units[#units].to = sep end
+            end
+            pos = sep or n
+        end
+    end
+    if abbr_count == 0 or #units < 2 then return nil end
+    return units
+end
+
+local function jp_query(tr, jp_code, want_len, max_hits, no_sentence)
+    if not tr or not Segment or not Set or not jp_code or jp_code == "" then return {} end
+    local jp_seg = Segment(0, #jp_code)
+    jp_seg.tags = Set { "abc" }
+    local ok_q, xlation = pcall(function() return tr:query(jp_code, jp_seg) end)
+    if not ok_q or not xlation then return {} end
+    local out, seen, checked = {}, {}, 0
+    for cand in xlation:iter() do
+        checked = checked + 1
+        if checked > 32 then break end
+        if cand._end == #jp_code and utf8.len(cand.text) == want_len
+            and (not no_sentence or cand.type ~= "sentence")
+            and not seen[cand.text] then
+            seen[cand.text] = true
+            out[#out + 1] = { text = cand.text, is_word = cand.type ~= "sentence" }
+            if #out >= max_hits then break end
+        end
+    end
+    return out
+end
+
+local function assign_jp_groups(tr, run_units, text, gid_state)
+    local m = #run_units
+    local gids = {}
+    if m <= 4 then
+        gid_state.next = gid_state.next + 1
+        for i = 1, m do gids[i] = gid_state.next end
+        return gids
+    end
+    local chars = {}
+    for _, cp in utf8.codes(text) do chars[#chars + 1] = utf8.char(cp) end
+    local i = 1
+    while i <= m do
+        local matched = 1
+        for len = math.min(4, m - i + 1), 2, -1 do
+            local sub_parts, sub_txt = {}, {}
+            for k = i, i + len - 1 do
+                sub_parts[#sub_parts + 1] = run_units[k].z
+                sub_txt[#sub_txt + 1] = chars[k]
+            end
+            local want = table.concat(sub_txt)
+            local hits = jp_query(tr, table.concat(sub_parts), len, 6, true)
+            local found = false
+            for _, h in ipairs(hits) do
+                if h.text == want then found = true; break end
+            end
+            if found then matched = len; break end
+        end
+        gid_state.next = gid_state.next + 1
+        for k = i, i + matched - 1 do gids[k] = gid_state.next end
+        i = i + matched
+    end
+    return gids
+end
+
+local function make_jp_blocks(run_units, text, gids, pinned)
+    local blocks, idx = {}, 0
+    for _, cp in utf8.codes(text) do
+        idx = idx + 1
+        local r = run_units[idx]
+        local ch = utf8.char(cp)
+        blocks[idx] = {
+            edge = {
+                from = r.from, to = r.to, py_len = r.to - r.from, z = r.z,
+                aux = "", force = false, slash = false,
+                jp = true, jp_group = gids and gids[idx] or nil,
+                pin = pinned and ch or nil,
+                chars = { { ch, 1 } },
+            },
+            text = ch,
+        }
+    end
+    return blocks
+end
+
+-- 将简拼切分拆为完整音节段与简拼段，分段解码（支持 pins 与邻字整词吸收）后确定性合成为完整路径。
+local function compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, preference)
+    local runs = {}
+    for _, u in ipairs(unit_ranges) do
+        local last = runs[#runs]
+        if last and last.is_abbr == u.is_abbr then
+            last.units[#last.units + 1] = u
+        else
+            runs[#runs + 1] = { is_abbr = u.is_abbr, units = { u } }
+        end
+    end
+    -- 若完整音节段末字紧邻简拼段且合并查词命中词典整词（如 zhong + gr -> 中国人），吸收进同一简拼段。
+    local i = 1
+    while i < #runs do
+        local cur, nxt = runs[i], runs[i + 1]
+        if not cur.is_abbr and nxt.is_abbr and #nxt.units <= 6 then
+            local last_u = cur.units[#cur.units]
+            if raw:sub(last_u.to, last_u.to) ~= "'" and not (cur_pins and cur_pins[last_u.from]) then
+                local parts = { last_u.z }
+                for _, u in ipairs(nxt.units) do parts[#parts + 1] = u.z end
+                local hits = jp_query(tr, table.concat(parts), 1 + #nxt.units, 1, true)
+                if #hits > 0 then
+                    table.insert(nxt.units, 1, last_u)
+                    cur.units[#cur.units] = nil
+                    if #cur.units == 0 then
+                        table.remove(runs, i)
+                    else
+                        i = i + 1
+                    end
+                else
+                    i = i + 1
+                end
+            else
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+    end
+
+    -- 简拼段若内部有用户 pin，先按 pin 拆成固定子段与未固定子段。
+    local expanded_runs = {}
+    local function split_abbr_by_pins(run_units)
+        local seg_from = run_units[1].from
+        local seg_to = run_units[#run_units].to
+        local pin_list = {}
+        for a, v in pairs(cur_pins or {}) do
+            if a >= seg_from and v.to <= seg_to then
+                pin_list[#pin_list + 1] = { from = a, to = v.to, text = v.text }
+            end
+        end
+        if #pin_list == 0 then
+            expanded_runs[#expanded_runs + 1] = { is_abbr = true, units = run_units }
+            return
+        end
+        table.sort(pin_list, function(x, y) return x.from < y.from end)
+        local cur_slice = {}
+        local u_idx = 1
+        while u_idx <= #run_units do
+            local matched_pin, end_idx
+            for _, pn in ipairs(pin_list) do
+                if pn.from == run_units[u_idx].from then
+                    for k = u_idx, #run_units do
+                        if run_units[k].to == pn.to then matched_pin, end_idx = pn, k; break end
+                    end
+                    if matched_pin then break end
+                end
+            end
+            if matched_pin then
+                if #cur_slice > 0 then
+                    expanded_runs[#expanded_runs + 1] = { is_abbr = true, units = cur_slice }
+                    cur_slice = {}
+                end
+                local sub = {}
+                for k = u_idx, end_idx do sub[#sub + 1] = run_units[k] end
+                expanded_runs[#expanded_runs + 1] = { is_pin = true, pin = matched_pin, units = sub }
+                u_idx = end_idx + 1
+            else
+                cur_slice[#cur_slice + 1] = run_units[u_idx]
+                u_idx = u_idx + 1
+            end
+        end
+        if #cur_slice > 0 then
+            expanded_runs[#expanded_runs + 1] = { is_abbr = true, units = cur_slice }
+        end
+    end
+    for _, r in ipairs(runs) do
+        if r.is_abbr then split_abbr_by_pins(r.units)
+        else expanded_runs[#expanded_runs + 1] = r end
+    end
+
+    local gid_state = { next = 0 }
+    local seg_opts = {}
+    for _, r in ipairs(expanded_runs) do
+        local seg_from = r.units[1].from
+        local seg_to = r.units[#r.units].to
+        if r.is_pin then
+            local pn = r.pin
+            local ulen = utf8.len(pn.text) or 0
+            local blocks
+            if ulen == #r.units then
+                gid_state.next = gid_state.next + 1
+                local gids = {}
+                for k = 1, #r.units do gids[k] = gid_state.next end
+                blocks = make_jp_blocks(r.units, pn.text, gids, true)
+            else
+                blocks = { {
+                    edge = {
+                        from = pn.from, to = pn.to, py_len = pn.to - pn.from, z = "--",
+                        aux = "", force = true, slash = false, typo = false,
+                        pin = pn.text, span_pin = true, chars = { { pn.text, 1000000 } },
+                    },
+                    text = pn.text,
+                } }
+            end
+            seg_opts[#seg_opts + 1] = { { text = pn.text, blocks = blocks, score = 0 } }
+        elseif not r.is_abbr then
+            local sub_raw = raw:sub(seg_from + 1, seg_to)
+            local sub_pins = {}
+            for a, v in pairs(cur_pins or {}) do
+                if a >= seg_from and v.to <= seg_to then
+                    sub_pins[a - seg_from] = { to = v.to - seg_from, text = v.text }
+                end
+            end
+            local sub_paths, sub_cov = decode.decode(layout, sub_raw, sub_pins, preference, {})
+            if sub_cov ~= #sub_raw or not sub_paths or #sub_paths == 0 then return nil end
+            local opts = {}
+            for idx = 1, math.min(4, #sub_paths) do
+                local sp = sub_paths[idx]
+                local shifted = {}
+                for j, b in ipairs(sp.blocks) do
+                    local oe = b.edge
+                    local ne = {}
+                    for ek, ev in pairs(oe) do ne[ek] = ev end
+                    ne.from = oe.from + seg_from
+                    ne.to = oe.to + seg_from
+                    shifted[j] = { edge = ne, text = b.text }
+                end
+                opts[#opts + 1] = {
+                    text = sp.text, blocks = shifted,
+                    score = sp.score - sub_paths[1].score,
+                }
+            end
+            seg_opts[#seg_opts + 1] = opts
+        else
+            local parts = {}
+            for _, u in ipairs(r.units) do parts[#parts + 1] = u.z end
+            local hits = jp_query(tr, table.concat(parts), #r.units, 8, false)
+            if #hits == 0 then return nil end
+            local opts = {}
+            for idx, h in ipairs(hits) do
+                local gids = assign_jp_groups(tr, r.units, h.text, gid_state)
+                opts[#opts + 1] = {
+                    text = h.text,
+                    blocks = make_jp_blocks(r.units, h.text, gids, false),
+                    score = -0.3 * (idx - 1),
+                }
+            end
+            seg_opts[#seg_opts + 1] = opts
+        end
+    end
+
+    local beam = { { text = "", blocks = {}, score = 0 } }
+    for _, opts in ipairs(seg_opts) do
+        local nxt = {}
+        for _, base in ipairs(beam) do
+            for _, opt in ipairs(opts) do
+                local blks = {}
+                for _, b in ipairs(base.blocks) do blks[#blks + 1] = b end
+                for _, b in ipairs(opt.blocks) do blks[#blks + 1] = b end
+                nxt[#nxt + 1] = {
+                    text = base.text .. opt.text,
+                    blocks = blks,
+                    score = base.score + opt.score,
+                }
+            end
+        end
+        table.sort(nxt, function(a, b)
+            if a.score ~= b.score then return a.score > b.score end
+            return a.text < b.text
+        end)
+        local pruned, seen = {}, {}
+        for _, item in ipairs(nxt) do
+            if not seen[item.text] then
+                seen[item.text] = true
+                pruned[#pruned + 1] = item
+                if #pruned >= 8 then break end
+            end
+        end
+        beam = pruned
+        if #beam == 0 then return nil end
+    end
+
+    local out = {}
+    for _, item in ipairs(beam) do
+        out[#out + 1] = {
+            text = item.text, blocks = item.blocks, tail = "",
+            score = item.score, prev = {},
+            token = { text = item.text, z = "", raw = raw },
+            no_proof = true, is_jp = true,
+        }
+    end
+    return out
+end
+
 -- 只读查 script_translator 的简拼词表（nova_wx_jp）：
--- 1) 全拼含声母简拼（无法切为完整全拼时，如 wm/zgr/zhonggr）；
--- 2) 双拼「大写或其它」模式、非完整双拼时的声母简拼备选（完整双拼零打扰）。
-local function query_jianpin(env, ctx, layout, raw, paths, covered)
-    if layout.mode ~= "explicit" or raw:find("[^a-z']") or (ctx:get_property("nova_ps_pins") or "") ~= "" then
+-- 1) 全拼长句混打简拼（如 woxiangqubj / zhonggr / wmjtzmq），分段合成完整路径并送 GPT-2 重排；
+-- 2) 双拼「大写或其它」模式、非完整双拼或显式隔音符旁单声母（如 zgr / wo'm）的只读简拼（完整双拼零打扰，lower 零简拼）。
+local function query_jianpin(env, ctx, layout, raw, paths, covered, cur_pins, preference)
+    if layout.mode ~= "explicit" or raw:find("[^a-z']") then
         return paths, covered, false
     end
-    local jp_code, unit_ranges
+    if not env.jp_translator and Component and Component.Translator then
+        local ok_tr, tr = pcall(Component.Translator, env.engine, "", "script_translator@translator")
+        if ok_tr then env.jp_translator = tr end
+    end
+    local tr = env.jp_translator
+    if not tr or not Segment or not Set then return paths, covered, false end
+
     if layout.is_quanpin then
         if covered == #raw or not layout.qp or not layout.qp.code then return paths, covered, false end
-        unit_ranges = qp_jianpin_units(layout.qp.code, raw)
+        local unit_ranges = qp_jianpin_units(layout.qp.code, raw)
         if not unit_ranges or #unit_ranges == 0 then return paths, covered, false end
-        local parts = {}
-        for _, r in ipairs(unit_ranges) do parts[#parts + 1] = r.z end
-        jp_code = table.concat(parts)
-    else
-        if not raw:match("^[a-z]+$") or #raw < 2 or #raw > 8 then return paths, covered, false end
-        -- 完整双拼零打扰。
-        if decode.sp_pair_to_zrm(ctx, raw) ~= nil then return paths, covered, false end
+        local combined = compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, preference)
+        if not combined or #combined == 0 then return paths, covered, false end
+        return combined, #raw, true
+    end
+
+    -- 双拼 explicit：完整双拼零打扰。
+    local has_sep = raw:find("'", 1, true) ~= nil
+    if not has_sep then
+        if #raw < 2 or #raw > 8 or decode.sp_pair_to_zrm(ctx, raw) ~= nil then
+            return paths, covered, false
+        end
+        if next(cur_pins or {}) ~= nil then return paths, covered, false end
         local imap = layout.initial_map
         if not imap then return paths, covered, false end
-        local parts = {}
-        unit_ranges = {}
+        local parts, unit_ranges = {}, {}
         for i = 1, #raw do
             local zi = imap[raw:sub(i, i)]
             if not zi then return paths, covered, false end
             local code = zi .. "V"
             parts[#parts + 1] = code
-            unit_ranges[#unit_ranges + 1] = { from = i - 1, to = i, z = code }
+            unit_ranges[#unit_ranges + 1] = { from = i - 1, to = i, z = code, is_abbr = true }
         end
-        jp_code = table.concat(parts)
-    end
-
-    if not env.jp_translator and Component and Component.Translator then
-        local ok_tr, tr = pcall(Component.Translator, env.engine, "", "script_translator@translator")
-        if ok_tr then env.jp_translator = tr end
-    end
-    if not env.jp_translator or not Segment or not Set then return paths, covered, false end
-    local jp_seg = Segment(0, #jp_code)
-    jp_seg.tags = Set { "abc" }
-    local ok_q, xlation = pcall(function() return env.jp_translator:query(jp_code, jp_seg) end)
-    if not ok_q or not xlation then return paths, covered, false end
-    local want_len = #unit_ranges
-    local hits, seen = {}, {}
-    for _, p in ipairs(paths) do if p.tail == "" then seen[p.text] = true end end
-    local checked = 0
-    for cand in xlation:iter() do
-        checked = checked + 1
-        if checked > 24 then break end
-        if cand._end == #jp_code and utf8.len(cand.text) == want_len and not seen[cand.text] then
-            seen[cand.text] = true
-            local blocks = {}
-            local idx = 0
-            for _, cp in utf8.codes(cand.text) do
-                idx = idx + 1
-                local r = unit_ranges[idx]
-                local ch = utf8.char(cp)
-                blocks[idx] = {
-                    edge = { from = r.from, to = r.to, z = r.z, aux = "", force = false, slash = false, chars = { { ch, 1 } } },
-                    text = ch,
+        local jp_code = table.concat(parts)
+        local only_words = covered < #raw and layout.sp and layout.sp[raw:sub(1, 2)] ~= nil
+        local raw_hits = jp_query(tr, jp_code, #unit_ranges, covered < #raw and 6 or 3, only_words)
+        local seen = {}
+        for _, p in ipairs(paths) do if p.tail == "" then seen[p.text] = true end end
+        local gid_state = { next = 0 }
+        local hits = {}
+        for _, h in ipairs(raw_hits) do
+            if not seen[h.text] then
+                seen[h.text] = true
+                local gids = assign_jp_groups(tr, unit_ranges, h.text, gid_state)
+                hits[#hits + 1] = {
+                    text = h.text, blocks = make_jp_blocks(unit_ranges, h.text, gids, false), tail = "",
+                    score = (paths[1] and paths[1].score or 0) - 0.3 * (#hits),
+                    prev = {}, token = { text = h.text, z = "", raw = raw },
+                    no_proof = true, is_jp = true,
                 }
             end
-            hits[#hits + 1] = {
-                text = cand.text, blocks = blocks, tail = "",
-                score = (paths[1] and paths[1].score or 0) - 0.3 * (#hits),
-                prev = {}, token = { text = cand.text, z = jp_code, raw = raw },
-                no_proof = true,
-            }
-            if #hits >= (covered < #raw and 6 or 3) then break end
+        end
+        if #hits == 0 then return paths, covered, false end
+        if covered < #raw then return hits, #raw, true end
+        local out = {}
+        for _, p in ipairs(paths) do out[#out + 1] = p end
+        for _, h in ipairs(hits) do
+            if #out >= 8 then break end
+            h.score = (out[#out] and out[#out].score or 0) - 1.5
+            out[#out + 1] = h
+        end
+        return out, covered, false
+    end
+
+    -- 双拼 explicit 含隔音符 '（如 wo'm -> 我们）；若本身已是完整双拼（如 ye'ui）则零打扰。
+    if covered == #raw then return paths, covered, false end
+    local unit_ranges = sp_sep_units(layout, raw)
+    if not unit_ranges then return paths, covered, false end
+    -- 短词（<= 4 字且无 pin，如 wo'm）直接整串查简拼词表以保词频排序；长句走分段合成。
+    if #unit_ranges <= 4 and next(cur_pins or {}) == nil then
+        local parts = {}
+        for _, u in ipairs(unit_ranges) do parts[#parts + 1] = u.z end
+        local raw_hits = jp_query(tr, table.concat(parts), #unit_ranges, 6, false)
+        if #raw_hits > 0 then
+            local gid_state = { next = 0 }
+            local hits = {}
+            for idx, h in ipairs(raw_hits) do
+                local gids = assign_jp_groups(tr, unit_ranges, h.text, gid_state)
+                hits[#hits + 1] = {
+                    text = h.text, blocks = make_jp_blocks(unit_ranges, h.text, gids, false), tail = "",
+                    score = -0.3 * (idx - 1),
+                    prev = {}, token = { text = h.text, z = "", raw = raw },
+                    no_proof = true, is_jp = true,
+                }
+            end
+            return hits, #raw, true
         end
     end
-    if #hits == 0 then return paths, covered, false end
-    if covered < #raw then
-        return hits, #raw, true
-    end
-    -- 已有合法完整路径（如双拼硬错键纠错）：简拼词只作为只读备选挂在末尾，不抢首位。
-    local out = {}
-    for _, p in ipairs(paths) do out[#out + 1] = p end
-    for _, h in ipairs(hits) do
-        if #out >= 8 then break end
-        h.score = (out[#out] and out[#out].score or 0) - 1.5
-        out[#out + 1] = h
-    end
-    return out, covered, false
+    local combined = compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, preference)
+    if not combined or #combined == 0 then return paths, covered, false end
+    return combined, #raw, true
 end
 
 -- librime may stop consuming a translation before the last yield. Finish
@@ -739,7 +1135,8 @@ local function compose(raw,env)
         return 2*math.log(1+exact)+math.min(0.8,0.25*math.log(1+(cuts[prefix] or 0)))+style
     end
     local stamp=table.concat({layout.name,layout.mode or "",layout.lead or "",
-        layout.is_quanpin and (ctx:get_property("nova_fuzzy") or "") or "",
+        ctx:get_property("nova_fuzzy") or "",
+        ctx:get_property("nova_algebra_dirs") or "",
         ctx:get_property("nova_ps_pins"),ctx:get_property("nova_plugins_gen") or "",
         dicts.generation(),revision},"|")
     local old=ctx:get_property("nova_tree_input")
@@ -806,7 +1203,7 @@ local function compose(raw,env)
     paths, covered, cross_hit = decode.suffix_locate(layout, raw, paths, covered, history, preference, cur_pins)
     local jp_only = false
     if not cross_hit then
-        paths, covered, jp_only = query_jianpin(env, ctx, layout, raw, paths, covered)
+        paths, covered, jp_only = query_jianpin(env, ctx, layout, raw, paths, covered, cur_pins, preference)
     end
     -- Scores before model proposal/term bonuses, both from this graph.
     local preceding=env.ps_cache.beam[#raw-1]
@@ -834,6 +1231,7 @@ local function compose(raw,env)
     env.ps_last={raw=raw,paths=paths,mask=mask}
     ctx:set_property("nova_ps_tail_word",(not cross_hit and not jp_only and paths[1].token) and paths[1].token.text or "")
     local focus=tonumber(ctx:get_property("nova_ps_focus")) or 0
+    local saved_focus=focus
     if focus>0 then
         local current=ctx:get_property("nova_ps_focus_text")
         for j,p in ipairs(paths) do
@@ -842,14 +1240,17 @@ local function compose(raw,env)
         local w_cnt=#decode.segment_words(paths[1], raw)
         if focus>w_cnt then focus=0 end
     end
-    local rank=held~=true and focus==0 and covered==#raw and not jp_only
-    env.ps_last.ranked=rank and mask=="" and not cross_hit and ctx:get_property("nova_ps_pins")==""
+    local keep_focus=focus>0 and focus
+        or (saved_focus>0 and layout.mode=="explicit" and ctx:get_option("english") and saved_focus or 0)
+    -- 简拼合成路径允许进入 GPT-2 整句重排（rank=true），但不写回常规纯音历史帧（env.ps_last.ranked=false）。
+    local rank=held~=true and focus==0 and covered==#raw
+    env.ps_last.ranked=rank and not jp_only and mask=="" and not cross_hit and ctx:get_property("nova_ps_pins")==""
     if env.ps_last.ranked then continuation(ctx,raw,paths,frame) end
     ctx:set_property("nova_tree_input",raw)
     ctx:set_property("nova_ps_pick","1")
     ctx:set_property("nova_ps_mode",layout.name)
     ctx:set_property("nova_ps_count",tostring(#paths))
-    ctx:set_property("nova_ps_focus",focus>0 and tostring(focus) or "")
+    ctx:set_property("nova_ps_focus",keep_focus>0 and tostring(keep_focus) or "")
     ctx:set_property("nova_alt_label_start",require("nova_hotkeys").number_one_commits(ctx) and "2" or "")
     local texts={}
     for i,p in ipairs(paths) do
@@ -906,7 +1307,7 @@ local function displayed(ctx)
     local list={}
     for line in ctx:get_property("nova_tree"):gmatch("[^\n]+") do
         local flag,a,b,code,body=line:match("^([^\t]+)\t(%d+)\t(%d+)\t([^\t]+)\t(.+)$")
-        if flag and not flag:find("t") and #code>=2 then
+        if flag and not flag:find("t") and (#code>=2 or flag:find("e")) then
             local choices={}
             for entry in body:gmatch("\t([^\t]+)") do
                 local text,_,cto,cfrom=entry:match("^([^\31]+)\31([^\31]*)\31(%d+)\31(%d+)$")
@@ -923,7 +1324,7 @@ local function displayed(ctx)
     return list
 end
 
--- 将选中的词块文本拆成逐字 pin 写入 nova_ps_pins，兼容单字与多字词块锁定。
+-- 将选中的词块文本拆成逐字 pin 写入 nova_ps_pins；若跨错键或简拼无法按原读音逐字匹配，直接写入整段 span pin。
 local function apply_word_pin(ctx,layout,raw,from,to,word_text)
     local p=pins(ctx)
     -- 清掉与当前词块重叠的旧 pin。
@@ -942,14 +1343,25 @@ local function apply_word_pin(ctx,layout,raw,from,to,word_text)
         end
         local span_paths,cov=decode.decode(layout,span_raw,{},function() return 0 end,{},sub_locks)
         local best=cov==#span_raw and span_paths[1]
-        if best and #best.blocks==#chars then
+        local can_split=best and #best.blocks==#chars
+        if can_split then
+            for i,b in ipairs(best.blocks) do
+                if not b.edge or b.edge.span_pin or decode.word_freq(b.edge.z,chars[i])<=0 then
+                    can_split=false
+                    break
+                end
+            end
+        end
+        if can_split then
             for i,b in ipairs(best.blocks) do
                 p[from+b.edge.from]={to=from+b.edge.to,text=chars[i]}
             end
         else
-            -- 兜底：无法重切时整段固定（极罕见边界）。
+            -- 跨错键软纠错多字词或简拼多字词：整段写入 span pin，由 edges() 直接覆盖该字节区间。
             p[from]={to=to,text=word_text}
         end
+    else
+        p[from]={to=to,text=word_text}
     end
     save(ctx,p)
 end
@@ -1017,18 +1429,46 @@ function M.keys(key,ctx)
             local b=blocks[focus]
             local ch=b and b.choices[n]
             if ch then
-                apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text)
-                ctx:set_property("nova_ps_focus","")
-                ctx:refresh_non_confirmed_composition()
+                if b.flag:find("e") and ch.from==0 and ch.to==#raw then
+                    ctx:set_property("nova_ps_focus","")
+                    ctx:set_property("nova_ps_pick","")
+                    local picked=false
+                    if seg and seg.menu then
+                        local avail=seg.menu:prepare(10)
+                        for idx=0,avail-1 do
+                            local c=seg.menu:get_candidate_at(idx)
+                            if c and c.text==ch.text then ctx:select(idx);picked=true;break end
+                        end
+                    end
+                    if not picked then pick(ctx,n) end
+                else
+                    apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text)
+                    ctx:set_property("nova_ps_focus","")
+                    ctx:refresh_non_confirmed_composition()
+                end
             end
         else
-            -- 优先检查总览列（o）：若是长句局部词块备选，直接锁定该词块并刷新；若覆盖整串则整句选词上屏。
+            -- 优先检查总览列（o）：局部词块备选或不在候选列表中的软纠错多字词走 pin 锁定，其余整句选词上屏。
             local ov
             for _,b in ipairs(blocks) do
                 if b.flag:find("o") then ov=b;break end
             end
             local ch=ov and ov.choices[n]
-            if ch and (ch.from>0 or ch.to<#raw) then
+            local in_menu=false
+            if ch and ch.from==0 and ch.to==#raw then
+                local total=tonumber(ctx:get_property("nova_ps_count")) or 0
+                for i=1,total do
+                    if ctx:get_property("nova_ps_text_"..i)==ch.text then in_menu=true;break end
+                end
+                if not in_menu and seg and seg.menu then
+                    local avail=seg.menu:prepare(10)
+                    for idx=0,avail-1 do
+                        local c=seg.menu:get_candidate_at(idx)
+                        if c and c.text==ch.text then in_menu=true;break end
+                    end
+                end
+            end
+            if ch and ((ch.from>0 or ch.to<#raw) or not in_menu) then
                 apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text)
                 ctx:refresh_non_confirmed_composition()
             else
@@ -1141,4 +1581,6 @@ function M.keys(key,ctx)
     end
     return 1
 end
+M._qp_jianpin_units=qp_jianpin_units
+M._sp_sep_units=sp_sep_units
 return M

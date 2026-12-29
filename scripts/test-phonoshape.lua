@@ -384,5 +384,479 @@ do
         local sep_words = decode.segment_words(p_sep[1], "ye'ui")
         assert(#sep_words == 2, "segment_words must not merge across explicit separator '")
         print("phonoshape: word-segmented tree invariants passed")
+
+        -- =====================================================================
+        -- M1 专项单测：（a）双拼 11 对模糊音 + algebra（explicit/lower + 精确优先）；
+        --             （b）全拼长句混打简拼 + nihaosh 保前文 + 确定性；
+        --             （c）双拼 explicit 隔音符简拼 + 完整双拼零打扰 + lower 零简拼；
+        --             （d）双拼 explicit 弱软错键橙块 + 不抢高频首选 + span pin 采纳；
+        --             （e）中英混输树 focus 透传与 commit 零污染学习表。
+        -- =====================================================================
+        local ps_mod = require("nova_phonoshape")
+
+        -- (a) 双拼 11 对内置模糊音 + 自定义 algebra 规则（explicit & lower 双模式生效，精确优先，全关零开销）
+        do
+            -- 全关时 layout.fuzzy 与 layout.qp 均为空（零开销）且不产出模糊读音。
+            local c_off = make_ctx({
+                nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_fuzzy = "", nova_algebra_dirs = "",
+                nova_plugins_gen = "m1-fz-0",
+            })
+            local l_off = assert(decode.layout(c_off))
+            assert(l_off.fuzzy == nil and l_off.qp == nil, "shuangpin fuzzy off must have zero qp overhead")
+            local p_off = decode.decode(l_off, "zsgo", {}, none, {})
+            assert(p_off[1].text ~= "中国", "zsgo must not decode to 中国 when z-zh is off")
+
+            -- 11 对内置模糊音在 explicit 与 lower 双模式下均生效，且精确读音优先。
+            local PAIR_CHECKS = {
+                { "z-zh", "zsgo", "中国", "ziji", "自己" },
+                { "c-ch", "cufa", "出发", "ceui", "测试" },
+                { "s-sh", "sijx", "世界", "siji", "司机" },
+                { "n-l",  "ljfh", "南方", "ljse", "蓝色" },
+                { "f-h",  "ffhk", "很好", "fhfa", "方法" },
+                { "r-l",  "leqy", "热情", "reqy", "热情" },
+                { "an-ang", "fjfa", "方法", "fjyi", "翻译" },
+                { "en-eng", "fgzi", "分子", "fgge", "风格" },
+                { "in-ing", "jytm", "今天", "jyji", "经济" },
+                { "ian-iang", "jdli", "建立", "jdjx", "讲解" },
+                { "uan-uang", "gdxi", "关系", "gdmy", "光明" },
+            }
+
+            local function has_text(paths_list, want)
+                for _, item in ipairs(paths_list or {}) do
+                    if item.text == want then return true end
+                end
+                return false
+            end
+
+            for _, mode in ipairs({ "explicit", "lower" }) do
+                for _, tc in ipairs(PAIR_CHECKS) do
+                    local grp, fz_in, fz_want, ex_in, ex_want = tc[1], tc[2], tc[3], tc[4], tc[5]
+                    local c_fz = make_ctx({
+                        nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                        nova_ps_aux_mode = mode, nova_fuzzy = grp, nova_algebra_dirs = "",
+                        nova_plugins_gen = "m1-fz-" .. mode .. "-" .. grp,
+                    })
+                    local l_fz = assert(decode.layout(c_fz))
+                    assert(l_fz.fuzzy and l_fz.fuzzy[grp], "expected fuzzy group " .. grp .. " active in " .. mode)
+                    local pf, covf = decode.decode(l_fz, fz_in, {}, none, {})
+                    assert(covf == #fz_in and has_text(pf, fz_want),
+                        string.format("shuangpin %s fuzzy %s: %s must contain %s (top=%s)",
+                            mode, grp, fz_in, fz_want, tostring(pf[1] and pf[1].text)))
+                    -- 精确读音优先：合法精确高频词必须保持首选。
+                    local pe, cove = decode.decode(l_fz, ex_in, {}, none, {})
+                    assert(cove == #ex_in and pe[1].text == ex_want,
+                        string.format("shuangpin %s exact priority under %s: %s expected %s, got %s",
+                            mode, grp, ex_in, ex_want, tostring(pe[1] and pe[1].text)))
+                end
+            end
+
+            -- 小鹤非法键对模糊恢复（vidb: din -> ding -> 指定）在 explicit 与 lower 双模式均生效。
+            for _, mode in ipairs({ "explicit", "lower" }) do
+                local c_fly = make_ctx({
+                    nova_ps_sp = "flypy", nova_ps_aux = "aux-zrm",
+                    nova_ps_aux_mode = mode, nova_fuzzy = "in-ing", nova_algebra_dirs = "",
+                    nova_plugins_gen = "m1-fly-" .. mode,
+                })
+                local l_fly = assert(decode.layout(c_fly))
+                local p_fly, cov_fly = decode.decode(l_fly, "vidb", {}, none, {})
+                assert(cov_fly == 4 and has_text(p_fly, "指定"),
+                    "flypy " .. mode .. " in-ing vidb must recover 指定, got " .. tostring(p_fly[1] and p_fly[1].text))
+            end
+
+            -- 自定义 algebra 插件规则在双拼 explicit/lower 均生效，清空后恢复。
+            local tmp_alg = os.tmpname()
+            os.remove(tmp_alg)
+            assert(os.execute("mkdir -p " .. tmp_alg))
+            local af = assert(io.open(tmp_alg .. "/rules.tsv", "w"))
+            af:write("syllable\tdi\tti\n")
+            af:close()
+            for _, mode in ipairs({ "explicit", "lower" }) do
+                local c_alg = make_ctx({
+                    nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                    nova_ps_aux_mode = mode, nova_fuzzy = "",
+                    nova_algebra_dirs = tmp_alg .. "/\n",
+                    nova_plugins_gen = "m1-alg-" .. mode,
+                })
+                local l_alg = assert(decode.layout(c_alg))
+                assert(l_alg.fuzzy and l_alg.fuzzy.algebra, "algebra must activate in shuangpin " .. mode)
+                local p_alg, cov_alg = decode.decode(l_alg, "diyj", {}, none, {})
+                assert(cov_alg == 4 and has_text(p_alg, "体验"),
+                    "shuangpin " .. mode .. " algebra di->ti diyj must contain 体验, got " .. tostring(p_alg[1] and p_alg[1].text))
+            end
+            os.execute("rm -rf " .. tmp_alg)
+
+            -- 悬挂尾键回归（Round 2）：lower 与 explicit 模式下开启 z-zh / an-ang 时，
+            -- 模糊音边不得吞并无引导小写尾键作辅码，必须保留精确读音候选与悬挂尾键。
+            for _, mode in ipairs({ "lower", "explicit" }) do
+                local c_zz = make_ctx({
+                    nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                    nova_ps_aux_mode = mode, nova_fuzzy = "z-zh", nova_algebra_dirs = "",
+                    nova_plugins_gen = "m1-hang-zz-" .. mode,
+                })
+                local l_zz = assert(decode.layout(c_zz))
+                for _, odd in ipairs({ "zgz", "zgr" }) do
+                    local tail_ch = odd:sub(-1)
+                    local ph, covh = decode.decode(l_zz, odd, {}, none, {})
+                    assert(covh == 2 and ph[1].tail == tail_ch,
+                        string.format("shuangpin %s z-zh %s must keep hanging %s (cov=%d, tail=%s)",
+                            mode, odd, tail_ch, covh, tostring(ph[1] and ph[1].tail)))
+                    assert(has_text(ph, "增" .. tail_ch) and has_text(ph, "曾" .. tail_ch),
+                        string.format("shuangpin %s z-zh %s must preserve exact zeng candidates", mode, odd))
+                end
+
+                local c_aa = make_ctx({
+                    nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                    nova_ps_aux_mode = mode, nova_fuzzy = "an-ang", nova_algebra_dirs = "",
+                    nova_plugins_gen = "m1-hang-aa-" .. mode,
+                })
+                local l_aa = assert(decode.layout(c_aa))
+                local pfj, covfj = decode.decode(l_aa, "fjr", {}, none, {})
+                if mode == "explicit" then
+                    assert(covfj == 2 and pfj[1].text == "反r" and has_text(pfj, "放r"),
+                        "explicit an-ang fjr must keep exact 反r first + fuzzy 放r")
+                else
+                    assert(covfj == 3 and pfj[1].text == "仮" and not has_text(pfj, "仿"),
+                        "lower an-ang fjr must not let fuzzy fang swallow bare aux r: got " .. tostring(pfj[1] and pfj[1].text))
+                end
+            end
+            print("phonoshape: M1 shuangpin 11-pair fuzzy + algebra (explicit/lower + exact priority + hanging-key) passed")
+        end
+
+        -- 辅助：构建可测试 nova_phonoshape.translate / keys / commit 的轻量模拟环境。
+        local function make_ps_env(props, opts, jp_dict)
+            local ctx = make_ctx(props, opts)
+            ctx.input = ""
+            ctx.caret_pos = 0
+            ctx._committed = nil
+            ctx._refreshed = 0
+            ctx._selected = nil
+            ctx.composition = {
+                _seg = nil,
+                empty = function(self) return self._seg == nil end,
+                back = function(self) return self._seg end,
+            }
+            function ctx:commit()
+                local seg = self.composition._seg
+                local top = seg and seg.menu and seg.menu:get_candidate_at(0)
+                self._committed = top and top.text or self.input
+                ps_mod.commit(self)
+            end
+            function ctx:get_commit_text() return self._committed or "" end
+            function ctx:refresh_non_confirmed_composition() self._refreshed = self._refreshed + 1 end
+            function ctx:select(idx) self._selected = idx end
+            function ctx:clear() self.input = "" end
+            function ctx:push_input(s) self.input = self.input .. s end
+            function ctx:pop_input(n) self.input = self.input:sub(1, #self.input - n) end
+
+            local tr = {
+                query = function(_, code, _)
+                    local list = jp_dict and jp_dict[code] or {}
+                    return {
+                        iter = function()
+                            local idx = 0
+                            return function()
+                                idx = idx + 1
+                                local item = list[idx]
+                                if not item then return nil end
+                                if type(item) == "string" then
+                                    return { text = item, _end = #code, type = "table" }
+                                end
+                                return { text = item.text, _end = #code, type = item.type or "table" }
+                            end
+                        end,
+                    }
+                end,
+            }
+            return { engine = { context = ctx }, jp_translator = tr }, ctx
+        end
+
+        local function run_translate(env, ctx, raw)
+            ctx.input = raw
+            local yielded = {}
+            local orig_yield, orig_cand, orig_seg, orig_set = _G.yield, _G.Candidate, _G.Segment, _G.Set
+            _G.yield = function(c) yielded[#yielded + 1] = c end
+            _G.Candidate = function(t, s, e, text, comment)
+                return { type = t, _start = s, _end = e, text = text, comment = comment }
+            end
+            _G.Segment = function(s, e) return { _start = s, _end = e, tags = {} } end
+            _G.Set = function(list)
+                local set = {}
+                for _, v in ipairs(list) do set[v] = true end
+                return set
+            end
+            local seg = {
+                _start = 0, _end = #raw,
+                has_tag = function(_, name) return name == "nova_ps" end,
+                menu = {
+                    prepare = function(_, n) return math.min(n, #yielded) end,
+                    get_candidate_at = function(_, idx) return yielded[idx + 1] end,
+                },
+            }
+            ctx.composition._seg = seg
+            local ok, err = pcall(ps_mod.translate, raw, seg, env)
+            _G.yield, _G.Candidate, _G.Segment, _G.Set = orig_yield, orig_cand, orig_seg, orig_set
+            assert(ok, err)
+            return yielded
+        end
+
+        local function make_key(keycode, shift)
+            return {
+                keycode = keycode,
+                release = function() return false end,
+                super = function() return false end,
+                alt = function() return false end,
+                ctrl = function() return false end,
+                shift = function() return shift == true end,
+            }
+        end
+
+        -- (b) 全拼长句混打简拼（woxiangqubj / zhonggr / wmjtzmq / nihaosh 不误触 / 确定性 / Tab 改字）
+        do
+            local qp_code = assert(decode.layout(c_qp)).qp.code
+            -- 100% 确定性切分校验 + nihaosh 不触发简拼。
+            local u1 = assert(ps_mod._qp_jianpin_units(qp_code, "woxiangqubj"))
+            local u2 = assert(ps_mod._qp_jianpin_units(qp_code, "woxiangqubj"))
+            assert(#u1 == 5 and #u2 == 5)
+            for i = 1, 5 do
+                assert(u1[i].from == u2[i].from and u1[i].to == u2[i].to and u1[i].z == u2[i].z)
+            end
+            assert(u1[4].z == "bV" and u1[4].is_abbr and u1[5].z == "jV" and u1[5].is_abbr)
+            assert(ps_mod._qp_jianpin_units(qp_code, "nihaosh") == nil, "nihaosh trailing single initial must not trigger jianpin")
+            assert(ps_mod._qp_jianpin_units(qp_code, "woxiangqub") == nil, "woxiangqub trailing single initial must not trigger jianpin")
+
+            local jp_dict = {
+                ["bVjV"] = { "北京", "比较", "不仅", "背景" },
+                ["vsgVrV"] = { { text = "中国人", type = "table" } },
+                ["gVrV"] = { "个人", "工人", "国人" },
+                ["wVmVjVtVzVmVqV"] = { { text = "我们今天怎么去", type = "sentence" }, { text = "我们今天怎么样", type = "sentence" } },
+                ["wVmV"] = { "我们" },
+                ["jVtV"] = { "今天" },
+                ["zVmV"] = { "怎么" },
+            }
+            local env, ctx = make_ps_env({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_plugins_gen = "m1-qp-jp",
+            }, { english = false }, jp_dict)
+
+            -- woxiangqubj -> 我想去北京，带 GPT-2 可重排类型 nova_ps 与合法 readings（woxlqu----）。
+            local cands = run_translate(env, ctx, "woxiangqubj")
+            assert(#cands >= 3 and cands[1].text == "我想去北京" and cands[1].type == "nova_ps",
+                "woxiangqubj must compose 我想去北京 as nova_ps, got " .. tostring(cands[1] and cands[1].text))
+            assert(ctx:get_property("nova_ps_readings_1") == "woxdqu----",
+                "readings_1 expected woxdqu----, got " .. tostring(ctx:get_property("nova_ps_readings_1")))
+            assert(ctx:get_property("nova_ps_proof_1") == "", "jianpin path must not write proof")
+            -- 词块树中「北京」应合并成 9..11 单块；Tab 聚焦后可按数字键改选「比较」并锁定绿块。
+            local tree_str = ctx:get_property("nova_tree")
+            assert(tree_str:find("\t9\t11\tb j\t北京", 1, true), "tree must group 北京 as [9,11] block: " .. tree_str)
+            -- 计算块数，Tab 移到末块（北京）并按 1 选「比较」。
+            local block_cnt = 0
+            for _ in tree_str:gmatch("[^\n]+") do block_cnt = block_cnt + 1 end
+            ctx:set_property("nova_ps_focus", tostring(block_cnt))
+            ctx:set_property("nova_ps_focus_text", "我想去北京")
+            run_translate(env, ctx, "woxiangqubj")
+            local ftree = ctx:get_property("nova_tree")
+            assert(ftree:find("比较", 1, true), "focused 北京 block must offer 比较 alt: " .. ftree)
+            assert(ps_mod.keys(make_key(49), ctx) == 1)
+            assert(ctx:get_property("nova_ps_pins"):find("9:11:比较", 1, true),
+                "picking 比较 must write span pin 9:11:比较, got " .. ctx:get_property("nova_ps_pins"))
+            local pinned_cands = run_translate(env, ctx, "woxiangqubj")
+            assert(pinned_cands[1].text == "我想去比较",
+                "after pinning 比较, woxiangqubj must decode 我想去比较, got " .. tostring(pinned_cands[1] and pinned_cands[1].text))
+            assert(ctx:get_property("nova_tree"):find("1a0\t9\t11\t", 1, true), "pinned 比较 must render green 1a0")
+
+            -- zhonggr -> 邻字吸收成 中国人（而非 中个人）。
+            ctx:set_property("nova_ps_pins", "")
+            ctx:set_property("nova_ps_focus", "")
+            local c_zgr = run_translate(env, ctx, "zhonggr")
+            assert(c_zgr[1].text == "中国人", "zhonggr must absorb zhong into 中国人, got " .. tostring(c_zgr[1] and c_zgr[1].text))
+
+            -- wmjtzmq -> 我们今天怎么去，按词块拆成 我们 | 今天 | 怎么 | 去。
+            local c_wm = run_translate(env, ctx, "wmjtzmq")
+            assert(c_wm[1].text == "我们今天怎么去", "wmjtzmq -> 我们今天怎么去")
+            local wm_tree = ctx:get_property("nova_tree")
+            assert(wm_tree:find("\t0\t2\t", 1, true) and wm_tree:find("\t2\t4\t", 1, true) and wm_tree:find("\t4\t6\t", 1, true),
+                "wmjtzmq must group into 我们|今天|怎么|去 blocks: " .. wm_tree)
+
+            -- lower + z-zh 连续键入 zg -> zgz 经 pending 尾键路径：必须保留精确 增z/赠z/曾z，绝不出 踭/䟓。
+            local env_hz, ctx_hz = make_ps_env({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "lower", nova_fuzzy = "z-zh", nova_algebra_dirs = "",
+                nova_plugins_gen = "m1-hang-pending",
+            }, { english = false }, {})
+            run_translate(env_hz, ctx_hz, "zg")
+            local c_zgz = run_translate(env_hz, ctx_hz, "zgz")
+            local saw_zeng, saw_garbage = false, false
+            for _, c in ipairs(c_zgz) do
+                if c.text == "增z" or c.text == "曾z" then saw_zeng = true end
+                if c.text == "踭" or c.text == "䟓" then saw_garbage = true end
+            end
+            assert(saw_zeng and not saw_garbage,
+                "lower z-zh zg->zgz pending must preserve exact 增z/曾z and never emit fuzzy bare-aux 踭/䟓")
+
+            -- wmjtzmq 在 english=true 下同样输出覆盖 0..7 且无 t 标记的中文简拼树，配合 nova_english 保中文首选。
+            local env_qpe, ctx_qpe = make_ps_env({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_plugins_gen = "m1-qp-jp-en",
+            }, { english = true }, jp_dict)
+            local c_wme = run_translate(env_qpe, ctx_qpe, "wmjtzmq")
+            assert(c_wme[1].text == "我们今天怎么去", "wmjtzmq with english=true must yield 我们今天怎么去")
+            local wme_tree = ctx_qpe:get_property("nova_tree")
+            assert(not ("\n" .. wme_tree):find("\n[^\t]*t[^\t]*\t") and wme_tree:find("\t6\t7\t", 1, true),
+                "wmjtzmq tree must cover 0..7 without t flag: " .. wme_tree)
+
+            -- nihaosh：先打 nihao 建立历史，再打 nihaosh 必须走 pending 保前文「你好」+ 尾块 sh，不误触发简拼。
+            run_translate(env, ctx, "nihao")
+            local c_sh = run_translate(env, ctx, "nihaosh")
+            assert(c_sh[1].text == "你好" and ctx:get_property("nova_tree"):find("0ta0\t5\t7\tsh\tsh", 1, true),
+                "nihaosh must preserve 你好 + tail sh via pending, got text=" .. tostring(c_sh[1] and c_sh[1].text)
+                .. " tree=" .. ctx:get_property("nova_tree"))
+            print("phonoshape: M1 quanpin mixed jianpin (woxiangqubj/zhonggr/wmjtzmq/nihaosh/Tab-pin) passed")
+        end
+
+        -- (c) 双拼 explicit 隔音符简拼（wo'm -> 我们）+ 完整双拼零打扰 + lower 零简拼
+        do
+            local jp_dict = {
+                ["womV"] = { "我们", "我没" },
+                ["zVgVrV"] = { { text = "中国人", type = "table" } },
+                ["nVhV"] = { "你好" },
+                ["nViVhVkV"] = { "你吃喝看" },
+            }
+            local env_sp, ctx_sp = make_ps_env({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_plugins_gen = "m1-sp-jp",
+            }, { english = false }, jp_dict)
+
+            -- wo'm -> 我们
+            local c_wom = run_translate(env_sp, ctx_sp, "wo'm")
+            assert(c_wom[1].text == "我们", "sp explicit wo'm -> 我们, got " .. tostring(c_wom[1] and c_wom[1].text))
+            -- zgr -> 中国人
+            local c_zgr = run_translate(env_sp, ctx_sp, "zgr")
+            assert(c_zgr[1].text == "中国人", "sp explicit zgr -> 中国人, got " .. tostring(c_zgr[1] and c_zgr[1].text))
+            -- 完整双拼零打扰：nihk 与 ye'ui 完全不进入简拼。
+            local c_nihk = run_translate(env_sp, ctx_sp, "nihk")
+            assert(c_nihk[1].text == "你好" and not ctx_sp:get_property("nova_ps_text_2"):find("你吃喝看", 1, true))
+            local c_yeui = run_translate(env_sp, ctx_sp, "ye'ui")
+            assert(c_yeui[1].text == "也是" or c_yeui[1].text == "夜市" or utf8.len(c_yeui[1].text) == 2)
+            assert(ps_mod._sp_sep_units(decode.layout(ctx_sp), "ye'ui") == nil, "ye'ui complete sp must return nil")
+
+            -- lower 模式零简拼：wo'm 与 zgr 不触发简拼。
+            local env_lo, ctx_lo = make_ps_env({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "lower", nova_plugins_gen = "m1-sp-lo",
+            }, { english = false }, jp_dict)
+            local c_lo_wom = run_translate(env_lo, ctx_lo, "wo'm")
+            assert(c_lo_wom[1].text ~= "我们", "lower mode must not trigger jianpin on wo'm")
+            local c_lo_zgr = run_translate(env_lo, ctx_lo, "zgr")
+            assert(c_lo_zgr[1].text ~= "中国人", "lower mode must not trigger jianpin on zgr")
+            print("phonoshape: M1 shuangpin explicit separator/odd jianpin + complete-sp/lower zero-interference passed")
+        end
+
+        -- (d) 双拼 explicit 弱软错键：橙块局部备选 + 不抢高频词首选 + span pin 数字键采纳 + lower 关闭
+        do
+            local env_st, ctx_st = make_ps_env({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_plugins_gen = "m1-st",
+            }, { english = false }, {})
+
+            -- 高频真词 nihk / womf / zjuide 绝不标橙也不被抢首选。
+            for _, clean_in in ipairs({ "nihk", "womf", "zjuide" }) do
+                local cs = run_translate(env_st, ctx_st, clean_in)
+                local tr_s = ctx_st:get_property("nova_tree")
+                assert(not ("\n" .. tr_s):find("\n[^\t]*u[^\t]*\t"), clean_in .. " high-freq word must not get orange soft-typo: " .. tr_s)
+                assert(#cs >= 1)
+            end
+
+            -- nihj（ni+hj=你含，j 邻键 k -> hk -> 你好）：首选保持「你含」，块 2 标橙挂局部备选「你好 [0..4]」。
+            local c_nihj = run_translate(env_st, ctx_st, "nihj")
+            assert(c_nihj[1].text == "你含", "soft-typo must NOT steal paths[1]: got " .. tostring(c_nihj[1] and c_nihj[1].text))
+            local t_nihj = ctx_st:get_property("nova_tree")
+            assert(t_nihj:find("0oua0\t2\t4\thj\t含\031\t你好\031\0314\0310", 1, true),
+                "nihj must hang orange local alt 你好[0..4] on block 2: " .. t_nihj)
+
+            -- 按数字键 1 采纳软错键多字词「你好」，写入 span pin 0:4:你好并干净刷新。
+            assert(ps_mod.keys(make_key(49), ctx_st) == 1)
+            assert(ctx_st:get_property("nova_ps_pins") == "0:4:你好",
+                "expected span pin 0:4:你好, got " .. ctx_st:get_property("nova_ps_pins"))
+            local c_adopted = run_translate(env_st, ctx_st, "nihj")
+            assert(c_adopted[1].text == "你好", "after span pin, nihj must decode 你好, got " .. tostring(c_adopted[1] and c_adopted[1].text))
+            assert(ctx_st:get_property("nova_tree"):find("1a0\t0\t4\tnihj \t你好", 1, true),
+                "adopted soft-typo word must render green 1a0: " .. ctx_st:get_property("nova_tree"))
+            -- 续打 ma（nihjma）保持前面锁定「你好」并正常接出「吗」->「你好吗」。
+            local c_cont = run_translate(env_st, ctx_st, "nihjma")
+            assert(c_cont[1].text == "你好吗", "continuing after span pin nihjma -> 你好吗, got " .. tostring(c_cont[1] and c_cont[1].text))
+
+            -- 句中场景 womfnihj（我们 + 你 + 含）：数字键 1 锁定 4:8:你好，保住前面「我们」->「我们你好」。
+            ctx_st:set_property("nova_ps_pins", "")
+            ctx_st:set_property("nova_ps_focus", "")
+            local c_mid = run_translate(env_st, ctx_st, "womfnihj")
+            assert(c_mid[1].text == "我们你含", "womfnihj top must remain 我们你含")
+            assert(ctx_st:get_property("nova_tree"):find("0oua0\t6\t8\thj\t含\031\t你好\031\0318\0314", 1, true),
+                "womfnihj must hang 你好[4..8] on block 3: " .. ctx_st:get_property("nova_tree"))
+            assert(ps_mod.keys(make_key(49), ctx_st) == 1)
+            assert(ctx_st:get_property("nova_ps_pins") == "4:8:你好")
+            local c_mid2 = run_translate(env_st, ctx_st, "womfnihj")
+            assert(c_mid2[1].text == "我们你好", "womfnihj after adopt -> 我们你好, got " .. tostring(c_mid2[1] and c_mid2[1].text))
+
+            -- lower 模式必须关闭弱软错键。
+            local env_st_lo, ctx_st_lo = make_ps_env({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "lower", nova_plugins_gen = "m1-st-lo",
+            }, { english = false }, {})
+            run_translate(env_st_lo, ctx_st_lo, "nihj")
+            assert(not ctx_st_lo:get_property("nova_tree"):find("你好", 1, true),
+                "lower mode must not emit soft-typo alt 你好")
+            print("phonoshape: M1 shuangpin soft-typo orange local alts + span pin adoption passed")
+        end
+
+        -- (e) 与中英混输树兼容：compose() 保留混输 focus 不提前清零；commit() 含 0e 块时不写入学习表。
+        do
+            local env_en, ctx_en = make_ps_env({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_plugins_gen = "m1-en-compat",
+            }, { english = true }, {})
+            -- 模拟混输树有 3 块（含 0ea0 英文块），compose() 自身只解出前 2 块但用户 Tab 到第 3 块。
+            ctx_en:set_property("nova_ps_focus", "3")
+            run_translate(env_en, ctx_en, "woPDysgithub")
+            assert(ctx_en:get_property("nova_ps_focus") == "3",
+                "compose() must preserve nova_ps_focus for downstream nova_english mixed tree, got " .. ctx_en:get_property("nova_ps_focus"))
+            -- 模拟 nova_english 写入含 0ea0 的混输树后按 Tab，displayed() 必须包含英文块。
+            ctx_en:set_property("nova_ps_focus", "")
+            ctx_en:set_property("nova_tree", "0a0\t0\t4\twoPD \t我\031\n0a0\t4\t6\tys\t用\031\t永\031\0316\0314\n0ea0\t6\t12\tgithub\tgithub\031")
+            assert(ps_mod.keys(make_key(0xff09), ctx_en) == 1 and ctx_en:get_property("nova_ps_focus") == "1")
+            assert(ps_mod.keys(make_key(0xff09), ctx_en) == 1 and ctx_en:get_property("nova_ps_focus") == "2")
+            assert(ps_mod.keys(make_key(0xff09), ctx_en) == 1 and ctx_en:get_property("nova_ps_focus") == "3",
+                "Tab must traverse into 0ea0 english block")
+            -- 回到块 2（用）按 1 锁定「永」，仅写入 4:6:永，不损坏英文段。
+            assert(ps_mod.keys(make_key(0xff09, true), ctx_en) == 1 and ctx_en:get_property("nova_ps_focus") == "2")
+            assert(ps_mod.keys(make_key(49), ctx_en) == 1)
+            assert(ctx_en:get_property("nova_ps_pins") == "4:6:永", "pinning cn block must only write 4:6:永")
+            -- 含 0ea0 英文块时上屏 commit() 必须跳过学习表写入（即使 nova_ps_pick/proof 仍有残留也不污染）。
+            local tmp_user = os.tmpname()
+            os.remove(tmp_user)
+            assert(os.execute("mkdir -p " .. tmp_user))
+            local orig_user_dir = _G.rime_api.get_user_data_dir
+            _G.rime_api.get_user_data_dir = function() return tmp_user end
+            ctx_en.input = "woPDysgithub"
+            ctx_en:set_property("nova_tree_input", "woPDysgithub")
+            ctx_en:set_property("nova_ps_pick", "1")
+            ctx_en:set_property("nova_ps_text_1", "我用github")
+            ctx_en:set_property("nova_ps_proof_1", "zrm:zrm\two\two\t我")
+            ctx_en._committed = "我用github"
+            ps_mod.commit(ctx_en)
+            local leaked = io.open(tmp_user .. "/nova_phonoshape_choices.tsv", "r")
+            assert(leaked == nil, "commit with 0ea0 english block must never write nova_phonoshape_choices.tsv")
+            _G.rime_api.get_user_data_dir = orig_user_dir
+            os.execute("rm -rf " .. tmp_user)
+            print("phonoshape: M1 english mixed-tree Tab/focus/pin/commit-isolation compatibility passed")
+        end
     end
 end

@@ -347,4 +347,429 @@ do
         assert(out[1]:sub(-#want) == want, raw .. ": " .. out[1])
     end
 end
+
+-- 智能音形 M1 中英混输专项回归：
+--   1. 显式模式（双拼 & 全拼 explicit）句中「辅助码 + 英文」并存（大写、`、;、[、后置 /、前置 /、'）；
+--   2. 混输树内 Tab 聚焦与 nova_ps_pins 锁定中文块，保住 0ea0 英文块与列对齐，且清 nova_ps_pick 不污染中文学习表；
+--   3. lower 模式暂停纯小写英文，而首字母大写/URL/iOS 等非纯小写直出不受阻。
+do
+    local saved_ps_mod = package.loaded["nova_ps_decode"]
+    local saved_shared = rime_api.get_shared_data_dir
+    local saved_user = rime_api.get_user_data_dir
+
+    -- 读取真实小鹤双拼表与全拼表构建轻量确定性 nova_ps_decode 桩（CI 无 phonoshape.idx 时也能完整验证）。
+    local flypy_map = {}
+    local ff = assert(io.open("plugins/flypy/keys.tsv", "r"))
+    for line in ff:lines() do
+        local pair, py = line:match("^([a-z;][a-z;])\t([a-z]+)")
+        if pair then flypy_map[pair] = py end
+    end
+    ff:close()
+    local qp_tbl = q._load()
+    local aux_chars = {
+        wo = { { "我", "pd" }, { "握", "fd" }, { "卧", "xb" } },
+        ys = { { "用", "kf" }, { "拥", "fu" }, { "永", "ds" } },
+        ni = { { "你", "re" }, { "拟", "fr" }, { "泥", "dn" } },
+        hc = { { "好", "nz" }, { "号", "kz" }, { "豪", "wk" } },
+        hk = { { "好", "nz" }, { "号", "kz" }, { "豪", "wk" } },
+        hf = { { "很", "rg" }, { "恨", "ug" } },
+        ve = { { "这", "wz" }, { "着", "yz" } },
+        ge = { { "个", "rs" }, { "各", "wk" } },
+        ba = { { "把", "fb" }, { "吧", "kb" } },
+        ma = { { "码", "sm" }, { "马", "ma" }, { "吗", "km" } },
+        ke = { { "可", "dk" }, { "克", "sk" } },
+        xx = { { "写", "mx" }, { "谢", "yx" } },
+        dl = { { "代", "rd" }, { "带", "jd" } },
+    }
+    local function mock_decode()
+        local M = {}
+        function M.layout(c)
+            local sp = c:get_property("nova_ps_sp") or ""
+            if sp == "" then return nil end
+            local is_qp = sp == "quanpin"
+            local raw_mode = c:get_property("nova_ps_aux_mode") or ""
+            local mode = (is_qp or raw_mode == "explicit") and "explicit" or "lower"
+            local raw_lead = c:get_property("nova_ps_lead") or ""
+            local lead = (mode == "explicit" and (raw_lead == ";" or raw_lead == "[" or raw_lead == "/")) and raw_lead or ""
+            return {
+                name = sp .. ":zrm", sp_id = sp, aux_id = "aux-zrm", is_quanpin = is_qp,
+                sp = not is_qp and flypy_map or nil, qp = qp_tbl,
+                codes = qp_tbl.code, mode = mode, lead = lead,
+                postfix_slash = not (mode == "explicit" and lead == "/"),
+                fuzzy = (c:get_property("nova_fuzzy") or "") ~= "" and { ["z-zh"] = true } or nil,
+            }
+        end
+        function M.sp_pair_to_zrm(c, raw)
+            local lay = M.layout(c)
+            if not lay or lay.is_quanpin or not raw or #raw == 0 or #raw % 2 ~= 0 then return nil end
+            local out = {}
+            for i = 1, #raw, 2 do
+                local py = lay.sp[raw:sub(i, i + 1)]
+                local z = py and lay.codes[py]
+                if not z then return nil end
+                out[#out + 1] = z
+            end
+            return table.concat(out)
+        end
+        local function match_cands(z, aux, pin)
+            local list = aux_chars[z] or { { "字", "aa" } }
+            local out = {}
+            for _, item in ipairs(list) do
+                if (not pin or pin == item[1]) and (aux == "" or item[2]:sub(1, #aux) == aux) then
+                    out[#out + 1] = item[1]
+                end
+            end
+            return out
+        end
+        function M.decode(lay, raw, pins)
+            pins = pins or {}
+            local pos, blocks, texts = 0, {}, {}
+            while pos < #raw do
+                local py_len, z
+                if lay.is_quanpin then
+                    for l = math.min(6, #raw - pos), 1, -1 do
+                        local ch = raw:sub(pos + 1, pos + l)
+                        if ch:match("^[a-z]+$") and lay.qp.code[ch] then
+                            py_len, z = l, lay.qp.code[ch]; break
+                        end
+                    end
+                else
+                    local pair = raw:sub(pos + 1, pos + 2)
+                    local py = #pair == 2 and lay.sp[pair]
+                    if py and lay.codes[py] then py_len, z = 2, lay.codes[py] end
+                end
+                if not z then break end
+                local rest = raw:sub(pos + py_len + 1)
+                local first_ch = rest:sub(1, 1)
+                local tick = first_ch == "`" or (lay.lead ~= "" and first_ch == lay.lead)
+                if tick then rest = rest:sub(2) end
+                local upper = not tick and rest:match("^%u") ~= nil
+                local aux_len = #(rest:match(upper and "^%u%u?" or "^%l%l?") or "")
+                if not upper and not tick and aux_len > 0 then
+                    local after_aux = rest:sub(aux_len + 1, aux_len + 1)
+                    if not (lay.postfix_slash and after_aux == "/") then aux_len = 0 end
+                end
+                local aux = rest:sub(1, aux_len):lower()
+                local at = pos + py_len + aux_len + (tick and 1 or 0)
+                local mark = raw:sub(at + 1, at + 1)
+                local is_slash = lay.postfix_slash and mark == "/" and aux_len > 0
+                local stop = at + ((mark == "'" or is_slash) and 1 or 0)
+                local pin = pins[pos] and pins[pos].to == stop and pins[pos].text or nil
+                local cands = match_cands(z, aux, pin)
+                if #cands == 0 then break end
+                local ch_entries = {}
+                for idx, ch in ipairs(cands) do ch_entries[idx] = { ch, 1000 - idx } end
+                blocks[#blocks + 1] = {
+                    edge = { from = pos, to = stop, py_len = py_len, z = z, aux = aux,
+                             force = (upper or tick or is_slash), pin = pin, chars = ch_entries },
+                    text = cands[1],
+                }
+                texts[#texts + 1] = cands[1]
+                pos = stop
+            end
+            local tail = raw:sub(pos + 1)
+            local path = { text = table.concat(texts) .. tail, blocks = blocks, tail = tail, score = 0 }
+            return { path }, pos
+        end
+        function M.segment_words(path)
+            local out = {}
+            for i, b in ipairs(path.blocks or {}) do
+                out[#out + 1] = {
+                    first = i, last = i, from = b.edge.from, to = b.edge.to,
+                    text = b.text, z = b.edge.z, pinned = b.edge.pin ~= nil,
+                }
+            end
+            return out
+        end
+        function M.word_alts(lay, blocks, first, last, exclude, limit)
+            local out, seen = {}, {}
+            if type(exclude) == "table" then for k in pairs(exclude) do seen[k] = true end
+            elseif exclude then seen[exclude] = true end
+            if first == last then
+                for _, item in ipairs(blocks[first].edge.chars or {}) do
+                    if not seen[item[1]] and #out < (limit or 8) then
+                        seen[item[1]] = true; out[#out + 1] = item[1]
+                    end
+                end
+            end
+            return out
+        end
+        return M
+    end
+
+    package.loaded["nova_ps_decode"] = mock_decode()
+    local function run_ps(sp, mode, lead, raw, tree, extra_props, extra_opts)
+        context.options = { english = true }
+        for k, v in pairs(extra_opts or {}) do context.options[k] = v end
+        context.input = raw
+        seg = { _start = 0, _end = #raw, has_tag = function(_, tag) return tag == "nova_ps" end }
+        local props = {
+            nova_layout_type = "phonoshape",
+            nova_ps_sp = sp,
+            nova_ps_aux = "aux-zrm",
+            nova_ps_aux_mode = mode,
+            nova_ps_lead = lead or "",
+            nova_tree = tree or ("0a0\t0\t" .. #raw .. "\t" .. raw .. "\t音形中文\31"),
+            nova_ps_pick = "1",
+        }
+        for k, v in pairs(extra_props or {}) do props[k] = v end
+        context.properties = props
+        local candidates = {}
+        yield = function(c) candidates[#candidates + 1] = c end
+        english.func(stream({ Candidate("nova_ps", 0, #raw, "音形中文") }), env)
+        n = n + 1
+        return candidates, context.properties.nova_tree, context.properties
+    end
+
+    -- 1. 双拼 explicit：大写、`、;、[、后置 /、前置 / + 英文并存（含句中与句首英文、pending 英文前缀）
+    for _, case in ipairs({
+        { raw = "woPDysgithub", lead = "", want = "我用github", en_from = 6, en_to = 12, col4_1 = "woPD " },
+        { raw = "wo`pdysgithub", lead = "", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wo`pd " },
+        { raw = "wo;pdysgithub", lead = ";", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wo;pd " },
+        { raw = "wo[pdysgithub", lead = "[", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wo[pd " },
+        { raw = "wopd/ysgithub", lead = "", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wopd/ " },
+        { raw = "wo/pdysgithub", lead = "/", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wo/pd " },
+    }) do
+        local cands, t, props = run_ps("flypy", "explicit", case.lead, case.raw)
+        assert(cands[1].text == case.want, case.raw .. " -> " .. tostring(cands[1].text))
+        assert(props.nova_ps_pick == "", case.raw .. " must clear nova_ps_pick")
+        local blks = parse_lines(t)
+        assert(#blks == 3, case.raw .. " expected 3 blocks, got " .. #blks)
+        assert(blks[1].fields[4] == case.col4_1, case.raw .. " col4: '" .. tostring(blks[1].fields[4]) .. "'")
+        assert(blks[3].flags == "0ea0" and blks[3].from == case.en_from and blks[3].to == case.en_to and blks[3].text == "github",
+               case.raw .. " missing 0ea0 github: " .. tostring(t))
+    end
+
+    -- 句中英文 + 前后中文均有辅助码
+    do
+        local cands, t = run_ps("flypy", "explicit", "", "woPDysgithubhfRG")
+        assert(cands[1].text == "我用github很", "mid-en woPDysgithubhfRG: " .. cands[1].text)
+        local blks = parse_lines(t)
+        assert(#blks == 4 and blks[3].flags == "0ea0" and blks[3].text == "github" and blks[4].text == "很")
+    end
+
+    -- 句首英文 + 后续中文带辅助码
+    do
+        local cands, t = run_ps("flypy", "explicit", "", "githubwoPDys")
+        assert(cands[1].text == "github我用", "lead-en githubwoPDys: " .. cands[1].text)
+        local blks = parse_lines(t)
+        assert(#blks == 3 and blks[1].flags == "0ea0" and blks[1].text == "github" and blks[2].text == "我")
+    end
+
+    -- 末尾 5 字母英文前缀防闪烁（上游含 0ta0）
+    do
+        local up = "0a0\t0\t4\twoPD \t我\31\n0a0\t4\t6\tys\t用\31\n0ta0\t6\t11\tpytho\tpytho\31"
+        local cands, t = run_ps("flypy", "explicit", "", "woPDyspytho", up)
+        assert(cands[1].text == "我用pytho", "pending woPDyspytho: " .. cands[1].text)
+        assert(t:find("0ea0\t6\t11\tpytho\tpytho\31", 1, true), "pending pytho should be 0ea0: " .. t)
+    end
+
+    -- 纯中文辅助码（含形似英文的辅助码 OK/IT/`ok/;ok/ok/）与合法双拼不误触发
+    for _, pure_cn in ipairs({ "woPDys", "woIT", "wo`ok", "wo;ok", "wook/" }) do
+        local lead = pure_cn:find(";", 1, true) and ";" or ""
+        local up = "0a0\t0\t" .. #pure_cn .. "\t" .. pure_cn .. "\t音形中文\31"
+        local cands, t = run_ps("flypy", "explicit", lead, pure_cn, up)
+        assert(cands[1].text == "音形中文" and t == up, pure_cn .. " must stay Chinese")
+    end
+    do
+        local cands, t = run_ps("flypy", "explicit", "", "make", "0a0\t0\t4\tmake\t马克\31")
+        assert(cands[1].text == "音形中文" and cands[2].text == "make", "flypy ps make keeps Chinese #1")
+        assert(t:find("0oa0\t0\t4\tmake\t马克\31\tmake\31\0314\0310", 1, true), "make mounted in overview")
+        local cands_py, t_py = run_ps("flypy", "explicit", "", "python", "0a0\t0\t6\tpython\t音形中文\31")
+        assert(cands_py[1].text == "python" and t_py:find("^0ea0\t0\t6\tpython\tpython\31"), "flypy ps python promoted")
+    end
+
+    -- 2. 全拼智能音形（nova_ps_sp = "quanpin"）辅助码 + 英文、隔音符与半截音节边界
+    for _, case in ipairs({
+        { raw = "ni`rehaopython", lead = "", want = "你好python", en_from = 8, en_to = 14 },
+        { raw = "niREhaopython", lead = "", want = "你好python", en_from = 7, en_to = 13 },
+        { raw = "ni;rehaopython", lead = ";", want = "你好python", en_from = 8, en_to = 14 },
+        { raw = "nire/haopython", lead = "", want = "你好python", en_from = 8, en_to = 14 },
+        { raw = "woyongpython", lead = "", want = "我用python", en_from = 6, en_to = 12 },
+        { raw = "ni`rehaopythonxiedaima", lead = "", want = "你好python写代码", en_from = 8, en_to = 14 },
+        { raw = "ba'nova", lead = "", want = "把nova", en_from = 3, en_to = 7 },
+        { raw = "zhegegithub", lead = "", want = "这个github", en_from = 5, en_to = 11 },
+    }) do
+        local cands, t = run_ps("quanpin", "explicit", case.lead, case.raw)
+        assert(cands[1].text == case.want, "qp ps " .. case.raw .. " -> " .. tostring(cands[1].text))
+        local blks = parse_lines(t)
+        local found_en = false
+        for _, b in ipairs(blks) do
+            if b.flags == "0ea0" and b.from == case.en_from and b.to == case.en_to then found_en = true end
+        end
+        assert(found_en, "qp ps " .. case.raw .. " missing 0ea0 block: " .. t)
+    end
+    for _, non_en in ipairs({ "nihaosh", "niREhao", "woxiangqubj", "ba'nov", "niREhenhoo" }) do
+        local up = "0a0\t0\t" .. #non_en .. "\t" .. non_en .. "\t音形中文\31"
+        local cands, t = run_ps("quanpin", "explicit", "", non_en, up)
+        assert(cands[1].text == "音形中文" and t == up, "qp ps " .. non_en .. " must stay Chinese")
+    end
+    -- 全拼简拼整句覆盖整串（如 wmjtzmq -> 我们今天怎么去）时，即使 english=true 也不得用非词表原串抢首选；
+    -- 同时未解出中文的英文词/前缀（python/github/pyth）仍正常出英文。
+    do
+        local jp_tree = "0a0\t0\t4\tw m j t\t我们今天\31\n0a0\t4\t7\tz m q\t怎么去\31"
+        context.options = { english = true }
+        context.input = "wmjtzmq"
+        seg = { _start = 0, _end = 7, has_tag = function(_, tag) return tag == "nova_ps" end }
+        context.properties = {
+            nova_layout_type = "phonoshape", nova_ps_sp = "quanpin", nova_ps_aux_mode = "explicit",
+            nova_tree = jp_tree, nova_ps_pick = "1",
+        }
+        local cands = {}
+        yield = function(c) cands[#cands + 1] = c end
+        english.func(stream({ Candidate("nova_ps", 0, 7, "我们今天怎么去") }), env)
+        assert(cands[1].text == "我们今天怎么去", "qp ps wmjtzmq must keep Chinese #1, got " .. tostring(cands[1].text))
+        assert(context.properties.nova_tree == jp_tree, "qp ps wmjtzmq must preserve jianpin tree")
+        n = n + 1
+
+        for _, en_word in ipairs({ "python", "github", "pyth" }) do
+            local up = "0ta0\t0\t" .. #en_word .. "\t" .. en_word .. "\t" .. en_word .. "\31"
+            local c_en, t_en = run_ps("quanpin", "explicit", "", en_word, up)
+            assert(c_en[1].text == en_word and t_en:find("^0ea0\t0\t" .. #en_word .. "\t"),
+                   "qp ps " .. en_word .. " must promote to English")
+        end
+    end
+
+    -- 3. 混输树内 Tab 聚焦（nova_ps_focus）与数字锁定（nova_ps_pins）：保住 0ea0 英文块，填满全串坐标备选，不写中文学习表
+    do
+        -- Tab 聚焦第 1 块「我」（0..4）：标 0fa0，带全串坐标 0..4 局部备选，github 保持 0ea0
+        local cands, t, props = run_ps("flypy", "explicit", "", "woPDysgithub", nil, { nova_ps_focus = "1" })
+        assert(cands[1].text == "我用github" and props.nova_ps_pick == "")
+        local blks = parse_lines(t)
+        assert(blks[1].flags == "0fa0" and blks[1].fields[6] == nil, "focused single-match pd has 0 extra alts")
+    end
+    do
+        -- 用 wo`oysgithub 测试单码模糊辅：我(pd)/握(fd) 不重合，改用 woFD`? 用 ni`rhaopython（你=re, 泥=dn? 无重叠）
+        -- 改用无重码前缀 woysgithub（wo: 我/握/卧，ys: 用/拥/永），聚焦第 1 块我(0..2) 验证 word_alts 全串坐标
+        local cands, t, props = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_focus = "1" })
+        assert(cands[1].text == "我用github" and props.nova_ps_pick == "")
+        local blks = parse_lines(t)
+        assert(blks[1].flags == "0fa0" and blks[1].from == 0 and blks[1].to == 2)
+        assert(blks[1].fields[6] == "握\31\31" .. "2\31" .. "0", "focused alt full coords: " .. tostring(blks[1].fields[6]))
+        assert(blks[3].flags == "0ea0" and blks[3].text == "github", "0ea0 preserved on focus=1")
+
+        -- 数字键选「握」写入 nova_ps_pins="0:2:握"，保住 0ea0 github 且块 1 标绿 1a0，清 nova_ps_pick
+        local cands2, t2, props2 = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_pins = "0:2:握" })
+        assert(cands2[1].text == "握用github" and props2.nova_ps_pick == "", "pinned top: " .. cands2[1].text)
+        local b2 = parse_lines(t2)
+        assert(b2[1].flags == "1a0" and b2[1].text == "握", "pinned block 1 must be 1a0")
+        assert(b2[2].flags == "0a0" and b2[2].text == "用")
+        assert(b2[3].flags == "0ea0" and b2[3].text == "github", "0ea0 github preserved when pinned")
+
+        -- 锁定第 1 块后继续 Tab 聚焦第 2 块「用」（4..6，带全串坐标 2..4）
+        local cands3, t3 = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_pins = "0:2:握", nova_ps_focus = "2" })
+        assert(cands3[1].text == "握用github")
+        local b3 = parse_lines(t3)
+        assert(b3[1].flags == "1a0" and b3[2].flags == "0fa0")
+        assert(b3[2].fields[6] == "拥\31\31" .. "4\31" .. "2", "block 2 focused alt coords: " .. tostring(b3[2].fields[6]))
+        assert(b3[3].flags == "0ea0" and b3[3].text == "github")
+
+        -- 聚焦英文块（focus = 3）标 0efa0；focus 越界自动清零不丢 0ea0
+        local _, t_en_f = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_focus = "3" })
+        assert(parse_lines(t_en_f)[3].flags == "0efa0", "focused english block must carry 0efa0")
+        local _, t_oob, p_oob = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_focus = "9" })
+        assert(p_oob.nova_ps_focus == "" and parse_lines(t_oob)[3].flags == "0ea0", "oob focus clears safely")
+
+        -- 句首英文 + 后半中文带辅码且锁定中文块（偏移 -c0）：githubwoPDys + pin 6:10:我
+        local cands_lead, t_lead = run_ps("flypy", "explicit", "", "githubwoPDys", nil,
+            { nova_ps_pins = "6:10:我", nova_ps_focus = "3" })
+        assert(cands_lead[1].text == "github我用")
+        local bl_lead = parse_lines(t_lead)
+        assert(bl_lead[1].flags == "0ea0" and bl_lead[1].text == "github")
+        assert(bl_lead[2].flags == "1a0" and bl_lead[2].from == 6 and bl_lead[2].to == 10)
+        assert(bl_lead[3].flags == "0fa0" and bl_lead[3].fields[6] == "拥\31\31" .. "12\31" .. "10")
+
+        -- 英文块自身被 pin 成中文时英文让位
+        local up_pin_en = "0a0\t0\t4\twoys\t我用\31\n1a0\t4\t10\tgithub\t给图\31"
+        local cands_yield = run_ps("flypy", "explicit", "", "woysgithub", up_pin_en, { nova_ps_pins = "4:10:给图" })
+        assert(cands_yield[1].text == "音形中文", "pinning Chinese over English block must yield to Chinese")
+
+        -- 全拼混输树内 pin + focus
+        local cands_qp, t_qp = run_ps("quanpin", "explicit", "", "woyongpython", nil,
+            { nova_ps_pins = "0:2:握", nova_ps_focus = "2" })
+        assert(cands_qp[1].text == "握用python")
+        local b_qp = parse_lines(t_qp)
+        assert(b_qp[1].flags == "1a0" and b_qp[2].flags == "0fa0" and b_qp[3].flags == "0ea0")
+
+        -- 整词 pure_en（python）支持 Tab 聚焦 0efa0 与 pin 让位
+        local _, t_pure_f = run_ps("flypy", "explicit", "", "python", "0a0\t0\t6\tpython\t音形中文\31", { nova_ps_focus = "1" })
+        assert(t_pure_f:find("0efa0\t0\t6\tpython\tpython\31\t音形中文\31\0316\0310", 1, true) == 1, "pure_en focus tree: " .. t_pure_f)
+        local cands_pure_p = run_ps("flypy", "explicit", "", "python", "0a0\t0\t6\tpython\t音形中文\31", { nova_ps_pins = "0:6:音形中文" })
+        assert(cands_pure_p[1].text == "音形中文", "pure_en pinned to Chinese must yield")
+    end
+
+    -- 4. lower 模式边界：暂停纯小写英文与混输；非 nova_ps（首字母大写/URL/邮箱）及 iOS 直出不受阻
+    do
+        for _, raw in ipairs({ "python", "woysgithub", "woPDysgithub", "iOS" }) do
+            local ps_seg = { _start = 0, _end = #raw, has_tag = function(_, tag) return tag == "nova_ps" end }
+            context.options = { english = true }
+            context.properties = { nova_layout_type = "phonoshape", nova_ps_sp = "flypy", nova_ps_aux_mode = "lower" }
+            assert(english.tags_match(ps_seg, env) == false, "lower mode tags_match must pause " .. raw)
+            local up_text = raw == "iOS" and "iOS" or "音形中文"
+            local up = "0a0\t0\t" .. #raw .. "\t" .. raw .. "\t" .. up_text .. "\31"
+            local cands, t
+            if raw == "iOS" then
+                context.options = { english = true }
+                context.input = raw
+                seg = { _start = 0, _end = #raw, has_tag = function(_, tag) return tag == "nova_ps" end }
+                context.properties = { nova_layout_type = "phonoshape", nova_ps_sp = "flypy", nova_ps_aux_mode = "lower", nova_tree = up }
+                cands = {}
+                yield = function(c) cands[#cands + 1] = c end
+                english.func(stream({ Candidate("nova_ps", 0, #raw, up_text) }), env)
+                t = context.properties.nova_tree
+                n = n + 1
+            else
+                cands, t = run_ps("flypy", "lower", "", raw, up)
+            end
+            assert(cands[1].text == up_text and t == up, "lower mode must not rewrite " .. raw)
+        end
+        for _, tag in ipairs({ "uppercase", "url", "email" }) do
+            local s = { _start = 0, _end = 6, has_tag = function(_, t) return t == tag end }
+            context.options = { english = true }
+            context.properties = { nova_layout_type = "phonoshape", nova_ps_sp = "flypy", nova_ps_aux_mode = "lower" }
+            assert(english.tags_match(s, env) == true, "non-nova_ps " .. tag .. " must pass tags_match in lower mode")
+            context.input = tag == "uppercase" and "GitHub" or (tag == "url" and "https://github.com" or "a@b.com")
+            seg = { _start = 0, _end = #context.input, has_tag = function(_, t) return t == tag end }
+            local out = {}
+            yield = function(c) out[#out + 1] = c.text end
+            english.func(stream({ Candidate(tag, 0, #context.input, context.input) }), env)
+            assert(out[1] == context.input, tag .. " straight English must pass untouched")
+            n = n + 1
+        end
+    end
+
+    -- 5. 若本地存在真实 phonoshape.idx（NOVA_TEST_SHARED 或 .scratch），追加真实词典端到端验证
+    local real_shared
+    for _, cand_dir in ipairs({
+        os.getenv("NOVA_TEST_SHARED") or "",
+        "/Users/chenyibin/Documents/prj/nova-ime/nova-macos/.scratch/phonoshape-v16/Build/Products/Release/Squirrel.app/Contents/SharedSupport",
+    }) do
+        if cand_dir ~= "" then
+            local f = io.open(cand_dir .. "/nova_aux/phonoshape.idx", "rb")
+            if f then f:close(); real_shared = cand_dir; break end
+        end
+    end
+    if real_shared then
+        package.loaded["nova_ps_decode"] = nil
+        rime_api.get_shared_data_dir = function() return real_shared end
+        rime_api.get_user_data_dir = function() return "/nonexistent-nova-test-user" end
+        local real_decode = require("nova_ps_decode")
+        -- 用真实词典检验：双拼 woPDysgithub / wo`pdysgithub / wopd/ysgithub、全拼 ni`rehaopython、以及 pin/focus 联动
+        local c1, t1 = run_ps("flypy", "explicit", "", "woPDysgithub", nil, { nova_plugins_gen = "real-1" })
+        assert(c1[1].text == "我用github" and t1:find("0ea0\t6\t12\tgithub\tgithub\31", 1, true), "real flypy woPDysgithub: " .. c1[1].text)
+        local c2 = run_ps("flypy", "explicit", "", "wopd/ysgithub", nil, { nova_plugins_gen = "real-1" })
+        assert(c2[1].text == "我用github", "real flypy wopd/ysgithub: " .. c2[1].text)
+        local c3, t3 = run_ps("quanpin", "explicit", "", "ni`rehaopython", nil, { nova_plugins_gen = "real-1" })
+        assert(c3[1].text == "你好python" and t3:find("0ea0\t8\t14\tpython\tpython\31", 1, true), "real qp ni`rehaopython: " .. c3[1].text)
+        local c4, t4 = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_pins = "0:2:握", nova_ps_focus = "2", nova_plugins_gen = "real-1" })
+        assert(c4[1].text == "握用github", "real flypy pin+focus: " .. c4[1].text)
+        local b4 = parse_lines(t4)
+        assert(b4[1].flags == "1a0" and b4[2].flags == "0fa0" and b4[3].flags == "0ea0", "real pin+focus tree: " .. t4)
+        local _ = real_decode
+    end
+
+    package.loaded["nova_ps_decode"] = saved_ps_mod
+    rime_api.get_shared_data_dir = saved_shared
+    rime_api.get_user_data_dir = saved_user
+end
 print("PASS " .. n .. " English routing/tree regression cases")

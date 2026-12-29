@@ -403,7 +403,7 @@ local function build_mixed(env, raw, units, prefer_fix, state)
                     if len >= 4 and len <= max_len and (not best or len > #best.word) then
                         local sub = raw:sub(r0 + 1, spans[to].r1)
                         if words[sub] and not all_clean(units, i + 1, to) then
-                            best = { code = pre[1].code, word = sub, to = to }
+                            best = { code = pre[1].code, word = sub, to = to, r0 = r0 }
                             break
                         end
                     end
@@ -413,22 +413,24 @@ local function build_mixed(env, raw, units, prefer_fix, state)
         return best
     end
 
-    local function append_cn(parts, sp, override_code)
+    local function append_cn(parts, sp, override_code, override_r1)
         local last = parts[#parts]
         local cn_unit = { c0 = sp.c0, c1 = sp.c1, code = override_code or sp.code }
         if last and last.cn_units then
             last.cn_units[#last.cn_units + 1] = cn_unit
             last.c1 = sp.c1
+            last.r1 = override_r1 or sp.r1
             last.code = last.code .. cn_unit.code
         else
-            parts[#parts + 1] = { c0 = sp.c0, c1 = sp.c1, code = cn_unit.code, cn_units = { cn_unit } }
+            parts[#parts + 1] = { c0 = sp.c0, c1 = sp.c1, r0 = sp.r0, r1 = override_r1 or sp.r1,
+                                  code = cn_unit.code, cn_units = { cn_unit } }
         end
     end
 
     local parts, has_en, has_cn, i = {}, false, false, 1
     while i <= #units do
         local to, word = dict_match(i)
-        local en_from = i
+        local en_from, en_r0 = i, nil
         -- le 和后面的 t 碰巧拼成 let（laidaoletokyo）：下一个单元起有更长的英文词时，这个单元留给中文。
         if to and is_clean(units[i]) and i < #units then
             local _, next_word = dict_match(i + 1)
@@ -440,8 +442,8 @@ local function build_mixed(env, raw, units, prefer_fix, state)
             local s = split_match(i)
             local _, next_word = dict_match(i + 1)
             if s and (not next_word or #s.word > #next_word) and (not to or #s.word > #word) then
-                append_cn(parts, spans[i], s.code)
-                has_cn, to, word, en_from = true, s.to, s.word, i + 1
+                append_cn(parts, spans[i], s.code, s.r0)
+                has_cn, to, word, en_from, en_r0 = true, s.to, s.word, i + 1, s.r0
             end
         end
         -- 词库里没有的英文（变量名、生词）：从切不成音节的单元起，连着的切不成音节的单元算一个英文词，
@@ -477,7 +479,8 @@ local function build_mixed(env, raw, units, prefer_fix, state)
             to, word = #units, word .. units[#units].raw
         end
         if to then
-            parts[#parts + 1] = { en = word, c0 = spans[en_from].c0, c1 = spans[to].c1 }
+            parts[#parts + 1] = { en = word, c0 = spans[en_from].c0, c1 = spans[to].c1,
+                                  r0 = en_r0 or spans[en_from].r0, r1 = spans[to].r1 }
             has_en, i = true, to + 1
         else
             append_cn(parts, spans[i])
@@ -550,12 +553,13 @@ local function lexicon_run(env, units)
         end
     end
     if not best then return nil end
-    local offsets, c = {}, 0
+    local offsets, offsets_r, c, r = {}, {}, 0, 0
     for i, u in ipairs(units) do
-        offsets[i] = c
+        offsets[i], offsets_r[i] = c, r
         c = c + #u.code
+        r = r + #u.raw
     end
-    offsets[#units + 1] = c
+    offsets[#units + 1], offsets_r[#units + 1] = c, r
 
     local parts = {}
     if best.a > 1 then
@@ -567,9 +571,11 @@ local function lexicon_run(env, units)
         local sub_code = table.concat(sub)
         local t = translate(env, sub_code)
         if not t then return nil end
-        parts[#parts + 1] = { c0 = offsets[1], c1 = offsets[best.a], code = sub_code, cn_units = cn_units, text = t }
+        parts[#parts + 1] = { c0 = offsets[1], c1 = offsets[best.a], r0 = offsets_r[1], r1 = offsets_r[best.a],
+                              code = sub_code, cn_units = cn_units, text = t }
     end
-    parts[#parts + 1] = { en = best.raw, c0 = offsets[best.a], c1 = offsets[best.b + 1] }
+    parts[#parts + 1] = { en = best.raw, c0 = offsets[best.a], c1 = offsets[best.b + 1],
+                          r0 = offsets_r[best.a], r1 = offsets_r[best.b + 1] }
     if best.b < #units then
         local cn_units, sub = {}, {}
         for i = best.b + 1, #units do
@@ -579,7 +585,9 @@ local function lexicon_run(env, units)
         local sub_code = table.concat(sub)
         local t = translate(env, sub_code)
         if not t then return nil end
-        parts[#parts + 1] = { c0 = offsets[best.b + 1], c1 = offsets[#units + 1], code = sub_code, cn_units = cn_units, text = t }
+        parts[#parts + 1] = { c0 = offsets[best.b + 1], c1 = offsets[#units + 1],
+                              r0 = offsets_r[best.b + 1], r1 = offsets_r[#units + 1],
+                              code = sub_code, cn_units = cn_units, text = t }
     end
     return parts
 end
@@ -691,10 +699,11 @@ end
 
 -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
 -- 备选覆盖整串（起点 0、止在末尾），选它时 nova_tree_keys 直接在菜单里找这条候选上屏。
-local function english_tree(code, text, alts)
-    local fields = { "0ea0", "0", tostring(#code), code, text .. "\31" }
+local function english_tree(code, text, alts, focused, with_from)
+    local flags = focused and "0efa0" or "0ea0"
+    local fields = { flags, "0", tostring(#code), code, text .. "\31" }
     for _, alt in ipairs(alts) do
-        fields[#fields + 1] = alt .. "\31\31" .. #code
+        fields[#fields + 1] = with_from and (alt .. "\31\31" .. #code .. "\31" .. "0") or (alt .. "\31\31" .. #code)
     end
     return table.concat(fields, "\t")
 end
@@ -1031,6 +1040,474 @@ local function with_second(tree, len, text)
     return ok and new_tree or tree
 end
 
+local PS_SYLL_ALIAS = { nue = "nve", lue = "lve" }
+for _, initial in ipairs({ "j", "q", "x", "y" }) do
+    for _, final in ipairs({ "", "e", "an", "n" }) do
+        PS_SYLL_ALIAS[initial .. "v" .. final] = initial .. "u" .. final
+    end
+end
+
+local function ps_fuzzy_ok(groups, enabled)
+    if not groups or groups == "" then return true end
+    if not enabled then return false end
+    for g in groups:gmatch("[^,]+") do
+        if not enabled[g] then return false end
+    end
+    return true
+end
+
+local function ps_parse_pins(ctx)
+    local out = {}
+    for a, b, ch in (ctx:get_property("nova_ps_pins") or ""):gmatch("(%d+):(%d+):([^\n]+)") do
+        out[#out + 1] = { from = tonumber(a), to = tonumber(b), text = ch }
+    end
+    return out
+end
+
+local function ps_parse_locks(ctx)
+    local out = {}
+    for pos, start in (ctx:get_property("nova_ps_locks") or ""):gmatch("(%d+):(%d+)") do
+        out[tonumber(pos)] = tonumber(start)
+    end
+    return out
+end
+
+local function ps_pins_fit(pins, parts)
+    for _, pin in ipairs(pins) do
+        local fit = false
+        for _, p in ipairs(parts) do
+            if pin.from < p.c1 and pin.to > p.c0 then
+                if p.en then
+                    if pin.from == p.c0 and pin.to == p.c1 and pin.text == p.en then
+                        fit = true
+                    else
+                        return false
+                    end
+                elseif pin.from >= p.c0 and pin.to <= p.c1 then
+                    fit = true
+                else
+                    return false
+                end
+            end
+        end
+        if not fit then return false end
+    end
+    return true
+end
+
+local function ps_decode_cn(ps_decode, layout, raw, c0, c1, ps_pins, ps_locks)
+    local cn_raw = raw:sub(c0 + 1, c1)
+    local cn_pins = {}
+    for _, pin in ipairs(ps_pins or {}) do
+        if pin.from >= c0 and pin.to <= c1 then
+            cn_pins[pin.from - c0] = { to = pin.to - c0, text = pin.text }
+        end
+    end
+    local cn_locks = {}
+    for pos, start in pairs(ps_locks or {}) do
+        if pos > c0 and pos <= c1 and start >= c0 then
+            cn_locks[pos - c0] = start - c0
+        end
+    end
+    local paths, cov = ps_decode.decode(layout, cn_raw, cn_pins, function() return 0 end, {}, cn_locks)
+    if cov ~= #cn_raw or not paths or not paths[1] or paths[1].tail ~= "" then
+        return nil
+    end
+    return { raw = cn_raw, paths = paths, path = paths[1] }
+end
+
+local function qp_tokenize_for_ps(layout, w)
+    local groups = layout.fuzzy and next(layout.fuzzy) and layout.fuzzy or nil
+    local ok, units = pcall(quanpin._tokenize, w, "", false, "quanpin", groups)
+    if not ok or not units or #units == 0 then return nil end
+    return units
+end
+
+local function qp_is_clean_word(layout, w)
+    local units = qp_tokenize_for_ps(layout, w)
+    return units ~= nil and all_clean(units, 1, #units)
+end
+
+local function qp_typing_chinese(layout, w)
+    local units = qp_tokenize_for_ps(layout, w)
+    return units ~= nil and typing_chinese(units, 1, #units)
+end
+
+-- 智能音形显式模式（含全拼与双拼 explicit）：支持中文前缀/中段携带显式辅助码（大写 A-Z、`、;、[、/、'），
+-- 在词界或末尾切出纯小写英文段，并校验中文段可由 nova_ps_decode 完整解码。
+local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_locks)
+    if not layout or layout.mode ~= "explicit" or #raw < 3 then return nil end
+    local fixes, cuts = typo_alts(tree or "")
+    local n_raw = #raw
+    local lead = layout.lead or ""
+    local postfix_slash = layout.postfix_slash ~= false
+
+    local function cn_edges_at(pos)
+        local edges = {}
+        local bases = {}
+        if not layout.is_quanpin then
+            local pair = raw:sub(pos + 1, pos + 2)
+            local py = #pair == 2 and layout.sp and layout.sp[pair]
+            if py and layout.codes and layout.codes[py] then bases[1] = 2 end
+        else
+            local T = layout.qp
+            if T then
+                for py_len = 1, math.min(6, n_raw - pos) do
+                    local chunk = raw:sub(pos + 1, pos + py_len)
+                    if not chunk:match("^[a-z]+$") then break end
+                    local canon = PS_SYLL_ALIAS[chunk] or chunk
+                    local ok_syl = T.code and T.code[canon] ~= nil
+                    if not ok_syl and layout.fuzzy and T.fuzzy_typo and T.fuzzy_typo[chunk] then
+                        for _, item in pairs(T.fuzzy_typo[chunk]) do
+                            if ps_fuzzy_ok(item.groups, layout.fuzzy) then ok_syl = true; break end
+                        end
+                    end
+                    if ok_syl then bases[#bases + 1] = py_len end
+                end
+            end
+        end
+        for _, py_len in ipairs(bases) do
+            local rest = raw:sub(pos + py_len + 1)
+            local first_ch = rest:sub(1, 1)
+            local tick = first_ch == "`" or (lead ~= "" and first_ch == lead)
+            if tick then rest = rest:sub(2) end
+            local upper = not tick and rest:match("^%u") ~= nil
+            local explicit = upper or tick
+            local max_n = #(rest:match(upper and "^%u%u?" or "^%l%l?") or "")
+            local lo_n = upper and max_n or (tick and 1 or 0)
+            for n = lo_n, max_n do
+                local at = pos + py_len + n + (tick and 1 or 0)
+                local mark = raw:sub(at + 1, at + 1)
+                local is_postfix_slash = postfix_slash and mark == "/"
+                local stop = at + ((mark == "'" or is_postfix_slash) and 1 or 0)
+                local valid = (not is_postfix_slash or n > 0) and not (tick and n == 0)
+                if not explicit and n > 0 and not is_postfix_slash then valid = false end
+                if is_postfix_slash and ps_locks and ps_locks[at + 1] and ps_locks[at + 1] ~= pos then
+                    valid = false
+                end
+                if valid then
+                    local cost = 1.0 - 0.01 * py_len - (n > 0 and (0.1 * n + 0.05) or 0)
+                    edges[#edges + 1] = {
+                        from = pos, to = stop, cost = cost,
+                        clean_lower = (not explicit and not is_postfix_slash and mark ~= "'"),
+                    }
+                end
+            end
+        end
+        return edges
+    end
+
+    local function en_edges_at(pos)
+        local edges = {}
+        local after_sep = pos > 0 and raw:sub(pos, pos) == "'"
+        local tail_all = raw:sub(pos + 1)
+        if not tail_all:match("^%l") then return edges end
+        -- 先检查纯小写前缀长度，确定最长连续纯小写英文边界。
+        local lower_run = tail_all:match("^[a-z]+") or ""
+        local max_e = math.min(pos + #lower_run, pos + max_len)
+        local min_len = after_sep and 4 or (layout.is_quanpin and 2 or 3)
+        -- 双拼若末尾正处于合法长英文词头（未达 PENDING_MIN 或未判错键），不拆成更短词。
+        local block_short = false
+        if not layout.is_quanpin and #lower_run == #tail_all and #tail_all >= 4
+            and prefixes[tail_all] and not words[tail_all] and not (fixes and is_pending(tail_all, pos, cuts)) then
+            block_short = true
+        end
+        if not block_short then
+            for e = max_e, pos + min_len, -1 do
+                local w = raw:sub(pos + 1, e)
+                local match_en
+                if layout.is_quanpin then
+                    match_en = words[w] and not qp_is_clean_word(layout, w)
+                else
+                    match_en = sentence_word(w)
+                end
+                if match_en then
+                    edges[#edges + 1] = { from = pos, to = e, en = w, cost = 10000 - #w }
+                end
+            end
+        end
+        if not after_sep and #lower_run == #tail_all then
+            if layout.is_quanpin then
+                local u = #lower_run >= 3 and prefixes[lower_run] and not words[lower_run]
+                    and not qp_is_clean_word(layout, lower_run) and not qp_typing_chinese(layout, lower_run)
+                    and qp_tokenize_for_ps(layout, lower_run) or nil
+                if u and not (pos > 0 and #u == 1 and common_fix(u[1])) then
+                    edges[#edges + 1] = { from = pos, to = n_raw, en = lower_run, pending = true, cost = 10000 - #lower_run }
+                end
+            elseif fixes and is_pending(lower_run, pos, cuts) then
+                edges[#edges + 1] = { from = pos, to = n_raw, en = lower_run, pending = true, fixes = fixes, cost = 10000 - #lower_run }
+            end
+        end
+        return edges
+    end
+
+    local dp = { [0] = { cn_only = { cost = 0, segs = {} } } }
+    local function relax(pos, key, cand_state)
+        local slot = dp[pos]
+        if not slot then slot = {}; dp[pos] = slot end
+        local prev = slot[key]
+        if not prev or cand_state.cost < prev.cost - 1e-9 then
+            slot[key] = cand_state
+        end
+    end
+    local function extend_segs(segs, edge)
+        local out = { table.unpack(segs) }
+        out[#out + 1] = edge
+        return out
+    end
+
+    for pos = 0, n_raw - 1 do
+        local cur = dp[pos]
+        if cur then
+            local cn_edges = cn_edges_at(pos)
+            local en_edges = (cur.cn_only or cur.mix_cn) and en_edges_at(pos) or {}
+            if cur.cn_only then
+                for _, ce in ipairs(cn_edges) do
+                    relax(ce.to, "cn_only", { cost = cur.cn_only.cost + ce.cost, segs = extend_segs(cur.cn_only.segs, ce) })
+                end
+                for _, ee in ipairs(en_edges) do
+                    relax(ee.to, "mix_en", { cost = cur.cn_only.cost + ee.cost, segs = extend_segs(cur.cn_only.segs, ee) })
+                end
+            end
+            if cur.mix_cn then
+                for _, ce in ipairs(cn_edges) do
+                    relax(ce.to, "mix_cn", { cost = cur.mix_cn.cost + ce.cost, segs = extend_segs(cur.mix_cn.segs, ce) })
+                end
+                for _, ee in ipairs(en_edges) do
+                    relax(ee.to, "mix_en", { cost = cur.mix_cn.cost + ee.cost, segs = extend_segs(cur.mix_cn.segs, ee) })
+                end
+            end
+            if cur.mix_en then
+                for _, ce in ipairs(cn_edges) do
+                    relax(ce.to, "mix_cn", { cost = cur.mix_en.cost + ce.cost, segs = extend_segs(cur.mix_en.segs, ce) })
+                end
+            end
+        end
+    end
+
+    local done = dp[n_raw]
+    if not done then return nil end
+
+    local best_segs
+    if done.cn_only then
+        if not layout.is_quanpin then return nil end
+        -- 全拼下整串切得成中文音节时，仅检查纯小写连续音节段是否夹带 lexicon_run 英文词（如 niREhaomeeting）。
+        local segs = done.cn_only.segs
+        local i = 1
+        while i <= #segs do
+            if segs[i].clean_lower then
+                local j = i
+                while j < #segs and segs[j + 1].clean_lower do j = j + 1 end
+                if j > i then
+                    local run_start = segs[i].from
+                    local run_raw = raw:sub(run_start + 1, segs[j].to)
+                    local units = qp_tokenize_for_ps(layout, run_raw)
+                    if units then
+                        local ok_lex, lex_parts = pcall(lexicon_run, env, units)
+                        if ok_lex and lex_parts then
+                            local rebuilt = {}
+                            if run_start > 0 then
+                                rebuilt[#rebuilt + 1] = { c0 = 0, c1 = run_start }
+                            end
+                            for _, lp in ipairs(lex_parts) do
+                                local c0, c1 = run_start + lp.c0, run_start + lp.c1
+                                if lp.en then
+                                    rebuilt[#rebuilt + 1] = { en = lp.en, c0 = c0, c1 = c1 }
+                                elseif #rebuilt > 0 and not rebuilt[#rebuilt].en then
+                                    rebuilt[#rebuilt].c1 = c1
+                                else
+                                    rebuilt[#rebuilt + 1] = { c0 = c0, c1 = c1 }
+                                end
+                            end
+                            if segs[j].to < n_raw then
+                                if #rebuilt > 0 and not rebuilt[#rebuilt].en then
+                                    rebuilt[#rebuilt].c1 = n_raw
+                                else
+                                    rebuilt[#rebuilt + 1] = { c0 = segs[j].to, c1 = n_raw }
+                                end
+                            end
+                            best_segs = rebuilt
+                            break
+                        end
+                    end
+                end
+                i = j + 1
+            else
+                i = i + 1
+            end
+        end
+        if not best_segs then return nil end
+    else
+        local win = done.mix_cn
+        if done.mix_en and (not win or done.mix_en.cost < win.cost) then win = done.mix_en end
+        if not win then return nil end
+        local parts, has_cn, has_en = {}, false, false
+        for _, s in ipairs(win.segs) do
+            if s.en then
+                parts[#parts + 1] = { en = s.en, c0 = s.from, c1 = s.to, pending = s.pending, fixes = s.fixes }
+                has_en = true
+            else
+                local last = parts[#parts]
+                if last and not last.en then
+                    last.c1 = s.to
+                else
+                    parts[#parts + 1] = { c0 = s.from, c1 = s.to }
+                end
+                has_cn = true
+            end
+        end
+        if not has_cn or not has_en then return nil end
+        best_segs = parts
+    end
+
+    if not ps_pins_fit(ps_pins, best_segs) then return nil end
+    for _, p in ipairs(best_segs) do
+        if not p.en then
+            local decoded = ps_decode_cn(ps_decode, layout, raw, p.c0, p.c1, ps_pins, ps_locks)
+            if not decoded then return nil end
+            p.cn_decoded = decoded
+        end
+    end
+    return best_segs
+end
+
+-- 智能音形中英混输树构建：
+--   - 中文段用 nova_ps_decode.decode() + segment_words() 解码（落入段内的 pins 偏移 -c0 保留 1a0 绿块），
+--     第 4 列按词块内音节加空格对齐 nova-ui 变长字母行；
+--   - 英文段保留 0ea0（聚焦时 0efa0），绝不退化成中文乱码；
+--   - nova_ps_focus > 0 时给对应块标 f 并填入最多 8 条局部备选（全串坐标 from/to）。
+local function ps_build_mixed_tree(ctx, ps_decode, layout, code, parts, upstream_tree, ps_pins, ps_locks, ps_focus)
+    local upstream = parse_upstream_tree(upstream_tree)
+    local has_fixes = false
+    for _, p in ipairs(parts) do
+        if p.fixes and #p.fixes > 0 then has_fixes = true; break end
+    end
+    local blocks = {}
+    for _, p in ipairs(parts) do
+        if p.en then
+            blocks[#blocks + 1] = {
+                is_en = true, from = p.c0, to = p.c1,
+                code_col = code:sub(p.c0 + 1, p.c1), text = p.en,
+                fixes = p.fixes, pending = p.pending,
+            }
+        else
+            local slice = (ps_focus == 0 and #ps_pins == 0 and not has_fixes)
+                and upstream_slice(upstream, p.c0, p.c1) or nil
+            if slice then
+                for _, b in ipairs(slice) do
+                    blocks[#blocks + 1] = { is_raw_line = true, line = b.line, text = b.text, from = b.from, to = b.to }
+                end
+            else
+                local decoded = p.cn_decoded or ps_decode_cn(ps_decode, layout, code, p.c0, p.c1, ps_pins, ps_locks)
+                if not decoded then
+                    local cn_raw = code:sub(p.c0 + 1, p.c1)
+                    if p.c1 == #code and #cn_raw == 1 and not layout.is_quanpin then
+                        blocks[#blocks + 1] = {
+                            is_en = false, from = p.c0, to = p.c1,
+                            code_col = cn_raw .. " ", text = cn_raw,
+                        }
+                    else
+                        return nil
+                    end
+                else
+                    local seg_words = ps_decode.segment_words(decoded.path, decoded.raw)
+                    for _, w in ipairs(seg_words) do
+                        local code_parts = {}
+                        for j = w.first, w.last do
+                            local e = decoded.path.blocks[j].edge
+                            code_parts[#code_parts + 1] = decoded.raw:sub(e.from + 1, e.to)
+                        end
+                        local code_col = #code_parts > 1 and table.concat(code_parts, " ")
+                            or (#code_parts[1] ~= 2 and (code_parts[1] .. " ") or code_parts[1])
+                        blocks[#blocks + 1] = {
+                            is_en = false, from = p.c0 + w.from, to = p.c0 + w.to,
+                            code_col = code_col, text = w.text, pinned = w.pinned,
+                            word = w, path = decoded.path, paths = decoded.paths,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    if ps_focus > #blocks then
+        ps_focus = 0
+        ctx:set_property("nova_ps_focus", "")
+    end
+    local lines, texts = {}, {}
+    for k, b in ipairs(blocks) do
+        if b.is_raw_line then
+            lines[#lines + 1] = b.line
+            texts[#texts + 1] = b.text
+        else
+            local selected = (k == ps_focus)
+            if b.is_en then
+                local flags = "0e" .. (selected and "f" or "")
+                    .. ((b.fixes and #b.fixes > 0 and not selected) and "o" or "") .. "a0"
+                local row = { flags, tostring(b.from), tostring(b.to), b.code_col, b.text .. "\31" }
+                if selected and not b.pending then
+                    local fb = ps_decode_cn(ps_decode, layout, b.code_col, 0, #b.code_col, nil, nil)
+                    if fb and fb.path.text ~= "" and fb.path.text ~= b.text then
+                        row[#row + 1] = fb.path.text .. "\31\31" .. tostring(b.to) .. "\31" .. tostring(b.from)
+                    end
+                elseif not selected and b.fixes and #b.fixes > 0 then
+                    for _, fx in ipairs(b.fixes) do row[#row + 1] = fx end
+                end
+                lines[#lines + 1] = table.concat(row, "\t")
+                texts[#texts + 1] = b.text
+            else
+                local flags = (b.pinned and "1" or "0") .. (selected and "f" or "") .. "a0"
+                local row = { flags, tostring(b.from), tostring(b.to), b.code_col, b.text .. "\31" }
+                if selected and b.word then
+                    local w = b.word
+                    local seen = { [w.text] = true }
+                    local alts = {}
+                    for idx = 2, math.min(8, #(b.paths or {})) do
+                        local other = b.paths[idx]
+                        if #other.blocks == #b.path.blocks and other.tail == "" then
+                            if other.blocks[w.first].edge.from == w.from and other.blocks[w.last].edge.to == w.to then
+                                local sub_t = {}
+                                for j = w.first, w.last do sub_t[#sub_t + 1] = other.blocks[j].text end
+                                local sub = table.concat(sub_t)
+                                if not seen[sub] and #alts < 8 then
+                                    seen[sub] = true
+                                    alts[#alts + 1] = sub
+                                end
+                            end
+                        end
+                    end
+                    if #alts < 8 then
+                        for _, sub in ipairs(ps_decode.word_alts(layout, b.path.blocks, w.first, w.last, seen, 8 - #alts)) do
+                            alts[#alts + 1] = sub
+                        end
+                    end
+                    for _, sub in ipairs(alts) do
+                        row[#row + 1] = sub .. "\31\31" .. tostring(b.to) .. "\31" .. tostring(b.from)
+                    end
+                end
+                lines[#lines + 1] = table.concat(row, "\t")
+                texts[#texts + 1] = b.text
+            end
+        end
+    end
+    return table.concat(texts), table.concat(lines, "\n")
+end
+
+local function ps_tree_covers_chinese(tree, len)
+    if not tree or tree == "" or len <= 0 then return false end
+    local cur = 0
+    for line in tree:gmatch("[^\n]+") do
+        local flags, a, b, _, body = line:match("^([^\t]+)\t(%d+)\t(%d+)\t([^\t]+)\t(.+)$")
+        local from, to = tonumber(a), tonumber(b)
+        if not flags or not from or not to or from ~= cur or to <= from then return false end
+        local head = flags:match("^[^a]*") or ""
+        if head:find("t", 1, true) then return false end
+        local text = body:match("^([^\31]*)") or ""
+        if text == "" or text:match("^[%a;'/`%[]+$") then return false end
+        cur = to
+    end
+    return cur == len
+end
+
 local function init(env)
     load_words()
     env.translator = Component.Translator(env.engine, "", "script_translator@translator")
@@ -1045,19 +1522,33 @@ local function func(input, env)
     local word = typed(ctx)
     if not words or not ctx:get_option("english") or not seg or seg._start ~= 0 or seg._end ~= #ctx.input
         or (not seg:has_tag("abc") and not is_ps) or seg:has_tag("date")
-        or (is_ps and (not ps_qp and ctx:get_property("nova_ps_aux_mode") ~= "explicit"
-                       or (ctx:get_property("nova_ps_pins") or "") ~= ""
-                       or (ctx:get_property("nova_ps_focus") or "") ~= ""))
-        or not (word:match("^%l%l+$") or ((ctx:get_option("quanpin") or ps_qp) and word:match("^%l+'%l%l%l%l+$"))) then
+        or (is_ps and not ps_qp and ctx:get_property("nova_ps_aux_mode") ~= "explicit") then
+        for cand in input:iter() do yield(cand) end
+        return
+    end
+    if is_ps then
+        if not word:match("^[a-z][%a;'/`%[]+$") then
+            for cand in input:iter() do yield(cand) end
+            return
+        end
+    elseif not (word:match("^%l%l+$") or (ctx:get_option("quanpin") and word:match("^%l+'%l%l%l%l+$"))) then
         for cand in input:iter() do yield(cand) end
         return
     end
     local is_quanpin = ps_qp or (not is_ps and ctx:get_option("quanpin"))
-    local ps_pair_fn
-    if is_ps and not ps_qp then
-        local ok_ps, ps_decode = pcall(require, "nova_ps_decode")
-        if ok_ps and ps_decode.sp_pair_to_zrm then
-            ps_pair_fn = function(s) return ps_decode.sp_pair_to_zrm(ctx, s) end
+    local ps_decode, ps_layout, ps_pair_fn
+    if is_ps then
+        local ok_ps, mod = pcall(require, "nova_ps_decode")
+        if ok_ps and mod then
+            ps_decode = mod
+            ps_layout = mod.layout and mod.layout(ctx) or nil
+            if not ps_qp and mod.sp_pair_to_zrm then
+                ps_pair_fn = function(s) return mod.sp_pair_to_zrm(ctx, s) end
+            end
+        end
+        if not ps_layout then
+            for cand in input:iter() do yield(cand) end
+            return
         end
     end
     local known = words[word] == true
@@ -1075,8 +1566,21 @@ local function func(input, env)
                 return
             end
             local pure_en, mixed_parts, attach_alt, second
-            if is_quanpin then
+            local ps_pins = is_ps and ps_parse_pins(ctx) or nil
+            local ps_locks = is_ps and ps_parse_locks(ctx) or nil
+            local ps_focus = is_ps and (tonumber(ctx:get_property("nova_ps_focus")) or 0) or 0
+            local plain_word = word:match("^%l%l+$") ~= nil
+            if is_ps and not plain_word then
+                mixed_parts = ps_explicit_mixed(env, ps_decode, ps_layout, word, tree, ps_pins, ps_locks)
+                if not mixed_parts and ps_qp and word:match("^%l+'%l%l%l%l+$") then
+                    pure_en, mixed_parts, second = quanpin_pick(env, word, tree)
+                end
+            elseif is_quanpin then
                 pure_en, mixed_parts, second = quanpin_pick(env, word, tree)
+                if is_ps and ps_qp and pure_en and not known and ps_tree_covers_chinese(tree, #code) then
+                    if prefixes[word] then attach_alt = true end
+                    pure_en = nil
+                end
             else
                 pure_en, attach_alt = shuangpin_pick(ctx, word, ps_pair_fn)
                 if not known then
@@ -1090,29 +1594,66 @@ local function func(input, env)
                 end
             end
             local pins
-            -- 用户在树里选过字：只留和选过的字合得上的英文段，不再另给写法。英文词后面错开一位的中文，
-            -- 上游对不上选过的字、树里不标，所以看选词记录。
-            if mixed_parts then
-                pins = user_pins(ctx, code)
-                if #pins == 0 or not pins_fit(pins, mixed_parts) then pins = nil end
+            if is_ps then
+                if mixed_parts then
+                    if ps_qp and mixed_parts[1] and mixed_parts[1].r0 ~= nil then
+                        for _, p in ipairs(mixed_parts) do
+                            p.c0, p.c1 = p.r0, p.r1
+                        end
+                    end
+                    if not ps_pins_fit(ps_pins, mixed_parts) then
+                        yield(cand)
+                        for rest in input:iter() do yield(rest) end
+                        return
+                    end
+                elseif pure_en then
+                    if not ps_pins_fit(ps_pins, { { en = pure_en, c0 = 0, c1 = #code } }) then
+                        yield(cand)
+                        for rest in input:iter() do yield(rest) end
+                        return
+                    end
+                elseif chosen then
+                    yield(cand)
+                    for rest in input:iter() do yield(rest) end
+                    return
+                end
+                if #ps_pins > 0 then second = nil end
+            else
+                -- 用户在树里选过字：只留和选过的字合得上的英文段，不再另给写法。英文词后面错开一位的中文，
+                -- 上游对不上选过的字、树里不标，所以看选词记录。
+                if mixed_parts then
+                    pins = user_pins(ctx, code)
+                    if #pins == 0 or not pins_fit(pins, mixed_parts) then pins = nil end
+                end
+                if chosen and not pins then
+                    yield(cand)
+                    for rest in input:iter() do yield(rest) end
+                    return
+                end
+                if pins then second = nil end
             end
-            if chosen and not pins then
-                yield(cand)
-                for rest in input:iter() do yield(rest) end
-                return
-            end
-            if pins then second = nil end
             if second and second.whole then second = second.whole
             elseif second and not mixed_parts then second = second_text(second, cand.text)
             elseif second then second = second.text end
             if mixed_parts then
-                -- 半截英文词只给这一步看：下一键接着用上游这一步的树（nova_sentences 的 nova_tree_base），中文不跟着它变。
-                -- 选字不改输入串，所以每次都重存；末尾单键简拼（nova_qp_tail）存的是猜字之前的树，不覆盖。
-                if mixed_parts[#mixed_parts].pending and ctx:get_property("nova_qp_tail") ~= ctx.input then
-                    ctx:set_property("nova_tree_base", tree)
-                    ctx:set_property("nova_tree_base_for", ctx.input)
+                local top, new_tree
+                if is_ps then
+                    top, new_tree = ps_build_mixed_tree(ctx, ps_decode, ps_layout, code, mixed_parts, tree, ps_pins, ps_locks, ps_focus)
+                    if not top then
+                        yield(cand)
+                        for rest in input:iter() do yield(rest) end
+                        return
+                    end
+                    ctx:set_property("nova_ps_pick", "")
+                else
+                    -- 半截英文词只给这一步看：下一键接着用上游这一步的树（nova_sentences 的 nova_tree_base），中文不跟着它变。
+                    -- 选字不改输入串，所以每次都重存；末尾单键简拼（nova_qp_tail）存的是猜字之前的树，不覆盖。
+                    if mixed_parts[#mixed_parts].pending and ctx:get_property("nova_qp_tail") ~= ctx.input then
+                        ctx:set_property("nova_tree_base", tree)
+                        ctx:set_property("nova_tree_base_for", ctx.input)
+                    end
+                    top, new_tree = build_mixed_tree(env, ctx, code, mixed_parts, tree, pins)
                 end
-                local top, new_tree = build_mixed_tree(env, ctx, code, mixed_parts, tree, pins)
                 if second then new_tree = with_second(new_tree, #code, second) end
                 ctx:set_property("nova_tree", new_tree)
                 ctx:set_property("nova_tree_input", ctx.input)
@@ -1128,7 +1669,16 @@ local function func(input, env)
             if pure_en then
                 local alts = {}
                 if cand.text ~= pure_en then alts[1] = cand.text end
-                ctx:set_property("nova_tree", english_tree(code, pure_en, alts))
+                local en_focused = false
+                if is_ps then
+                    if ps_focus == 1 then
+                        en_focused = true
+                    elseif ps_focus > 1 then
+                        ctx:set_property("nova_ps_focus", "")
+                    end
+                    ctx:set_property("nova_ps_pick", "")
+                end
+                ctx:set_property("nova_tree", english_tree(code, pure_en, alts, en_focused, is_ps))
                 ctx:set_property("nova_tree_input", ctx.input)
                 yield(Candidate("english", seg._start, seg._end, pure_en, ""))
                 if cand.text ~= pure_en then yield(cand) end

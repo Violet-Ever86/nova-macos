@@ -147,19 +147,22 @@ local function read_sp_table(ctx, sp_id, explicit_dir)
     for _, base in ipairs(plugin_dirs(ctx, sp_id, explicit_dir)) do
         local f = io.open(base .. "keys.tsv", "r")
         if f then
-            local map, has_semi, ini_counts = {}, false, {}
+            local map, has_semi, ini_counts, fin_sets = {}, false, {}, {}
             for line in f:lines() do
                 local pair, py = line:match("^([a-z;][a-z;])\t([a-z]+)")
                 if pair then
                     map[pair] = py
                     if pair:find(";", 1, true) then has_semi = true end
-                    local k1 = pair:sub(1, 1)
-                    local ini = py:match("^[zcs]h") or py:match("^[bcdfghjklmnpqrstwxyz]")
+                    local k1, k2 = pair:sub(1, 1), pair:sub(2, 2)
+                    local ini = py:match("^[zcs]h") or py:match("^[bpmfdtnlgkhjqxrzcsyw]")
                     if ini then
-                        local z_ini = ini == "zh" and "z" or ini == "ch" and "c" or ini == "sh" and "s" or ini
                         local bucket = ini_counts[k1] or {}
                         ini_counts[k1] = bucket
-                        bucket[z_ini] = (bucket[z_ini] or 0) + 1
+                        bucket[ini] = (bucket[ini] or 0) + 1
+                        local fin = py:sub(#ini + 1)
+                        local fset = fin_sets[k2] or {}
+                        fin_sets[k2] = fset
+                        fset[fin] = true
                     end
                 end
             end
@@ -174,15 +177,29 @@ local function read_sp_table(ctx, sp_id, explicit_dir)
                     end
                 end
             end
-            local initial_map = {}
+            local initial_map, initial_syl, finals_map = {}, {}, {}
             for k1, bucket in pairs(ini_counts) do
                 local best_i, best_n = nil, 0
-                for zi, n in pairs(bucket) do
-                    if n > best_n then best_i, best_n = zi, n end
+                for ini, n in pairs(bucket) do
+                    if n > best_n or (n == best_n and (not best_i or ini < best_i)) then
+                        best_i, best_n = ini, n
+                    end
                 end
-                if best_i then initial_map[k1] = best_i end
+                if best_i then
+                    initial_syl[k1] = best_i
+                    initial_map[k1] = best_i == "zh" and "v" or best_i == "ch" and "i" or best_i == "sh" and "u" or best_i
+                end
             end
-            keymaps[dir_key] = { map = map, has_semi = has_semi, initial_map = initial_map }
+            for k2, fset in pairs(fin_sets) do
+                local list = {}
+                for fin in pairs(fset) do list[#list + 1] = fin end
+                table.sort(list)
+                finals_map[k2] = list
+            end
+            keymaps[dir_key] = {
+                map = map, has_semi = has_semi,
+                initial_map = initial_map, initial_syl = initial_syl, finals_map = finals_map,
+            }
             return keymaps[dir_key]
         end
     end
@@ -230,15 +247,26 @@ function M.layout(ctx)
     local aux_short = aux_id:match("^aux%-(.+)$") or aux_id
     local is_quanpin = sp == "quanpin"
     local sp_entry, qp_table, qp_fuzzy
+    local has_fuzzy_cfg = (ctx:get_property("nova_fuzzy") or "") ~= ""
+        or (ctx:get_property("nova_algebra_dirs") or "") ~= ""
     if is_quanpin then
         local ok_qp, qp = pcall(require, "nova_quanpin")
         if not ok_qp or not qp._load then return end
         qp_table = qp._load()
         if not qp_table then return end
-        qp_fuzzy = qp._groups and qp._groups(ctx) or nil
+        local g = qp._groups and qp._groups(ctx) or nil
+        if g and next(g) then qp_fuzzy = g end
     else
         sp_entry = read_sp_table(ctx, sp, ctx:get_property("nova_ps_sp_dir"))
         if not sp_entry then return end
+        if has_fuzzy_cfg then
+            local ok_qp, qp = pcall(require, "nova_quanpin")
+            if ok_qp and qp._load then
+                qp_table = qp._load()
+                local g = qp_table and qp._groups and qp._groups(ctx) or nil
+                if g and next(g) then qp_fuzzy = g end
+            end
+        end
     end
     -- 全拼固定「大写或其它」（explicit）；双拼未下发 nova_ps_aux_mode 时保持兼容默认 lower。
     local raw_mode = ctx:get_property("nova_ps_aux_mode") or ""
@@ -251,6 +279,8 @@ function M.layout(ctx)
     return {name=sp .. ":" .. aux_short, sp_id=sp, aux_id=aux_id, is_quanpin=is_quanpin,
             sp=sp_entry and sp_entry.map or nil, has_semi=has_semi,
             initial_map=sp_entry and sp_entry.initial_map or nil,
+            initial_syl=sp_entry and sp_entry.initial_syl or nil,
+            finals_map=sp_entry and sp_entry.finals_map or nil,
             qp=qp_table, fuzzy=qp_fuzzy,
             aux=aux_entry.map, aux_first=aux_entry.first,
             codes=syllables, mode=mode, lead=lead, postfix_slash=postfix_slash}
@@ -371,18 +401,25 @@ function M.segment_words(path, raw)
         for l = 1, max_l do
             local i = j - l + 1
             local ok = true
+            local jp_grp = blocks[i].edge.jp_group
+            local same_jp = jp_grp ~= nil
             if l > 1 then
                 for k = i, j do
                     local e = blocks[k].edge
+                    if e.span_pin then ok = false; break end
                     if e.force and e.aux ~= "" and #(e.chars or {}) > 1 then ok = false; break end
-                    if k < j and raw and raw:sub(e.to, e.to) == "'" then ok = false; break end
+                    if e.jp_group ~= jp_grp then ok = false; break end
+                    if k < j and raw and raw:sub(e.to, e.to) == "'" and not same_jp then ok = false; break end
                 end
             end
             if ok then
                 local sc
                 if l == 1 then
-                    local f = M.word_freq(blocks[j].edge.z, blocks[j].text)
+                    local e = blocks[j].edge
+                    local f = e.span_pin and 1000000 or M.word_freq(e.z, blocks[j].text)
                     sc = dp[i - 1].score - 19.5 + math.log(1 + f)
+                elseif same_jp then
+                    sc = dp[i - 1].score - 14.0 + math.log(1 + 50000)
                 else
                     local z, txt = "", ""
                     for k = i, j do
@@ -432,7 +469,7 @@ function M.segment_words(path, raw)
 end
 
 -- 给定音节起点 pos、音节长度 py_len、目标自然码 z 和基础代价 base_cost，生成带辅助码尾巴的边。
-local function emit_aux_edges(layout, raw, pos, py_len, z, base_cost, pins, out, is_typo)
+local function emit_aux_edges(layout, raw, pos, py_len, z, base_cost, pins, out, is_typo, is_fuzzy)
     local list = lookup(z)
     if not list then return end
     local rest = raw:sub(pos+py_len+1)
@@ -453,8 +490,9 @@ local function emit_aux_edges(layout, raw, pos, py_len, z, base_cost, pins, out,
         local is_postfix_slash = postfix_slash and mark == "/"
         local stop = at + ((mark=="'" or is_postfix_slash) and 1 or 0)
         local valid = (not is_postfix_slash or n > 0) and not (tick and n == 0)
-        -- 「大写或其它」模式下，关闭无引导小写自动猜辅码（保留后置 / 强制补码）。
-        if explicit_only and not explicit and n > 0 and not is_postfix_slash then valid = false end
+        -- 「大写或其它」模式以及模糊音边上，关闭无引导小写自动猜辅码（保留后置 / 强制补码），
+        -- 避免 lower 模式下模糊音边吞并悬挂尾键导致精确读音整页消失。
+        if (explicit_only or is_fuzzy) and not explicit and n > 0 and not is_postfix_slash then valid = false end
         for p, pin in pairs(pins) do
             if pos < pin.to and stop > p and (p ~= pos or stop ~= pin.to) then valid=false end
         end
@@ -487,12 +525,12 @@ local function edges_quanpin(layout, raw, pos, pins)
     local rem = #raw - pos
     local max_len = math.min(rem, math.max(T.maxl or 6, T.maxfix or 6, T.maxfuzzy or 6))
     local seen = {}
-    local function add(py_len, z, base_cost, is_typo)
+    local function add(py_len, z, base_cost, is_typo, is_fuzzy)
         local k = py_len .. ":" .. z
         local prev = seen[k]
         if prev and prev <= base_cost then return end
         seen[k] = base_cost
-        emit_aux_edges(layout, raw, pos, py_len, z, base_cost, pins, out, is_typo)
+        emit_aux_edges(layout, raw, pos, py_len, z, base_cost, pins, out, is_typo, is_fuzzy)
     end
     for len = 1, max_len do
         local chunk = raw:sub(pos + 1, pos + len)
@@ -500,12 +538,12 @@ local function edges_quanpin(layout, raw, pos, pins)
         local canon = SYLL_ALIAS[chunk] or chunk
         local z = T.code[canon]
         if z then
-            add(len, z, 0, false)
+            add(len, z, 0, false, false)
             if fuzzy and T.fuzzy and T.fuzzy[canon] then
                 for _, alt in ipairs(T.fuzzy[canon]) do
                     if fuzzy_enabled(alt.groups, fuzzy) then
                         local az = T.code[alt.alt]
-                        if az then add(len, az, 1.5 * (alt.cost or 1), false) end
+                        if az then add(len, az, 1.5 * (alt.cost or 1), false, true) end
                     end
                 end
             end
@@ -514,7 +552,7 @@ local function edges_quanpin(layout, raw, pos, pins)
                 for _, item in pairs(T.fuzzy_typo[chunk]) do
                     if fuzzy_enabled(item.groups, fuzzy) then
                         local az = T.code[item.target]
-                        if az then add(len, az, 2.0 * (item.cost or 1), false) end
+                        if az then add(len, az, 2.0 * (item.cost or 1), false, true) end
                     end
                 end
             end
@@ -534,24 +572,101 @@ local function edges_quanpin(layout, raw, pos, pins)
     return out
 end
 
+local function make_span_pin_edge(pos, pin)
+    return {
+        from = pos, to = pin.to, py_len = pin.to - pos, z = "--", aux = "",
+        force = true, slash = false, typo = false, pin = pin.text,
+        chars = { { pin.text, 1000000 } }, cost = 0, span_pin = true,
+    }
+end
+
 -- 边使用 0 基、左闭右开的原始按键坐标。/ 归前一条带辅助码的边（前置 / 引导时除外），' 不得跨越。
 local function edges(layout, raw, pos, pins)
-    if layout.is_quanpin then return edges_quanpin(layout, raw, pos, pins) end
+    local pin = pins and pins[pos]
+    if pin and pin.to > pos and pin.to <= #raw and (utf8.len(pin.text) or 0) > 1 then
+        return { make_span_pin_edge(pos, pin) }
+    end
+    local out
+    if layout.is_quanpin then
+        out = edges_quanpin(layout, raw, pos, pins)
+        if pin and pin.to > pos and pin.to <= #raw and #out == 0 then
+            out[1] = make_span_pin_edge(pos, pin)
+        end
+        return out
+    end
     local pair = raw:sub(pos+1,pos+2)
-    local out = {}
-    if #pair < 2 then return out end
-    local z = layout.codes[layout.sp[pair]]
+    out = {}
+    if #pair < 2 then
+        if pin and pin.to > pos and pin.to <= #raw then out[1] = make_span_pin_edge(pos, pin) end
+        return out
+    end
+    local py = layout.sp[pair]
+    local z = py and layout.codes[py]
     if z then
         emit_aux_edges(layout, raw, pos, 2, z, 0, pins, out, false)
+        -- 双拼 11 对内置模糊音 + 自定义 algebra 规则（explicit 与 lower 双模式均生效，精确读音优先）。
+        if layout.fuzzy and layout.qp and layout.qp.fuzzy and layout.qp.fuzzy[py] then
+            local best_fuzzy = {}
+            for _, alt in ipairs(layout.qp.fuzzy[py]) do
+                if fuzzy_enabled(alt.groups, layout.fuzzy) then
+                    local az = layout.codes[alt.alt]
+                    if az and az ~= z then
+                        local c = 1.5 * (alt.cost or 1)
+                        if not best_fuzzy[az] or c < best_fuzzy[az] then
+                            best_fuzzy[az] = c
+                        end
+                    end
+                end
+            end
+            local keys = {}
+            for az in pairs(best_fuzzy) do keys[#keys + 1] = az end
+            table.sort(keys)
+            for _, az in ipairs(keys) do
+                emit_aux_edges(layout, raw, pos, 2, az, best_fuzzy[az], pins, out, false, true)
+            end
+        end
+        if pin and pin.to > pos and pin.to <= #raw and #out == 0 then
+            out[1] = make_span_pin_edge(pos, pin)
+        end
         return out
+    end
+    -- 双拼非法键对的模糊音恢复（如小鹤 db = din -> ding，仅在对应模糊音开关开启时生效）。
+    if layout.fuzzy and layout.qp and layout.qp.fuzzy_typo and pair:match("^[a-z;][a-z;]$") then
+        local a, b = pair:sub(1, 1), pair:sub(2, 2)
+        local ini = layout.initial_syl and layout.initial_syl[a]
+        local flist = ini and layout.finals_map and layout.finals_map[b]
+        if flist then
+            local best_ft = {}
+            for _, fin in ipairs(flist) do
+                local slot = layout.qp.fuzzy_typo[ini .. fin]
+                if slot then
+                    for _, item in pairs(slot) do
+                        if fuzzy_enabled(item.groups, layout.fuzzy) then
+                            local az = layout.codes[item.target]
+                            if az then
+                                local c = 2.0 * (item.cost or 1)
+                                if not best_ft[az] or c < best_ft[az] then best_ft[az] = c end
+                            end
+                        end
+                    end
+                end
+            end
+            local keys = {}
+            for az in pairs(best_ft) do keys[#keys + 1] = az end
+            table.sort(keys)
+            for _, az in ipairs(keys) do
+                emit_aux_edges(layout, raw, pos, 2, az, best_ft[az], pins, out, false, true)
+            end
+            if #out > 0 then return out end
+        end
     end
     -- 双拼「大写或其它」模式下的硬错键纠错：只在非法双拼对上触发（合法双拼零打扰）。
     if layout.mode == "explicit" and pair:match("^[a-z;][a-z;]$") then
         local a, b = pair:sub(1, 1), pair:sub(2, 2)
         local seen_z = {}
         local function try_pair(cand_pair, cost)
-            local py = layout.sp[cand_pair]
-            local cz = py and layout.codes[py]
+            local cpy = layout.sp[cand_pair]
+            local cz = cpy and layout.codes[cpy]
             if cz and not seen_z[cz] then
                 seen_z[cz] = true
                 emit_aux_edges(layout, raw, pos, 2, cz, cost, pins, out, true)
@@ -562,20 +677,23 @@ local function edges(layout, raw, pos, pins)
         local count = 0
         for nb in (ADJ[a] or ""):gmatch(".") do
             if count >= 4 then break end
-            local py = layout.sp[nb .. b]
-            if py and layout.codes[py] then
+            local cpy = layout.sp[nb .. b]
+            if cpy and layout.codes[cpy] then
                 try_pair(nb .. b, 9.5)
                 count = count + 1
             end
         end
         for nb in (ADJ[b] or ""):gmatch(".") do
             if count >= 6 then break end
-            local py = layout.sp[a .. nb]
-            if py and layout.codes[py] then
+            local cpy = layout.sp[a .. nb]
+            if cpy and layout.codes[cpy] then
                 try_pair(a .. nb, 9.5)
                 count = count + 1
             end
         end
+    end
+    if pin and pin.to > pos and pin.to <= #raw and #out == 0 then
+        out[1] = make_span_pin_edge(pos, pin)
     end
     return out
 end
@@ -661,36 +779,44 @@ local function words(layout,graph,start,frozen,emit)
         for i,e in ipairs(edges) do
             if budget<=reserved then return end
             budget=budget-1
-            local z=code..e.z
-            local cost=penalty+e.cost
-            if #parts>0 and #e.aux==2 and #parts[#parts].aux==2 then cost=cost-3.5 end
-            local pure=plain and e.aux==""
-            parts[#parts+1]=e
-            local hits,more=lookup(z)
-            local count=0
-            local function add(text,weight,checked)
-                if checked or allow(layout,parts,text) then
-                    emit(e.to,text,z,parts,math.log(1+weight)-17.8-cost,pure)
-                    count=count+1
+            if e.span_pin then
+                if #parts==0 and e.to>frozen then
+                    parts[1]=e
+                    emit(e.to,e.pin,"",parts,-17.8-penalty,false)
+                    parts[1]=nil
                 end
-            end
-            if e.to>frozen and #parts>1 then
-                for _,name in ipairs(names[z] or {}) do add(name,70000) end
-                for _,item in ipairs(learned.lookup(z) or {}) do
-                    if not item.rejected then add(item.text,50000*math.min(item.picks or 1,5)) end
+            else
+                local z=code..e.z
+                local cost=penalty+e.cost
+                if #parts>0 and #e.aux==2 and #parts[#parts].aux==2 then cost=cost-3.5 end
+                local pure=plain and e.aux==""
+                parts[#parts+1]=e
+                local hits,more=lookup(z)
+                local count=0
+                local function add(text,weight,checked)
+                    if checked or allow(layout,parts,text) then
+                        emit(e.to,text,z,parts,math.log(1+weight)-17.8-cost,pure)
+                        count=count+1
+                    end
                 end
-                for _,item in ipairs(dicts.lookup(z) or {}) do
-                    add(item[1],item[3] and 70000 or math.max(1,item[2]))
+                if e.to>frozen and #parts>1 then
+                    for _,name in ipairs(names[z] or {}) do add(name,70000) end
+                    for _,item in ipairs(learned.lookup(z) or {}) do
+                        if not item.rejected then add(item.text,50000*math.min(item.picks or 1,5)) end
+                    end
+                    for _,item in ipairs(dicts.lookup(z) or {}) do
+                        add(item[1],item[3] and 70000 or math.max(1,item[2]))
+                    end
                 end
+                for _,v in ipairs(e.to<=frozen and {} or #parts==1 and e.chars or hits or {}) do
+                    add(v[1],v[2],#parts==1)
+                    if count>=12 then break end
+                end
+                if #parts==1 or more or name_prefix[z] or (#parts<6 and (learned.has_any() or dicts.has_any())) then
+                    walk(e.to,z,cost,pure,reserved+(#edges-i)*per_sibling)
+                end
+                parts[#parts]=nil
             end
-            for _,v in ipairs(e.to<=frozen and {} or #parts==1 and e.chars or hits or {}) do
-                add(v[1],v[2],#parts==1)
-                if count>=12 then break end
-            end
-            if #parts==1 or more or name_prefix[z] or (#parts<6 and (learned.has_any() or dicts.has_any())) then
-                walk(e.to,z,cost,pure,reserved+(#edges-i)*per_sibling)
-            end
-            parts[#parts]=nil
         end
     end
     walk(start,"",0,true,0)
@@ -770,7 +896,7 @@ function M.decode(layout,raw,pins,preference,cache,locks)
                 local bucket=beam[stop] or {}
                 beam[stop]=bucket
                 local rawpart=raw:sub(pos+1,stop)
-                local bonus=preference(z,rawpart,text)
+                local bonus=parts[1].span_pin and 0 or preference(z,rawpart,text)
                 local token={text=text,z=z,edges={table.unpack(parts)},raw=rawpart}
                 for _,head in ipairs(heads) do
                     local score=head.score+weight+bonus
@@ -781,7 +907,8 @@ function M.decode(layout,raw,pins,preference,cache,locks)
                         if n==2 and #parts[1].aux==2 then score=score+3.5
                         elseif n>0 then score=score+0.6 end
                     end
-                    if head.token and #parts==1 and #head.token.edges==1 then
+                    if head.token and #parts==1 and #head.token.edges==1
+                        and not parts[1].span_pin and not head.token.edges[1].span_pin then
                         score=score+pair_score(head.token.z..z,head.token.text..text)
                     end
                     local slot=#pool
@@ -804,10 +931,14 @@ function M.decode(layout,raw,pins,preference,cache,locks)
         local h=path
         while h.token do
             local i=#h.token.edges
-            for j=i,1,-1 do
-                local e=h.token.edges[j]
-                local text=h.token.text:sub(utf8.offset(h.token.text,j), (utf8.offset(h.token.text,j+1) or #h.token.text+1)-1)
-                path.blocks[#path.blocks+1]={edge=e,text=text}
+            if i==1 and h.token.edges[1].span_pin then
+                path.blocks[#path.blocks+1]={edge=h.token.edges[1],text=h.token.text}
+            else
+                for j=i,1,-1 do
+                    local e=h.token.edges[j]
+                    local text=h.token.text:sub(utf8.offset(h.token.text,j), (utf8.offset(h.token.text,j+1) or #h.token.text+1)-1)
+                    path.blocks[#path.blocks+1]={edge=e,text=text}
+                end
             end
             h=h.prev
         end
@@ -830,9 +961,109 @@ function M.readings(path)
     for i,b in ipairs(path.blocks) do
         local e=b.edge
         if e.aux~="" then return "" end
-        codes[i]=e.pin and "--" or e.z
+        if e.span_pin then
+            codes[i]=string.rep("--",utf8.len(b.text) or 1)
+        elseif e.pin or e.jp or e.z:find("[^a-z]") then
+            codes[i]="--"
+        else
+            codes[i]=e.z
+        end
     end
     return table.concat(codes)
+end
+
+-- 双拼 explicit 弱软错键：仅针对多字句中未固定、无辅码、未与左右合成多字词的孤立低频单字，
+-- 尝试换序与物理邻键，若能与相邻词块组成高频多字真词（word_freq >= 5000），返回橙块局部备选表。
+-- 绝不修改 paths[1] 首选，且仅在显式模式非全拼无尾巴时生效。
+function M.soft_typo_alts(layout, raw, p, words)
+    if not layout or layout.is_quanpin or layout.mode ~= "explicit"
+        or not p or p.tail ~= "" or not p.blocks or #p.blocks < 2
+        or not words or #words < 2 then
+        return nil
+    end
+    local out
+    local n_words = #words
+    local function neighbor_ok(nw)
+        if not nw or nw.pinned or nw.last - nw.first > 1 then return false end
+        for j = nw.first, nw.last do
+            local ne = p.blocks[j].edge
+            if not ne or ne.pin or ne.aux ~= "" or ne.span_pin or ne.jp or ne.z:find("[^a-z]") then
+                return false
+            end
+        end
+        return true
+    end
+    for k, w in ipairs(words) do
+        if w.first == w.last and not w.pinned then
+            local e = p.blocks[w.first].edge
+            if e and not e.pin and e.aux == "" and not e.typo and not e.span_pin and not e.jp
+                and (e.to - e.from) == 2 and M.word_freq(w.z, w.text) < 600000 then
+                local pair = raw:sub(e.from + 1, e.to)
+                if pair:match("^[a-z;][a-z;]$") then
+                    local a, b = pair:sub(1, 1), pair:sub(2, 2)
+                    local alt_zs, seen_z = {}, { [e.z] = true }
+                    local function add_pair(cpair, is_swap)
+                        local cpy = layout.sp and layout.sp[cpair]
+                        local cz = cpy and layout.codes[cpy]
+                        if cz and not seen_z[cz] then
+                            seen_z[cz] = true
+                            alt_zs[#alt_zs + 1] = { z = cz, swap = is_swap }
+                        end
+                    end
+                    if a ~= b then add_pair(b .. a, true) end
+                    for nb in (ADJ[a] or ""):gmatch(".") do add_pair(nb .. b, false) end
+                    for nb in (ADJ[b] or ""):gmatch(".") do add_pair(a .. nb, false) end
+
+                    local cands, seen_txt = {}, {}
+                    local function probe(z_comb, from_pos, to_pos, orig_text, is_swap)
+                        local hits = lookup(z_comb)
+                        if not hits then return end
+                        for _, item in ipairs(hits) do
+                            local txt, fq = item[1], item[2]
+                            if fq < 5000 then break end
+                            if txt ~= orig_text and not seen_txt[txt] then
+                                seen_txt[txt] = true
+                                cands[#cands + 1] = {
+                                    text = txt, from = from_pos, to = to_pos,
+                                    freq = fq, swap = is_swap,
+                                }
+                                break
+                            end
+                        end
+                    end
+
+                    local lw = k > 1 and words[k - 1] or nil
+                    local left_ok = neighbor_ok(lw) and raw:sub(lw.to, lw.to) ~= "'"
+                    local rw = k < n_words and words[k + 1] or nil
+                    local right_ok = neighbor_ok(rw) and raw:sub(w.to, w.to) ~= "'"
+                    if left_ok or right_ok then
+                        for _, az in ipairs(alt_zs) do
+                            if left_ok then
+                                probe(lw.z .. az.z, lw.from, w.to, lw.text .. w.text, az.swap)
+                            end
+                            if right_ok then
+                                probe(az.z .. rw.z, w.from, rw.to, w.text .. rw.text, az.swap)
+                            end
+                        end
+                    end
+                    if #cands > 0 then
+                        table.sort(cands, function(x, y)
+                            if x.swap ~= y.swap then return x.swap end
+                            if x.freq ~= y.freq then return x.freq > y.freq end
+                            return x.text < y.text
+                        end)
+                        local list = {}
+                        for i = 1, math.min(3, #cands) do
+                            list[i] = { text = cands[i].text, from = cands[i].from, to = cands[i].to }
+                        end
+                        out = out or {}
+                        out[k] = list
+                    end
+                end
+            end
+        end
+    end
+    return out
 end
 
 -- 只复核纯双拼、仅一字不同的整句。左右字对共用词典页缓存，
