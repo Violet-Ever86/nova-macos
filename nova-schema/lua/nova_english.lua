@@ -598,7 +598,7 @@ local function parts_text(parts)
     return table.concat(t)
 end
 
-local doubtful_english, quanpin_bounds
+local doubtful_english, quanpin_bounds, qp_tokenize_for_ps
 
 local function separated_mixed(env, word, tree, units, sep)
     -- 分隔符只占原始按键，不占编码。先按用户指定的边界切分，再复用原混输判断；
@@ -645,10 +645,17 @@ end
 
 -- 全拼的首选该不该换成英文：返回 (纯英文字符串, nil) 或 (nil, 中英混输分段列表)。
 -- 第三个返回值：排第 2 位的带英文的写法（句末的词头让给了纠错）。
-local function quanpin_pick(env, word, tree)
-    local groups = quanpin._groups(env.engine.context)
-    local ok, units = pcall(quanpin._tokenize, word, "", false, "quanpin", next(groups) and groups or nil)
-    if not ok or not units or #units == 0 then return nil, nil end
+local function quanpin_pick(env, word, tree, ps_layout)
+    if ps_layout and word == "go" and words[word] then return word, nil end
+    local units
+    if ps_layout then
+        units = qp_tokenize_for_ps(ps_layout, word)
+    else
+        local groups = quanpin._groups(env.engine.context)
+        local ok, us = pcall(quanpin._tokenize, word, "", false, "quanpin", next(groups) and groups or nil)
+        if ok then units = us end
+    end
+    if not units or #units == 0 then return nil, nil end
     local sep = word:find("'", 1, true)
     if sep then return nil, separated_mixed(env, word, tree, units, sep) end
     if all_clean(units, 1, #units) then
@@ -1040,12 +1047,24 @@ local function with_second(tree, len, text)
     return ok and new_tree or tree
 end
 
-local PS_SYLL_ALIAS = { nue = "nve", lue = "lve" }
+local PS_STD_ALIAS = { nue = "nve", lue = "lve" }
 for _, initial in ipairs({ "j", "q", "x", "y" }) do
     for _, final in ipairs({ "", "e", "an", "n" }) do
-        PS_SYLL_ALIAS[initial .. "v" .. final] = initial .. "u" .. final
+        PS_STD_ALIAS[initial .. "v" .. final] = initial .. "u" .. final
     end
 end
+
+-- 全拼智能音形 13 组无歧义省介音简化（C+o -> C+uo），仅作用于 is_ps 全拼模式。
+local PS_SHORTHAND_O = {
+    ["do"] = "duo", ["to"] = "tuo", ["no"] = "nuo", ["go"] = "guo",
+    ["ko"] = "kuo", ["ho"] = "huo", ["zo"] = "zuo", ["co"] = "cuo",
+    ["so"] = "suo", ["zho"] = "zhuo", ["cho"] = "chuo", ["sho"] = "shuo",
+    ["ro"] = "ruo",
+}
+
+local PS_SYLL_ALIAS = {}
+for k, v in pairs(PS_STD_ALIAS) do PS_SYLL_ALIAS[k] = v end
+for k, v in pairs(PS_SHORTHAND_O) do PS_SYLL_ALIAS[k] = v end
 
 local function ps_fuzzy_ok(groups, enabled)
     if not groups or groups == "" then return true end
@@ -1116,11 +1135,96 @@ local function ps_decode_cn(ps_decode, layout, raw, c0, c1, ps_pins, ps_locks)
     return { raw = cn_raw, paths = paths, path = paths[1] }
 end
 
-local function qp_tokenize_for_ps(layout, w)
-    local groups = layout.fuzzy and next(layout.fuzzy) and layout.fuzzy or nil
-    local ok, units = pcall(quanpin._tokenize, w, "", false, "quanpin", groups)
-    if not ok or not units or #units == 0 then return nil end
-    return units
+local function ps_qp_segment_run(T, s, groups)
+    if not s:find("[dtngkhzcsr]o") then
+        local ok, units = pcall(quanpin._tokenize, s, "", false, "quanpin", groups)
+        return ok and units or nil
+    end
+    local n = #s
+    local dp = { [0] = { clean = 0, syl = 0, sh = 0, lu = 0 } }
+    local function better_dp(a, b)
+        if a.clean ~= b.clean then return a.clean > b.clean end
+        if a.syl ~= b.syl then return a.syl < b.syl end
+        if a.sh ~= b.sh then return a.sh < b.sh end
+        return a.lu > b.lu
+    end
+    for i = 0, n - 1 do
+        local cur = dp[i]
+        if cur then
+            local skip = { clean = cur.clean, syl = cur.syl, sh = cur.sh, lu = cur.lu - 40, prev = i, len = 1 }
+            if not dp[i + 1] or better_dp(skip, dp[i + 1]) then dp[i + 1] = skip end
+            for len = 1, math.min(6, n - i) do
+                local sub = s:sub(i + 1, i + len)
+                local sh_target = PS_SHORTHAND_O[sub]
+                local std_target = PS_STD_ALIAS[sub]
+                local canon = sh_target or std_target or sub
+                local z = T.code and T.code[canon]
+                if z then
+                    local cand = {
+                        clean = cur.clean + len,
+                        syl = cur.syl + 1,
+                        sh = cur.sh + (sh_target and 1 or 0),
+                        lu = cur.lu + (T.lu and T.lu[canon] or -20),
+                        prev = i, len = len,
+                        unit = sh_target and { raw = sub, code = z, kind = "s" } or nil,
+                    }
+                    if not dp[i + len] or better_dp(cand, dp[i + len]) then dp[i + len] = cand end
+                end
+            end
+        end
+    end
+    local steps, pos = {}, n
+    while pos > 0 do
+        local st = dp[pos]
+        steps[#steps + 1] = { from = st.prev, to = pos, unit = st.unit }
+        pos = st.prev
+    end
+    local out, gap_from, gap_to = {}, nil, nil
+    local function flush_gap()
+        if not gap_from then return true end
+        local ok, us = pcall(quanpin._tokenize, s:sub(gap_from + 1, gap_to), "", false, "quanpin", groups)
+        if not ok or not us then return false end
+        for _, u in ipairs(us) do out[#out + 1] = u end
+        gap_from, gap_to = nil, nil
+        return true
+    end
+    for idx = #steps, 1, -1 do
+        local st = steps[idx]
+        if st.unit then
+            if not flush_gap() then return nil end
+            out[#out + 1] = st.unit
+        else
+            if not gap_from then gap_from = st.from end
+            gap_to = st.to
+        end
+    end
+    if not flush_gap() then return nil end
+    return out
+end
+
+qp_tokenize_for_ps = function(layout, w)
+    local T = layout and layout.qp or quanpin._load()
+    local groups = layout and layout.fuzzy and next(layout.fuzzy) and layout.fuzzy or nil
+    if not w:find("'", 1, true) then
+        local units = ps_qp_segment_run(T, w, groups)
+        return units and #units > 0 and units or nil
+    end
+    local out, pos = {}, 1
+    while pos <= #w do
+        local run = w:match("^%l+", pos)
+        if run then
+            local us = ps_qp_segment_run(T, run, groups)
+            if not us then return nil end
+            for _, u in ipairs(us) do out[#out + 1] = u end
+            pos = pos + #run
+        else
+            local ch = w:sub(pos, pos)
+            if ch ~= "'" then return nil end
+            out[#out + 1] = { raw = "'", code = "", kind = "d" }
+            pos = pos + 1
+        end
+    end
+    return #out > 0 and out or nil
 end
 
 local function qp_is_clean_word(layout, w)
@@ -1310,7 +1414,8 @@ local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_
                                 rebuilt[#rebuilt + 1] = { c0 = 0, c1 = run_start }
                             end
                             for _, lp in ipairs(lex_parts) do
-                                local c0, c1 = run_start + lp.c0, run_start + lp.c1
+                                local c0 = run_start + (lp.r0 or lp.c0)
+                                local c1 = run_start + (lp.r1 or lp.c1)
                                 if lp.en then
                                     rebuilt[#rebuilt + 1] = { en = lp.en, c0 = c0, c1 = c1 }
                                 elseif #rebuilt > 0 and not rebuilt[#rebuilt].en then
@@ -1573,13 +1678,26 @@ local function func(input, env)
             if is_ps and not plain_word then
                 mixed_parts = ps_explicit_mixed(env, ps_decode, ps_layout, word, tree, ps_pins, ps_locks)
                 if not mixed_parts and ps_qp and word:match("^%l+'%l%l%l%l+$") then
-                    pure_en, mixed_parts, second = quanpin_pick(env, word, tree)
+                    pure_en, mixed_parts, second = quanpin_pick(env, word, tree, ps_layout)
                 end
             elseif is_quanpin then
-                pure_en, mixed_parts, second = quanpin_pick(env, word, tree)
-                if is_ps and ps_qp and pure_en and not known and ps_tree_covers_chinese(tree, #code) then
-                    if prefixes[word] then attach_alt = true end
-                    pure_en = nil
+                pure_en, mixed_parts, second = quanpin_pick(env, word, tree, ps_qp and ps_layout or nil)
+                if is_ps and ps_qp then
+                    if word == "go" and known then
+                        pure_en, mixed_parts = word, nil
+                    elseif ps_tree_covers_chinese(tree, #code) then
+                        if pure_en and not known then
+                            if prefixes[word] then attach_alt = true end
+                            pure_en = nil
+                        end
+                        if mixed_parts then
+                            local has_dict_en = false
+                            for _, p in ipairs(mixed_parts) do
+                                if p.en and words[p.en] then has_dict_en = true; break end
+                            end
+                            if not has_dict_en then mixed_parts = nil end
+                        end
+                    end
                 end
             else
                 pure_en, attach_alt = shuangpin_pick(ctx, word, ps_pair_fn)

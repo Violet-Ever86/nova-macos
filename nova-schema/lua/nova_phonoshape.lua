@@ -115,6 +115,15 @@ end
 
 local COLUMN_ALTS = 4
 
+local function span_z(path, first, last)
+    local parts = {}
+    for j = first, last do
+        local b = path.blocks[j]
+        parts[#parts + 1] = b and b.edge and b.edge.z or ""
+    end
+    return table.concat(parts)
+end
+
 local function tree(ctx,layout,raw,p,paths,focus)
     local words = decode.segment_words(p, raw)
     local n_words = #words
@@ -178,11 +187,16 @@ local function tree(ctx,layout,raw,p,paths,focus)
                             for _, x in ipairs(list) do if x == sub then dup = true; break end end
                             if not dup then
                                 list[#list + 1] = sub
-                                local sub_freq = decode.word_freq(w.z, sub)
+                                local other_z = span_z(other, w.first, w.last)
+                                local sub_freq = decode.word_freq(other_z, sub)
                                 local own_f = own_freqs[k]
                                 local is_multi = w.last > w.first
+                                local is_exact_orig = other_z ~= w.z and decode.is_pure(other)
+                                    and (sub_freq > 0 or gap <= 5.5)
                                 local competitive
-                                if is_multi then
+                                if is_exact_orig then
+                                    competitive = true
+                                elseif is_multi then
                                     if own_f > 0 then
                                         competitive = sub_freq > 0 and (sub_freq >= own_f * 0.08 or gap < 0 or (gap <= 1.2 and sub_freq >= own_f * 0.01))
                                     else
@@ -286,8 +300,18 @@ local function tree(ctx,layout,raw,p,paths,focus)
                         end
                     end
                 elseif #cross_len > 0 then
-                    -- 单块短词异长竞争（如小写混输中 使用 vs 诗）：优先列有竞争力的异长候选，再用真词补齐至多 COLUMN_ALTS 条。
+                    -- 单块短词异长竞争（如小写混输中 使用 vs 诗）：优先列有竞争力的异长候选，再用真词及软纠错原合法读法补齐至多 COLUMN_ALTS 条。
                     local w = words[1]
+                    for idx = 1, max_scan do
+                        local other = paths[idx]
+                        if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
+                            local other_z = span_z(other, 1, n_chars)
+                            if other_z ~= w.z and decode.is_pure(other) and decode.word_freq(other_z, other.text) > 0 then
+                                seen[other.text] = true
+                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
+                            end
+                        end
+                    end
                     for _, other in ipairs(cross_len) do
                         if not seen[other.text] and #alts < COLUMN_ALTS then
                             seen[other.text] = true
@@ -298,7 +322,9 @@ local function tree(ctx,layout,raw,p,paths,focus)
                         local other = paths[idx]
                         if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
                             local gap = (p.score or 0) - (other.score or 0)
-                            if decode.word_freq(w.z, other.text) > 0 or gap <= 1.5 then
+                            local other_z = span_z(other, 1, n_chars)
+                            local exact_alt = other_z ~= w.z and decode.is_pure(other) and gap <= 5.5
+                            if decode.word_freq(w.z, other.text) > 0 or gap <= 1.5 or exact_alt then
                                 seen[other.text] = true
                                 alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
                             end
@@ -311,12 +337,29 @@ local function tree(ctx,layout,raw,p,paths,focus)
                     end
                 elseif n_words == 1 then
                     -- 单块多字词（如 你好/其中/我更）：只列真词或极接近的同音词，最多 COLUMN_ALTS 条；无真词则零弹窗。
+                    -- 若首选经软纠错得到，同时保留原合法读法真词（如 乳沟/彭宇）以便一键切回。
                     local w = words[1]
+                    local exact_word_alts = {}
+                    for idx = 1, max_scan do
+                        local other = paths[idx]
+                        if other ~= p and #other.blocks == n_chars and not seen[other.text] then
+                            local other_z = span_z(other, 1, n_chars)
+                            if other_z ~= w.z and decode.is_pure(other) and decode.word_freq(other_z, other.text) > 0 then
+                                seen[other.text] = true
+                                exact_word_alts[#exact_word_alts + 1] = { text = other.text, from = 0, to = #raw }
+                            end
+                        end
+                    end
+                    for _, item in ipairs(exact_word_alts) do
+                        if #alts < COLUMN_ALTS then alts[#alts + 1] = item end
+                    end
                     for idx = 1, max_scan do
                         local other = paths[idx]
                         if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
                             local gap = (p.score or 0) - (other.score or 0)
-                            if decode.word_freq(w.z, other.text) > 0 or gap <= 1.5 then
+                            local other_z = span_z(other, 1, n_chars)
+                            local exact_alt = other_z ~= w.z and decode.is_pure(other) and gap <= 5.5
+                            if decode.word_freq(w.z, other.text) > 0 or gap <= 1.5 or exact_alt then
                                 seen[other.text] = true
                                 alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
                             end
@@ -618,8 +661,9 @@ for _, initial in ipairs({ "j", "q", "x", "y" }) do
         QP_SYLL_ALIAS[initial .. "v" .. final] = initial .. "u" .. final
     end
 end
+local QP_SHORTHAND_UO = decode.QP_SHORTHAND_UO or {}
 
--- 全拼简拼确定性切分（精确全拼音节优先，不让纠错表吞并后继声母；单独尾声母留给半截音节）。
+-- 全拼简拼确定性切分（精确全拼音节优先，含 13 组省介音简化，不让纠错表吞并后继声母；单独尾声母留给半截音节）。
 local function qp_jianpin_units(qp_code_map, raw)
     local n = #raw
     local dp = { [0] = { cost = 0, abbr = 0, count = 0 } }
@@ -638,9 +682,13 @@ local function qp_jianpin_units(qp_code_map, raw)
                     if chunk:find("'", 1, true) then break end
                     local canon = QP_SYLL_ALIAS[chunk] or chunk
                     local z = qp_code_map[canon]
+                    local sh = not z and QP_SHORTHAND_UO[chunk] or nil
+                    local sz = sh and qp_code_map[sh] or nil
                     local cand_cost, cand_abbr, cand_code
                     if z then
                         cand_cost, cand_abbr, cand_code = cur.cost - 0.01 * len, cur.abbr, z
+                    elseif sz then
+                        cand_cost, cand_abbr, cand_code = cur.cost + 0.05 - 0.01 * len, cur.abbr, sz
                     elseif len <= 2 and QP_INITIAL_KEY[chunk] then
                         cand_cost, cand_abbr, cand_code = cur.cost + 1.0 - 0.01 * len, cur.abbr + 1, QP_INITIAL_KEY[chunk] .. "V"
                     end
@@ -650,7 +698,7 @@ local function qp_jianpin_units(qp_code_map, raw)
                         if not nxt or cand_cost < nxt.cost - 1e-9 then
                             dp[j] = {
                                 cost = cand_cost, abbr = cand_abbr, count = cur.count + 1,
-                                prev = i, from = i, to = j, z = cand_code, is_abbr = (z == nil),
+                                prev = i, from = i, to = j, z = cand_code, is_abbr = (z == nil and sz == nil),
                             }
                         end
                     end
@@ -820,33 +868,51 @@ local function compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, prefe
             runs[#runs + 1] = { is_abbr = u.is_abbr, units = { u } }
         end
     end
-    -- 若完整音节段末字紧邻简拼段且合并查词命中词典整词（如 zhong + gr -> 中国人），吸收进同一简拼段。
+    -- 简拼段向左右吸收相邻完整音节以组成词典整词：
+    -- 1) 优先三向整词（如 wei + sh + me -> 为什么）；
+    -- 2) 其次右向整词（如 zai + sh + me -> 在 + 什么，优于 在世/再说 + 么）；
+    -- 3) 最后左向整词（如 zhong + gr -> 中国人）。
     local i = 1
-    while i < #runs do
-        local cur, nxt = runs[i], runs[i + 1]
-        if not cur.is_abbr and nxt.is_abbr and #nxt.units <= 6 then
-            local last_u = cur.units[#cur.units]
-            if raw:sub(last_u.to, last_u.to) ~= "'" and not (cur_pins and cur_pins[last_u.from]) then
-                local parts = { last_u.z }
-                for _, u in ipairs(nxt.units) do parts[#parts + 1] = u.z end
-                local hits = jp_query(tr, table.concat(parts), 1 + #nxt.units, 1, true)
-                if #hits > 0 then
-                    table.insert(nxt.units, 1, last_u)
-                    cur.units[#cur.units] = nil
-                    if #cur.units == 0 then
-                        table.remove(runs, i)
-                    else
-                        i = i + 1
-                    end
-                else
-                    i = i + 1
-                end
-            else
-                i = i + 1
+    while i <= #runs do
+        local r = runs[i]
+        if r.is_abbr and #r.units <= 6 then
+            local prev = i > 1 and (not runs[i - 1].is_abbr) and runs[i - 1] or nil
+            local nxt = i < #runs and (not runs[i + 1].is_abbr) and runs[i + 1] or nil
+            local left_u = prev and prev.units[#prev.units] or nil
+            local right_u = nxt and nxt.units[1] or nil
+            local can_left = left_u and raw:sub(left_u.to, left_u.to) ~= "'" and not (cur_pins and cur_pins[left_u.from])
+            local can_right = right_u and raw:sub(r.units[#r.units].to, r.units[#r.units].to) ~= "'" and not (cur_pins and cur_pins[right_u.from])
+            local r_parts = {}
+            for _, u in ipairs(r.units) do r_parts[#r_parts + 1] = u.z end
+            local r_code = table.concat(r_parts)
+            local absorbed_left, absorbed_right = false, false
+            if can_left and can_right and #r.units <= 4 then
+                local hits = jp_query(tr, left_u.z .. r_code .. right_u.z, #r.units + 2, 1, true)
+                if #hits > 0 then absorbed_left, absorbed_right = true, true end
             end
-        else
-            i = i + 1
+            if not absorbed_left and not absorbed_right and can_right and #r.units <= 5 then
+                local hits = jp_query(tr, r_code .. right_u.z, #r.units + 1, 1, true)
+                if #hits > 0 then absorbed_right = true end
+            end
+            if not absorbed_left and not absorbed_right and can_left then
+                local hits = jp_query(tr, left_u.z .. r_code, #r.units + 1, 1, true)
+                if #hits > 0 then absorbed_left = true end
+            end
+            if absorbed_right then
+                r.units[#r.units + 1] = right_u
+                table.remove(nxt.units, 1)
+                if #nxt.units == 0 then table.remove(runs, i + 1) end
+            end
+            if absorbed_left then
+                table.insert(r.units, 1, left_u)
+                prev.units[#prev.units] = nil
+                if #prev.units == 0 then
+                    table.remove(runs, i - 1)
+                    i = i - 1
+                end
+            end
         end
+        i = i + 1
     end
 
     -- 简拼段若内部有用户 pin，先按 pin 拆成固定子段与未固定子段。
@@ -1029,12 +1095,44 @@ local function query_jianpin(env, ctx, layout, raw, paths, covered, cur_pins, pr
     if not tr or not Segment or not Set then return paths, covered, false end
 
     if layout.is_quanpin then
-        if covered == #raw or not layout.qp or not layout.qp.code then return paths, covered, false end
+        if not layout.qp or not layout.qp.code then return paths, covered, false end
+        local top_has_typo = false
+        if covered == #raw and paths and paths[1] then
+            for _, b in ipairs(paths[1].blocks or {}) do
+                if b.edge and b.edge.typo then top_has_typo = true; break end
+            end
+            if not top_has_typo then return paths, covered, false end
+        end
         local unit_ranges = qp_jianpin_units(layout.qp.code, raw)
         if not unit_ranges or #unit_ranges == 0 then return paths, covered, false end
         local combined = compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, preference)
         if not combined or #combined == 0 then return paths, covered, false end
-        return combined, #raw, true
+        if covered < #raw then
+            return combined, #raw, true
+        end
+        -- decode 靠 typo 边覆盖全串时，把简拼合成路径并入候选列，与 typo 路径一起交由 GPT-2 整句竞争。
+        local out, seen = {}, {}
+        for _, p in ipairs(paths) do
+            if not seen[p.text] then
+                seen[p.text] = true
+                out[#out + 1] = p
+            end
+        end
+        local anchor_score = paths[1] and paths[1].score or 0
+        local added = 0
+        for idx, cp in ipairs(combined) do
+            if not seen[cp.text] and added < 3 then
+                seen[cp.text] = true
+                cp.score = anchor_score - 0.5 - 0.3 * (idx - 1)
+                if #out < 8 then
+                    out[#out + 1] = cp
+                else
+                    out[8 - added] = cp
+                end
+                added = added + 1
+            end
+        end
+        return out, covered, false
     end
 
     -- 双拼 explicit：完整双拼零打扰。

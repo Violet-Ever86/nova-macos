@@ -858,5 +858,255 @@ do
             os.execute("rm -rf " .. tmp_user)
             print("phonoshape: M1 english mixed-tree Tab/focus/pin/commit-isolation compatibility passed")
         end
+
+        -- =====================================================================
+        -- M1.5 专项单测：
+        --   (1) 13 组无歧义 C+o->C+uo 省介音简化（仅全拼智能音形生效，双拼不受影响）；
+        --   (2) FIX_KIND 罚分方向修复与候选扩展；
+        --   (3) 全拼跨音节相邻键颠倒（坐标连续、零重叠/空洞、逐键一致）；
+        --   (4) 合法音节软纠错（rugou/pengyu/xihun/suyi + 原合法读法留备选 + 正常高频词零误伤）；
+        --   (5) 句中简拼（weishme/zaishme）与末尾半截音节防误纠（jiush/qish/nihaosh）。
+        -- =====================================================================
+        do
+            local c_m15 = make_ctx({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_fuzzy = "",
+                nova_plugins_gen = "m15-qp",
+            }, { english = false })
+            local l_m15 = assert(decode.layout(c_m15))
+
+            local function assert_path_invariants(raw, paths_list, cov)
+                assert(#paths_list >= 1, raw .. " must yield at least 1 path")
+                for _, p in ipairs(paths_list) do
+                    local cur = 0
+                    for _, b in ipairs(p.blocks) do
+                        assert(b.edge.from == cur, string.format("%s(%s): expected from=%d got %d", raw, p.text, cur, b.edge.from))
+                        assert(b.edge.to > b.edge.from, string.format("%s(%s): empty edge", raw, p.text))
+                        cur = b.edge.to
+                    end
+                    assert(cur == cov, string.format("%s(%s): cur=%d ~= cov=%d", raw, p.text, cur, cov))
+                    assert(p.tail == raw:sub(cov + 1), string.format("%s(%s): tail mismatch", raw, p.text))
+                    if p.tail == "" then
+                        assert(utf8.len(p.text) == #p.blocks, string.format("%s(%s): block/char count mismatch", raw, p.text))
+                        local r = decode.readings(p)
+                        assert(#r == 2 * #p.blocks, string.format("%s(%s): bad readings %q", raw, p.text, r))
+                    end
+                end
+            end
+
+            local function has_cand(paths_list, want)
+                for _, item in ipairs(paths_list or {}) do
+                    if item.text == want then return true end
+                end
+                return false
+            end
+
+            -- (1) 13 组无歧义 C+o -> C+uo 省介音简化
+            local SH_EXPECT = {
+                { "so", "所", "我" },
+                { "sho", "说", "是" },
+                { "zo", "做", "自" },
+                { "co", "错", "次" },
+                { "do", "多", "的" },
+                { "ho", "或", "好" },
+                { "go", "过", "个" },
+                { "to", "托", "体" },
+                { "ro", "若", "日" },
+                { "cho", "戳", "吃" },
+            }
+            for _, tc in ipairs(SH_EXPECT) do
+                local ps, cov = decode.decode(l_m15, tc[1], {}, none, {})
+                assert(cov == #tc[1], tc[1] .. " must cover full input")
+                assert_path_invariants(tc[1], ps, cov)
+                assert(ps[1].text == tc[2], string.format("shorthand %s expected %s, got %s", tc[1], tc[2], ps[1].text))
+                assert(ps[1].text ~= tc[3], string.format("shorthand %s must not be stolen by %s", tc[1], tc[3]))
+                assert(decode.is_pure(ps[1]), tc[1] .. " shorthand must be non-typo pure path")
+            end
+            -- 其余 3 组（no/ko/zho）确认映射到 nuo/kuo/zhuo 合法字且非错拼
+            for _, pair in ipairs({ { "no", "诺" }, { "ko", "扩" }, { "zho", "着" }, { "go", "国" }, { "ho", "活" } }) do
+                local ps, cov = decode.decode(l_m15, pair[1], {}, none, {})
+                assert(cov == #pair[1] and has_cand(ps, pair[2]),
+                    string.format("shorthand %s must contain %s (top=%s)", pair[1], pair[2], tostring(ps[1] and ps[1].text)))
+                assert(decode.is_pure(ps[1]), pair[1] .. " must be pure")
+            end
+            -- 多音节省介音词句
+            for _, tc in ipairs({
+                { "soyi", "所以" },
+                { "zotian", "昨天" },
+                { "woxiangsho", "我想说" },
+                { "zhonggo", "中国" },
+                { "golaile", "过来了" },
+            }) do
+                local ps, cov = decode.decode(l_m15, tc[1], {}, none, {})
+                assert(cov == #tc[1] and ps[1].text == tc[2],
+                    string.format("shorthand phrase %s expected %s, got %s", tc[1], tc[2], tostring(ps[1] and ps[1].text)))
+                assert(decode.is_pure(ps[1]), tc[1] .. " must remain pure")
+            end
+            local ps_gw, cov_gw = decode.decode(l_m15, "gowei", {}, none, {})
+            assert(cov_gw == 5 and ps_gw[1].text ~= "各位" and has_cand(ps_gw, "国威"),
+                "gowei must decode via go->guo, not ge->各位: got " .. tostring(ps_gw[1] and ps_gw[1].text))
+            -- 双拼不受全拼省介音影响（小鹤 sho 为 3 键非法双拼，不得走全拼 sho->shuo 出「说」）
+            local c_fly_sh = make_ctx({
+                nova_ps_sp = "flypy", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_plugins_gen = "m15-fly-sh",
+            })
+            local ps_fly_sho, cov_fly_sho = decode.decode(assert(decode.layout(c_fly_sh)), "sho", {}, none, {})
+            assert(cov_fly_sho < 3 and ps_fly_sho[1].text ~= "说",
+                "flypy sho must not use quanpin C+o shorthand: got " .. tostring(ps_fly_sho[1] and ps_fly_sho[1].text))
+
+            -- (2) FIX_KIND 罚分方向修复（s 换序优于 r/n/i/d/v）与经典错拼恢复
+            for _, tc in ipairs({
+                { "zhognguo", "中国" },
+                { "nihap", "你好" },
+                { "xieixe", "谢谢" },
+                { "shijei", "世界" },
+            }) do
+                local ps, cov = decode.decode(l_m15, tc[1], {}, none, {})
+                assert(cov == #tc[1] and ps[1].text == tc[2],
+                    string.format("typo %s expected %s, got %s", tc[1], tc[2], tostring(ps[1] and ps[1].text)))
+                assert_path_invariants(tc[1], ps, cov)
+            end
+            -- 验证 swap 边比 omit 边罚分更低：zhogn(s=3.0) 得分高于同词频基准下未修复的反转罚分
+            local ps_s = decode.decode(l_m15, "zhognguo", {}, none, {})
+            local ps_exact = decode.decode(l_m15, "zhongguo", {}, none, {})
+            local swap_pen = ps_exact[1].score - ps_s[1].score
+            assert(swap_pen > 4.5 and swap_pen < 5.5,
+                string.format("expected swap penalty ~5.1 (7.5 - 3.0*0.8), got %.2f", swap_pen))
+
+            -- (3) 跨音节相邻键颠倒（含 nhiao/wmoen/zheeg/buayo/yinewi/xieixe/pengoyu + 真实跨界颠倒与句子续写）
+            for _, tc in ipairs({
+                { "nhiao", "你好" },
+                { "wmoen", "我们" },
+                { "zheeg", "这个" },
+                { "buayo", "不要" },
+                { "yinewi", "因为" },
+                { "xieixe", "谢谢" },
+                { "pengoyu", "朋友" },
+                { "zhgee", "这个" },
+                { "byuao", "不要" },
+                { "yiwnei", "因为" },
+                { "penygou", "朋友" },
+                { "nhiaoma", "你好吗" },
+                { "wmoenqu", "我们去" },
+            }) do
+                local ps, cov = decode.decode(l_m15, tc[1], {}, none, {})
+                assert(cov == #tc[1] and ps[1].text == tc[2],
+                    string.format("cross-swap %s expected %s, got %s", tc[1], tc[2], tostring(ps[1] and ps[1].text)))
+                assert_path_invariants(tc[1], ps, cov)
+            end
+            -- 逐键输入缓存一致性（nhiao / wmoen / pengoyu）
+            for _, tc in ipairs({ { "nhiao", "你好" }, { "wmoen", "我们" }, { "pengoyu", "朋友" } }) do
+                local cache = {}
+                local last_ps, last_cov
+                for i = 1, #tc[1] do
+                    last_ps, last_cov = decode.decode(l_m15, tc[1]:sub(1, i), {}, none, cache)
+                end
+                assert(last_cov == #tc[1] and last_ps[1].text == tc[2],
+                    "incremental decode mismatch for " .. tc[1] .. ": got " .. tostring(last_ps[1] and last_ps[1].text))
+            end
+
+            -- (4) 合法音节软纠错（rugou/pengyu/xihun/suyi 等）+ 原合法读法留备选 + 正常高频词零误伤
+            local env_m15, ctx_m15 = make_ps_env({
+                nova_layout_type = "phonoshape",
+                nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_fuzzy = "",
+                nova_plugins_gen = "m15-ps",
+            }, { english = false }, {
+                ["wzuVme"] = { "为什么" },
+                ["wzuV"] = { "为啥", "卫生" },
+                ["uVme"] = { "什么", "上面" },
+                ["zluV"] = { "再说", "在世" },
+                ["zluVme"] = { { text = "在什么", type = "sentence" }, { text = "再说么", type = "sentence" } },
+            })
+            for _, tc in ipairs({
+                { "rugou", "如果", "乳沟" },
+                { "pengyu", "朋友", "彭宇" },
+                { "xihun", "喜欢", "系婚" },
+                { "suyi", "所以", "素以" },
+            }) do
+                local cands = run_translate(env_m15, ctx_m15, tc[1])
+                assert(cands[1].text == tc[2],
+                    string.format("soft-typo %s expected %s, got %s", tc[1], tc[2], tostring(cands[1] and cands[1].text)))
+                local tr_str = ctx_m15:get_property("nova_tree")
+                assert(tr_str:find(tc[3], 1, true),
+                    string.format("soft-typo %s must retain original reading %s in tree alts: %s", tc[1], tc[3], tr_str))
+            end
+            for _, tc in ipairs({
+                { "wodepengyu", "我的朋友" },
+                { "woxihunni", "我喜欢你" },
+                { "rugounilai", "如果你来" },
+            }) do
+                local ps, cov = decode.decode(l_m15, tc[1], {}, none, {})
+                assert(cov == #tc[1] and ps[1].text == tc[2],
+                    string.format("soft-typo sentence %s expected %s, got %s", tc[1], tc[2], tostring(ps[1] and ps[1].text)))
+                assert_path_invariants(tc[1], ps, cov)
+            end
+            -- 正常高频/常见词零误伤（且败北的软纠错路径不得渗入 paths[2..8] 供 GPT-2 反向劫持）
+            for _, tc in ipairs({
+                { "chukou", "出口", "出括" },
+                { "meiguo", "美国", "没够" },
+                { "pengyou", "朋友", "彭宇" },
+                { "ruguo", "如果", "乳沟" },
+                { "zheli", "这里", "这留" },
+                { "xuexi", "学习", nil },
+                { "zhidao", "知道", nil },
+                { "wenti", "问题", nil },
+                { "yinwei", "因为", nil },
+                { "suoyi", "所以", nil },
+                { "jintian", "今天", nil },
+                { "beijing", "北京", nil },
+                { "zhongguo", "中国", nil },
+                { "xixi", "嘻嘻", "学习" },
+                { "jishi", "及时", "就是" },
+                { "tijian", "体检", "推荐" },
+                { "difang", "地方", "对方" },
+                { "duifang", "对方", "地方" },
+                { "kaishui", "开水", "开始" },
+                { "danshui", "淡水", "但是" },
+                { "zijiu", "自救", "自己" },
+                { "rugu", "入股", "如果" },
+            }) do
+                local ps, cov = decode.decode(l_m15, tc[1], {}, none, {})
+                assert(cov == #tc[1] and ps[1].text == tc[2],
+                    string.format("clean word %s expected %s, got %s", tc[1], tc[2], tostring(ps[1] and ps[1].text)))
+                if tc[3] then
+                    assert(not has_cand(ps, tc[3]),
+                        string.format("clean word %s must not leak soft-typo %s into paths", tc[1], tc[3]))
+                end
+            end
+
+            -- (5) 防止 typo 边阻塞句中简拼（weishme/zaishme）与误纠末尾半截音节（jiush/qish/nihaosh）
+            local c_wsm = run_translate(env_m15, ctx_m15, "weishme")
+            assert(c_wsm[1].text == "为什么", "weishme expected 为什么, got " .. tostring(c_wsm[1] and c_wsm[1].text))
+            local c_zsm = run_translate(env_m15, ctx_m15, "zaishme")
+            assert(c_zsm[1].text == "在什么", "zaishme expected 在什么, got " .. tostring(c_zsm[1] and c_zsm[1].text))
+            local c_wxsm = run_translate(env_m15, ctx_m15, "woxiangshme")
+            assert(c_wxsm[1].text == "我想什么", "woxiangshme expected 我想什么, got " .. tostring(c_wxsm[1] and c_wxsm[1].text))
+
+            -- jiush / qish / nihaosh 逐键与直出均不误纠成「激素/切」，保前文 + 尾块 sh
+            local ps_jiush, cov_jiush = decode.decode(l_m15, "jiush", {}, none, {})
+            assert(cov_jiush == 3 and ps_jiush[1].tail == "sh" and ps_jiush[1].text == "就sh",
+                "jiush must keep 就+sh, got " .. tostring(ps_jiush[1] and ps_jiush[1].text))
+            local ps_qish, cov_qish = decode.decode(l_m15, "qish", {}, none, {})
+            assert(cov_qish == 2 and ps_qish[1].tail == "sh" and not ps_qish[1].text:find("切") and not ps_qish[1].text:find("且"),
+                "qish must keep qi+sh (not 切/且), got " .. tostring(ps_qish[1] and ps_qish[1].text))
+            run_translate(env_m15, ctx_m15, "jiu")
+            run_translate(env_m15, ctx_m15, "jius")
+            local c_jiush = run_translate(env_m15, ctx_m15, "jiush")
+            assert(c_jiush[1].text == "就" and ctx_m15:get_property("nova_tree"):find("0ta0\t3\t5\tsh\tsh", 1, true),
+                "key-by-key jiush must preserve 就 + tail sh, got " .. tostring(c_jiush[1] and c_jiush[1].text))
+            run_translate(env_m15, ctx_m15, "qi")
+            run_translate(env_m15, ctx_m15, "qis")
+            local c_qish = run_translate(env_m15, ctx_m15, "qish")
+            assert(not c_qish[1].text:find("切") and not c_qish[1].text:find("且")
+                and ctx_m15:get_property("nova_tree"):find("0ta0\t2\t4\tsh\tsh", 1, true),
+                "key-by-key qish must preserve qi + tail sh, got " .. tostring(c_qish[1] and c_qish[1].text))
+            run_translate(env_m15, ctx_m15, "nihao")
+            local c_nhsh = run_translate(env_m15, ctx_m15, "nihaosh")
+            assert(c_nhsh[1].text == "你好" and ctx_m15:get_property("nova_tree"):find("0ta0\t5\t7\tsh\tsh", 1, true),
+                "nihaosh must preserve 你好 + tail sh, got " .. tostring(c_nhsh[1] and c_nhsh[1].text))
+            print("phonoshape: M1.5 quanpin 13-shorthand, FIX_KIND, cross-swap, soft-typo, jianpin & tail-guard passed")
+        end
     end
 end

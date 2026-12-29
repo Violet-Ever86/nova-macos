@@ -380,6 +380,19 @@ do
         ke = { { "可", "dk" }, { "克", "sk" } },
         xx = { { "写", "mx" }, { "谢", "yx" } },
         dl = { { "代", "rd" }, { "带", "jd" } },
+        xd = { { "想", "xm" } },
+        uo = { { "说", "ys" } },
+        vs = { { "中", "ls" } },
+        go = { { "国", "ky" }, { "过", "zc" } },
+        so = { { "所", "pj" } },
+        zo = { { "做", "rg" } },
+        wz = { { "为", "dw" } },
+    }
+    local mock_shorthand_o = {
+        ["do"] = "duo", ["to"] = "tuo", ["no"] = "nuo", ["go"] = "guo",
+        ["ko"] = "kuo", ["ho"] = "huo", ["zo"] = "zuo", ["co"] = "cuo",
+        ["so"] = "suo", ["zho"] = "zhuo", ["cho"] = "chuo", ["sho"] = "shuo",
+        ["ro"] = "ruo",
     }
     local function mock_decode()
         local M = {}
@@ -429,8 +442,9 @@ do
                 if lay.is_quanpin then
                     for l = math.min(6, #raw - pos), 1, -1 do
                         local ch = raw:sub(pos + 1, pos + l)
-                        if ch:match("^[a-z]+$") and lay.qp.code[ch] then
-                            py_len, z = l, lay.qp.code[ch]; break
+                        local canon = mock_shorthand_o[ch] or ch
+                        if ch:match("^[a-z]+$") and lay.qp.code[canon] then
+                            py_len, z = l, lay.qp.code[canon]; break
                         end
                     end
                 else
@@ -628,6 +642,92 @@ do
             assert(c_en[1].text == en_word and t_en:find("^0ea0\t0\t" .. #en_word .. "\t"),
                    "qp ps " .. en_word .. " must promote to English")
         end
+    end
+
+    -- M1.5 全拼 13 组省介音简化 + 独立 go + 纠错词句与混输边界回归
+    do
+        -- 1. 13 组省介音（词句中含 woxiangsho/zhonggo/soyi/zotian/gowei/golaile 及单独 so/sho/zo/do/to/no/ho/co/ro/ko/zho/cho）保中文首选
+        for _, cn_raw in ipairs({
+            "woxiangsho", "zhonggo", "soyi", "zotian", "gowei", "golaile", "zhegesho", "zhegego",
+            "doyi", "toyi", "noyi", "goyi", "koyi", "hoyi", "zoyi", "coyi", "zhoyi", "choyi", "shoyi", "royi",
+            "so", "do", "to", "no", "ho", "zo", "co", "sho", "ro", "ko", "zho", "cho",
+            "niRExiangsho", "niREzhonggo", "woPDgowei", "woPDsho", "woPDsoyi",
+        }) do
+            local up = "0a0\t0\t" .. #cn_raw .. "\t" .. cn_raw .. "\t音形中文\31"
+            local cands, t = run_ps("quanpin", "explicit", "", cn_raw, up)
+            assert(cands[1].text == "音形中文" and t == up, "m1.5 qp ps " .. cn_raw .. " must keep Chinese #1, got " .. tostring(cands[1].text))
+        end
+
+        -- 2. 独立 go：english=true 保英文首选、中文留备选；english=false 保中文首选；pin 中文时让位
+        do
+            local up = "0a0\t0\t2\tgo\t过\31"
+            context.options = { english = true }
+            context.input = "go"
+            seg = { _start = 0, _end = 2, has_tag = function(_, tag) return tag == "nova_ps" end }
+            context.properties = {
+                nova_layout_type = "phonoshape", nova_ps_sp = "quanpin", nova_ps_aux_mode = "explicit",
+                nova_tree = up, nova_ps_pick = "1",
+            }
+            local cands = {}
+            yield = function(c) cands[#cands + 1] = c end
+            english.func(stream({ Candidate("nova_ps", 0, 2, "过") }), env)
+            assert(cands[1].text == "go" and cands[2] and cands[2].text == "过",
+                   "m1.5 standalone go (en=on) must keep go #1 and Chinese #2")
+            assert(context.properties.nova_tree == "0ea0\t0\t2\tgo\tgo\31\t过\31\0312\0310",
+                   "m1.5 standalone go tree: " .. tostring(context.properties.nova_tree))
+            n = n + 1
+
+            local c_off, t_off = run_ps("quanpin", "explicit", "", "go", up, nil, { english = false })
+            assert(c_off[1].text == "音形中文" and t_off == up, "m1.5 standalone go (en=off) must keep Chinese")
+
+            local c_pin = run_ps("quanpin", "explicit", "", "go", up, { nova_ps_pins = "0:2:国" })
+            assert(c_pin[1].text == "音形中文", "m1.5 standalone go pinned to Chinese must yield")
+        end
+
+        -- 3. 省介音 + 英文词/前缀混输，以及常见英文词不被省介音误吞
+        for _, case in ipairs({
+            { raw = "woxiangshogithub", want = "我想说github", en_from = 10, en_to = 16 },
+            { raw = "zhonggogithub", want = "中国github", en_from = 7, en_to = 13 },
+            { raw = "niRExiangshogithub", want = "你想说github", en_from = 12, en_to = 18 },
+        }) do
+            local cands, t = run_ps("quanpin", "explicit", "", case.raw)
+            assert(cands[1].text == case.want, "m1.5 mixed " .. case.raw .. " -> " .. tostring(cands[1].text))
+            local blks = parse_lines(t)
+            local last = blks[#blks]
+            assert(last and last.flags == "0ea0" and last.from == case.en_from and last.to == case.en_to and last.text == "github",
+                   "m1.5 mixed " .. case.raw .. " tree: " .. tostring(t))
+        end
+        do
+            local up_pyth = "0a0\t0\t7\tzhonggo\t中国\31\n0ta0\t7\t11\tpyth\tpyth\31"
+            local c_pyth, t_pyth = run_ps("quanpin", "explicit", "", "zhonggopyth", up_pyth)
+            assert(c_pyth[1].text == "中国pyth", "m1.5 zhonggopyth: " .. tostring(c_pyth[1].text))
+            assert(t_pyth:find("0ea0\t7\t11\tpyth\tpyth\31", 1, true), "m1.5 zhonggopyth tree: " .. tostring(t_pyth))
+            local c_shop = run_ps("quanpin", "explicit", "", "woxiangshop")
+            assert(c_shop[1].text == "我想shop", "m1.5 woxiangshop: " .. tostring(c_shop[1].text))
+        end
+        for _, en_word in ipairs({ "short", "show", "good", "soon", "docker", "echo", "sudo", "todo", "someone" }) do
+            local cands = run_ps("quanpin", "explicit", "", en_word)
+            assert(cands[1].text == en_word, "m1.5 English word " .. en_word .. " must stay English, got " .. tostring(cands[1].text))
+        end
+
+        -- 4. 跨音节颠倒 / 软纠错 / 简拼词句在 english=true 时不被英文或原串劫持
+        for _, typo_cn in ipairs({
+            "nhiao", "wmoen", "zheeg", "buayo", "yinewi", "xieixe", "pengoyu",
+            "weishme", "zaishme", "rugou", "pengyu", "xihun", "suyi",
+            "zhognguo", "nihap", "shijei", "jiush", "qish",
+            "wmoensho", "weishmesho", "buayosho", "suyisho",
+        }) do
+            local up = "0a0\t0\t" .. #typo_cn .. "\t" .. typo_cn .. "\t音形中文\31"
+            local cands, t = run_ps("quanpin", "explicit", "", typo_cn, up)
+            assert(cands[1].text == "音形中文" and t == up, "m1.5 typo/jianpin " .. typo_cn .. " must keep Chinese #1")
+        end
+
+        -- 5. 普通全拼（not is_ps）零回归：13 组省介音不影响普通全拼路线
+        context.options = { quanpin = true, english = true }
+        run("python", "python")
+        run("zhegegithub", "这个github")
+        run("woxiangsho", "中文中文sho")
+        run("nihaosh")
     end
 
     -- 3. 混输树内 Tab 聚焦（nova_ps_focus）与数字锁定（nova_ps_pins）：保住 0ea0 英文块，填满全串坐标备选，不写中文学习表
