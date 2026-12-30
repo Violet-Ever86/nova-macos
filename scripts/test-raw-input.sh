@@ -59,6 +59,8 @@ static void reset(bool quanpin) {
   api->set_option(sid, "ascii_mode", False);
   api->set_option(sid, "ascii_punct", False);
   api->set_option(sid, "english", True);
+  api->set_option(sid, "jianpin", True);
+  api->set_option(sid, "typo_correct", True);
   api->set_option(sid, "zrm", quanpin ? False : True);
   api->set_option(sid, "quanpin", quanpin ? True : False);
   api->set_property(sid, "nova_layout", quanpin ? "quanpin" : "zrm");

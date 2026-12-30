@@ -329,7 +329,10 @@ function M.layout(ctx)
             initial_map=sp_entry and sp_entry.initial_map or nil,
             initial_syl=sp_entry and sp_entry.initial_syl or nil,
             finals_map=sp_entry and sp_entry.finals_map or nil,
-            qp=qp_table, fuzzy=qp_fuzzy, english_on=(ctx.get_option and ctx:get_option("english")) and true or false,
+            qp=qp_table, fuzzy=qp_fuzzy,
+            english_on=(ctx.get_option and ctx:get_option("english")) and true or false,
+            jianpin_on=(ctx.get_option and ctx:get_option("jianpin")) and true or false,
+            typo_on=(ctx.get_option and ctx:get_option("typo_correct")) and true or false,
             aux=aux_entry.map, aux_first=aux_entry.first,
             codes=syllables, mode=mode, lead=lead, postfix_slash=postfix_slash}
 end
@@ -620,7 +623,7 @@ local function edges_quanpin(layout, raw, pos, pins)
     local fuzzy = layout.fuzzy
     local rem = #raw - pos
     local max_len = math.min(rem, math.max(T.maxl or 6, T.maxfix or 6, T.maxfuzzy or 6))
-    local allow_soft = #raw >= 4 and not (pins and pins[pos])
+    local allow_soft = layout.typo_on and #raw >= 4 and not (pins and pins[pos])
     local seen = {}
     local function add(py_len, z, base_cost, is_typo, is_fuzzy, is_soft)
         local k = py_len .. ":" .. z
@@ -651,7 +654,7 @@ local function edges_quanpin(layout, raw, pos, pins)
                     if az then add(len, az, 5.2, true, false, true) end
                 end
             end
-        elseif QP_SHORTHAND_UO[chunk] and not standalone_en then
+        elseif layout.typo_on and QP_SHORTHAND_UO[chunk] and not standalone_en then
             local sh = QP_SHORTHAND_UO[chunk]
             local sz = T.code[sh]
             if sz then
@@ -677,7 +680,7 @@ local function edges_quanpin(layout, raw, pos, pins)
             -- 末尾半截合法音节前缀（T.lp[chunk]）当没打完不纠，与 nova_quanpin 原则一致。
             -- 同时禁止单音节纠错表吞并「双声母简拼 + 完整音节」（如 zhge -> zhe 吞掉 ge，漏出「这个」）。
             local is_init_plus_syl = len >= 4 and QP_INIT_2[chunk:sub(1, 2)] and T.code[chunk:sub(3)] ~= nil
-            if len >= 2 and not is_init_plus_syl and T.fix and T.fix[chunk] and (pos + len < #raw or not (T.lp and T.lp[chunk])) then
+            if layout.typo_on and len >= 2 and not is_init_plus_syl and T.fix and T.fix[chunk] and (pos + len < #raw or not (T.lp and T.lp[chunk])) then
                 local fixes = T.fix[chunk]
                 for i = 1, math.min(6, #fixes) do
                     local syl = fixes[i]
@@ -696,6 +699,7 @@ end
 -- 全拼跨音节相邻键颠倒边：在 [pos, pos+span) 上交换两音节边界相邻字符（mid 与 mid+1），
 -- 仅在局部无精确单/双音节切分且交换后能组成词典真词时生成；e1/e2 严格连续覆盖 [pos, final_stop)。
 local function cross_swap_edges(layout, raw, pos, pins)
+    if not layout.typo_on then return nil end
     local T = layout.qp
     if not T then return nil end
     local lower_run = raw:sub(pos + 1):match("^[a-z]+")
@@ -872,7 +876,7 @@ local function edges(layout, raw, pos, pins)
         end
     end
     -- 双拼「大写或其它」模式下的硬错键纠错：只在非法双拼对上触发（合法双拼零打扰）。
-    if layout.mode == "explicit" and pair:match("^[a-z;][a-z;]$") then
+    if layout.typo_on and layout.mode == "explicit" and pair:match("^[a-z;][a-z;]$") then
         local a, b = pair:sub(1, 1), pair:sub(2, 2)
         local seen_z = {}
         local function try_pair(cand_pair, cost)
@@ -1094,7 +1098,8 @@ function M.decode(layout,raw,pins,preference,cache,locks)
     local exact_reach = layout.is_quanpin and {[0]=true} or nil
     local last,exact_last=0,0
     local key_span = layout.is_quanpin and 12 or 6
-    local soft_prefix = layout.is_quanpin and (#raw >= 4 and "1|" or "0|") or ""
+    local soft_prefix = (layout.typo_on and "T" or "t") .. (layout.english_on and "E" or "e")
+        .. (layout.is_quanpin and (#raw >= 4 and "1|" or "0|") or "|")
     for pos=0,#raw-1 do
         if reachable[pos] then
             local key=soft_prefix..raw:sub(pos+1,pos+key_span)
@@ -1317,7 +1322,7 @@ end
 -- 尝试换序与物理邻键，若能与相邻词块组成高频多字真词（word_freq >= 5000），返回橙块局部备选表。
 -- 绝不修改 paths[1] 首选，且仅在显式模式非全拼无尾巴时生效。
 function M.soft_typo_alts(layout, raw, p, words)
-    if not layout or layout.is_quanpin or layout.mode ~= "explicit"
+    if not layout or not layout.typo_on or layout.is_quanpin or layout.mode ~= "explicit"
         or not p or p.tail ~= "" or not p.blocks or #p.blocks < 2
         or not words or #words < 2 then
         return nil

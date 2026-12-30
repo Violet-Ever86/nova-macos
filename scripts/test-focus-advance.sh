@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
   for (int i = 0; i < 60 && prop("nova_lm_ready") != "1"; ++i) { key('a'); std::this_thread::sleep_for(std::chrono::milliseconds(50)); key(0xff08); }
   api->clear_composition(sid);
   api->set_option(sid, "zrm", True); api->set_option(sid, "quanpin", False);
+  api->set_option(sid, "english", False); api->set_option(sid, "jianpin", False); api->set_option(sid, "typo_correct", False);
   api->set_property(sid, "nova_layout", "zrm"); api->set_property(sid, "nova_lm_reset", "1");
 
   // #67：整句已有的「提测」也应在整块焦点首页；不挤掉首字，选中后按整段上屏。
@@ -328,7 +329,9 @@ int main(int argc, char** argv) {
   auto type9 = [&](const char* s) { api->clear_composition(sid); api->set_property(sid, "nova_lm_reset", "1"); for (; *s; ++s) key((unsigned char)*s); };
   auto shift_tab9 = [&] { api->process_key(sid, 0xff09, 1); };
   auto show = [](const Block& b) { std::string s = b.flags + " " + b.text + ":"; for (auto& a : b.alts) s += a.text + "@" + std::to_string(a.from) + "-" + std::to_string(a.to) + " "; return s; };
-  api->set_option(sid, "zrm", True); api->set_option(sid, "quanpin", False); api->set_property(sid, "nova_layout", "zrm");
+  api->set_option(sid, "zrm", True); api->set_option(sid, "quanpin", False);
+  api->set_option(sid, "english", False); api->set_option(sid, "jianpin", False); api->set_option(sid, "typo_correct", False);
+  api->set_property(sid, "nova_layout", "zrm");
   for (int hooks = 0; hooks < (argc > 4 && argv[4][0] ? 2 : 1); ++hooks) {
     api->set_property(sid, "nova_hooks", hooks ? argv[4] : ""); api->set_property(sid, "nova_plugins_gen", hooks ? "2" : "1");
     const std::string tag = hooks ? "hooks_" : "plain_";

@@ -30,7 +30,7 @@
 --   末尾只打了一半的英文词满 5 个字母起也认（woyspytho → 我用pytho），改错键的写法留作备选；
 --   切得通的首选照旧中文，带英文的写法排第 2（vegenature：这个拿土热、这个nature），见 doubtful_english。
 -- 上屏的是用户打的字母，不按词库改大小写。
--- 开关 english（设置里的「中英混输」），默认开。
+-- 开关 english（设置里的「中英混输」），默认关。
 
 local quanpin = require("nova_quanpin")
 local tree_alts = require("nova_tree_alts")
@@ -719,6 +719,7 @@ local function quanpin_pick(env, word, tree, ps_layout)
         units = qp_tokenize_for_ps(ps_layout, word)
     else
         local groups = quanpin._groups(env.engine.context)
+        -- 英文/中文启发式切分故意不传 jianpin/typo（保持默认 true），避免关掉中文纠错或简拼时误把拼音错拼/简拼当成英文。
         local ok, us = pcall(quanpin._tokenize, word, "", false, "quanpin", next(groups) and groups or nil)
         if ok then units = us end
     end
@@ -1222,6 +1223,7 @@ end
 
 local function ps_qp_segment_run(T, s, groups)
     if not s:find("[dtngkhzcsr]o") then
+        -- 仅用于中英判别启发式，保持 _tokenize 默认完整音节/简拼/纠错识别语义。
         local ok, units = pcall(quanpin._tokenize, s, "", false, "quanpin", groups)
         return ok and units or nil
     end
@@ -2230,6 +2232,21 @@ local function init(env)
     end
     if ctx and ctx.commit_notifier then
         env.en_commit_conn = ctx.commit_notifier:connect(function(c)
+            if c.get_property then
+                env.last_reset_seq = c:get_property("nova_lm_reset_seq") or ""
+                env.last_surrounding = c:get_property("nova_lm_surrounding") or ""
+            end
+            if c.get_option and not c:get_option("english") then
+                env.en_streak, env.last_en_word = 0, ""
+                if c.set_property then
+                    c:set_property("nova_ctx_mode", "zh")
+                    c:set_property("nova_en_spaced", "")
+                    c:set_property("nova_after_en", "")
+                    c:set_property("nova_after_digit", "")
+                    c:set_property("nova_last_punct", "")
+                end
+                return
+            end
             local text = c:get_commit_text() or ""
             local trimmed = text:gsub("%s+$", "")
             if c.set_property then
@@ -2237,10 +2254,6 @@ local function init(env)
                 c:set_property("nova_after_digit", trimmed:match("%d$") and "1" or "")
                 c:set_property("nova_after_en", (not trimmed:find("[\228-\233]") and trimmed:match("[A-Za-z0-9]$")) and "1" or "")
                 c:set_property("nova_last_punct", "")
-            end
-            if c.get_property then
-                env.last_reset_seq = c:get_property("nova_lm_reset_seq") or ""
-                env.last_surrounding = c:get_property("nova_lm_surrounding") or ""
             end
             if trimmed == "" then return end
             local cur_mode = c.get_property and (c:get_property("nova_ctx_mode") or "zh") or "zh"

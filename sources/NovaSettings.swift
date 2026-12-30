@@ -157,9 +157,14 @@ enum NovaOptions {
       ?? (layout == "mspy" || layout == "sogou")
   }
 
-  /// 智能音形处于「小写直输」模式（中英混输走 L1 零冲突层，简拼与纠错保持停用）。
+  /// 智能音形处于「小写直输」模式（中英混输走 L1 零冲突层，双拼错键纠错暂停）。
   static var psLowerModeActive: Bool {
     phonoshapeActive && psEffectiveAuxMode == "lower"
+  }
+
+  /// 输入法引擎 1.0 双拼处于激活态（简拼与纠错由插件中心对应扩展管理）。
+  static var classicShuangpinActive: Bool {
+    !isPhonoshapeEngine && !isTableLayout && !psIsQuanpin
   }
 
   static var layouts: [(id: String, name: String, hint: String)] {
@@ -182,6 +187,8 @@ enum NovaOptions {
     ("full_shape", "全角字符"),
     ("ascii_punct", "中文状态下用英文标点"),
     ("english", "中英混输：打英文单词出英文（github、readme）"),
+    ("jianpin", "简拼：按声母缩写拼词（wm 出「我们」、rmb 出「人民币」）"),
+    ("typo_correct", "智能纠错：自动纠正拼写错键（主要针对全拼；双拼显式模式含基础兜底）"),
     ("quanpin_partial", "全拼补全：没打完也出候选"),
     ("sp_abbrev", "双拼简拼：只打一个声母也出字（l 出「了」，句末的 l 也算）"),
     ("last_alts", "始终列出最后一个词的备选：数字键直接选，不用先移过去"),
@@ -268,9 +275,9 @@ enum NovaOptions {
 
   // 仍保留在本体设置界面的核心开关；已迁入插件市场的旧开关（sp_abbrev、last_alts、quanpin_partial、fuzzy_*）
   // 统一固定下发 false，避免 1.0.5.5 升级用户残留界面无法关闭的幽灵开关。
-  private static let coreToggles: Set<String> = ["full_shape", "ascii_punct", "english"]
-  // 没设过时默认开的开关。其余没设过就是关。
-  private static let defaultOn: Set<String> = ["english"]
+  private static let coreToggles: Set<String> = ["full_shape", "ascii_punct", "english", "jianpin", "typo_correct"]
+  // 没设过时默认开的开关。其余没设过就是关（中英混输、简拼、智能纠错均默认关）。
+  private static let defaultOn: Set<String> = []
 
   static func toggle(_ id: String) -> Bool {
     guard coreToggles.contains(id) else { return false }
@@ -716,15 +723,15 @@ private final class NovaLayoutPane: NovaSettingsPane {
     psLead.selectItem(at: NovaOptions.psLeadKeys.firstIndex(where: { $0.id == lead }) ?? 0)
     psLead.isEnabled = psActive && mode == "explicit"
     if isQP {
-      psHint.stringValue = "全拼固定使用「大写或其它」模式；支持声母简拼、模糊音、智能纠错、中英混输与句末反引号 ` 跨位补码。"
+      psHint.stringValue = "全拼固定使用「大写或其它」模式；支持辅助码与句末反引号 ` 跨位补码，中英混输、简拼与智能纠错可在「选项」页按需开启。"
     } else if mode == "lower" {
-      psHint.stringValue = "「小写直输」支持无引导连打辅助码、零冲突简拼与隔音符简拼；中英混输支持大写/驼峰、5 字母以上英文与强语境缩写直出，3–4 字母小写优先辅码与中文（错键纠错暂停）。"
+      psHint.stringValue = "「小写直输」支持无引导连打辅助码；中英混输与简拼可在「选项」页按需开启（小写直输下暂停双拼错键纠错）。"
     } else if lead == ";" && NovaOptions.psSpUsesSemicolon {
       psHint.stringValue = "当前双拼占用分号键，已自动避让分号引导；仍支持 Shift 大写、反引号 ` 与后置斜杠 /。"
     } else if lead == "/" {
-      psHint.stringValue = "前置斜杠 / 引导已启用（自动停用后置斜杠确认）；同时支持 Shift 大写、反引号 ` 与中英混输。"
+      psHint.stringValue = "前置斜杠 / 引导已启用（自动停用后置斜杠确认）；同时支持 Shift 大写、反引号 `；中英混输、简拼与智能纠错可在「选项」页独立开关。"
     } else {
-      psHint.stringValue = "「大写或其它」支持 Shift 大写、反引号 ` 跨位补码、后置斜杠 / 与可选引导键；中英混输、简拼与硬错键纠错照常生效。"
+      psHint.stringValue = "「大写或其它」支持 Shift 大写、反引号 ` 跨位补码、后置斜杠 / 与可选引导键；中英混输、简拼与智能纠错可在「选项」页独立开关。"
     }
     if aux.isHidden == showAux || psPanel.isHidden == psActive || tableHint.isHidden == isTable {
       aux.isHidden = !showAux
@@ -746,10 +753,16 @@ private final class NovaLayoutPane: NovaSettingsPane {
 // MARK: - 选项
 
 private final class NovaOptionsPane: NovaSettingsPane {
-  private static let coreToggleIDs: Set<String> = ["full_shape", "ascii_punct", "english"]
+  private static let coreToggleIDs: Set<String> = ["full_shape", "ascii_punct", "english", "jianpin", "typo_correct"]
   private var boxes = [(id: String, button: NSButton)]()
   private let englishLowerHint = NovaUI.wrapping(
     "输入法引擎 2.0「小写直输」下：支持大写/驼峰、5 字母以上英文与强语境缩写（如我爱用AI）直出；3–4 字母小写优先保留辅码与中文。",
+    width: NovaUI.contentWidth, color: .secondaryLabelColor)
+  private let typoLowerHint = NovaUI.wrapping(
+    "输入法引擎 2.0「小写直输」下暂停双拼错键纠错（完整双拼纠错独立开发中）。",
+    width: NovaUI.contentWidth, color: .secondaryLabelColor)
+  private let classicSpHint = NovaUI.wrapping(
+    "当前为输入法引擎 1.0 双拼：简拼与错键纠错由「插件中心」对应扩展管理，不受上方「简拼」「智能纠错」开关控制。",
     width: NovaUI.contentWidth, color: .secondaryLabelColor)
   private var fuzzyBoxes = [(id: String, button: NSButton)]()
   /// 装好的拼写规则插件（type: algebra，用户自己写的模糊音规则），每个一个开关，跟着插件列表重建。
@@ -774,8 +787,13 @@ private final class NovaOptionsPane: NovaSettingsPane {
       if id == "english" {
         englishLowerHint.isHidden = true
         stack.addArrangedSubview(englishLowerHint)
+      } else if id == "typo_correct" {
+        typoLowerHint.isHidden = true
+        stack.addArrangedSubview(typoLowerHint)
       }
     }
+    classicSpHint.isHidden = true
+    stack.addArrangedSubview(classicSpHint)
     stack.addFullWidth(NovaUI.separator())
     stack.addFullWidth(inputStyle)
     inputStyle.onResize = { [weak self] in self?.refit() }
@@ -844,6 +862,7 @@ private final class NovaOptionsPane: NovaSettingsPane {
     pluginObserver = NotificationCenter.default.addObserver(forName: NovaPluginStore.didChange, object: nil,
                                                             queue: .main) { [weak self] _ in
       self?.rebuildCustomFuzzy()
+      self?.refresh()
       self?.refit()
     }
   }
@@ -886,15 +905,27 @@ private final class NovaOptionsPane: NovaSettingsPane {
   }
 
   private func refresh() {
-    let showLowerHint = NovaOptions.psLowerModeActive && NovaOptions.toggle("english")
+    let showEnglishLowerHint = NovaOptions.psLowerModeActive && NovaOptions.toggle("english")
+    let showTypoLowerHint = NovaOptions.psLowerModeActive && NovaOptions.toggle("typo_correct")
+    let showClassicSpHint = NovaOptions.classicShuangpinActive
     for box in boxes {
       box.button.state = NovaOptions.toggle(box.id) ? .on : .off
-      if box.id == "english" { box.button.isEnabled = true }
+      box.button.isEnabled = true
     }
-    if englishLowerHint.isHidden == showLowerHint {
-      englishLowerHint.isHidden = !showLowerHint
-      refit()
+    var needsRefit = false
+    if englishLowerHint.isHidden == showEnglishLowerHint {
+      englishLowerHint.isHidden = !showEnglishLowerHint
+      needsRefit = true
     }
+    if typoLowerHint.isHidden == showTypoLowerHint {
+      typoLowerHint.isHidden = !showTypoLowerHint
+      needsRefit = true
+    }
+    if classicSpHint.isHidden == showClassicSpHint {
+      classicSpHint.isHidden = !showClassicSpHint
+      needsRefit = true
+    }
+    if needsRefit { refit() }
     for box in fuzzyBoxes { box.button.state = NovaOptions.fuzzyPair(box.id) ? .on : .off }
     voiceEnableBox.state = NovaOptions.voiceEnabled ? .on : .off
     voiceLearnedBox.state = NovaOptions.voiceUseLearned ? .on : .off

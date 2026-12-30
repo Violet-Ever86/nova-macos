@@ -62,6 +62,7 @@ static std::string sentence() {
 static void reset(const char* layout, const char* keymap) {
   api->clear_composition(sid);
   api->set_option(sid, "zrm", False); api->set_option(sid, "quanpin", False);
+  api->set_option(sid, "jianpin", False); api->set_option(sid, "typo_correct", False);
   api->set_property(sid, "nova_layout", layout);
   api->set_property(sid, "nova_layout_dir", (S + "/plugins/" + layout + "/").c_str());
   api->set_property(sid, "nova_keymap_dirs", keymap);

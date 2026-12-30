@@ -149,6 +149,9 @@ int main(int argc, char** argv) {
 
   RimeSessionId sid = api->create_session();
   api->select_schema(sid, "nova");
+  expect_eq("schema_default_english_off", api->get_option(sid, "english") ? "1" : "0", "0");
+  expect_eq("schema_default_jianpin_off", api->get_option(sid, "jianpin") ? "1" : "0", "0");
+  expect_eq("schema_default_typo_correct_off", api->get_option(sid, "typo_correct") ? "1" : "0", "0");
   // NOVA_INV_APP：像前端那样给会话设当前 App（按 App 学词、按 App 的个人记忆按它取）。
   if (const char* app = getenv("NOVA_INV_APP"); app && *app) api->set_property(sid, "nova_lm_app", app);
   // Wait for async GPT-2 model load in nova_lm_filter.
@@ -236,10 +239,14 @@ int main(int argc, char** argv) {
   api->set_property(sid, "nova_lm_surrounding", "房东急着把手里那套旧房低价\n");
   expect_eq("surrounding_newline_respects_repick_min_syllables", r.type_and_get_cand0("mlfh"), "买房");
 
-  // 3c. Quanpin canonical ü->u aliases: nue -> 虐, lue -> 略 (never split into nu+e / lu+e).
+  // 3c. Quanpin canonical ü->u aliases + default-OFF toggle matrix (jianpin / typo_correct):
+  //     nue -> 虐, lue -> 略 must work even with typo_correct=False; wm / zhognguo stay off until explicitly enabled.
   api->clear_composition(sid);
   api->set_option(sid, "zrm", False);
   api->set_option(sid, "quanpin", True);
+  api->set_option(sid, "english", False);
+  api->set_option(sid, "jianpin", False);
+  api->set_option(sid, "typo_correct", False);
   api->set_property(sid, "nova_layout", "quanpin");
   api->set_property(sid, "nova_hooks", "");
   api->set_property(sid, "nova_lm_reset", "1");
@@ -247,6 +254,22 @@ int main(int argc, char** argv) {
   api->clear_composition(sid);
   api->set_property(sid, "nova_lm_reset", "1");
   expect_eq("quanpin_lue_alias", r.type_and_get_cand0("lue"), "略");
+  api->clear_composition(sid);
+  api->set_property(sid, "nova_lm_reset", "1");
+  expect_eq("quanpin_jianpin_off_wm", r.type_and_get_cand0("wm") == "我们" ? "1" : "0", "0");
+  api->clear_composition(sid);
+  api->set_property(sid, "nova_lm_reset", "1");
+  expect_eq("quanpin_typo_off_zhognguo", r.type_and_get_cand0("zhognguo") == "中国" ? "1" : "0", "0");
+  api->clear_composition(sid);
+  api->set_option(sid, "jianpin", True);
+  api->set_property(sid, "nova_lm_reset", "1");
+  expect_eq("quanpin_jianpin_on_wm", r.type_and_get_cand0("wm"), "我们");
+  api->clear_composition(sid);
+  api->set_option(sid, "jianpin", False);
+  api->set_option(sid, "typo_correct", True);
+  api->set_property(sid, "nova_lm_reset", "1");
+  expect_eq("quanpin_typo_on_zhognguo", r.type_and_get_cand0("zhognguo"), "中国");
+  api->set_option(sid, "typo_correct", False);
 
   // 4. Auxiliary code baselines (no hooks).
   r.setup("zrm", "");
@@ -418,6 +441,9 @@ int main(int argc, char** argv) {
       api->clear_composition(sid);
       api->set_option(sid, "zrm", False);
       api->set_option(sid, "quanpin", True);
+      api->set_option(sid, "english", False);
+      api->set_option(sid, "jianpin", False);
+      api->set_option(sid, "typo_correct", False);
       api->set_property(sid, "nova_layout", "quanpin");
       api->set_property(sid, "nova_fuzzy", pairs.c_str());
       api->set_property(sid, "nova_algebra_dirs", fdir.c_str());

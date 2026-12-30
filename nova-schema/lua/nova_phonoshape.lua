@@ -936,8 +936,9 @@ for _, initial in ipairs({ "j", "q", "x", "y" }) do
 end
 local QP_SHORTHAND_UO = decode.QP_SHORTHAND_UO or {}
 
--- 全拼简拼确定性切分（精确全拼音节优先，含 13 组省介音简化，不让纠错表吞并后继声母；单独尾声母留给半截音节）。
-local function qp_jianpin_units(qp_code_map, raw)
+-- 全拼简拼确定性切分（精确全拼音节优先，开启 typo_correct 时含 13 组省介音简化，不让纠错表吞并后继声母；单独尾声母留给半截音节）。
+local function qp_jianpin_units(qp_code_map, raw, typo_on)
+    if typo_on == nil then typo_on = true end
     local n = #raw
     local dp = { [0] = { cost = 0, abbr = 0, count = 0 } }
     for i = 0, n - 1 do
@@ -955,7 +956,7 @@ local function qp_jianpin_units(qp_code_map, raw)
                     if chunk:find("'", 1, true) then break end
                     local canon = QP_SYLL_ALIAS[chunk] or chunk
                     local z = qp_code_map[canon]
-                    local sh = not z and QP_SHORTHAND_UO[chunk] or nil
+                    local sh = (not z and typo_on) and QP_SHORTHAND_UO[chunk] or nil
                     local sz = sh and qp_code_map[sh] or nil
                     local cand_cost, cand_abbr, cand_code
                     if z then
@@ -1474,7 +1475,7 @@ end
 --    - lower 5+ 键多块生僻辅码兜底（zggcd -> 中国共产党）及可选 sp_mixed 滑动（tadcl -> 他到了）；
 --    - lower 3–6 键合法辅码命中时（bjs / gwy / wopd）：严守辅码首选，真实整词简拼仅作候选列备选。
 local function query_jianpin(env, ctx, layout, raw, paths, covered, cur_pins, preference)
-    if (layout.mode ~= "explicit" and layout.mode ~= "lower") or raw:find("[^a-z']") then
+    if not layout.jianpin_on or (layout.mode ~= "explicit" and layout.mode ~= "lower") or raw:find("[^a-z']") then
         return paths, covered, false
     end
     if not env.jp_translator and Component and Component.Translator then
@@ -1493,7 +1494,7 @@ local function query_jianpin(env, ctx, layout, raw, paths, covered, cur_pins, pr
             end
             if not top_has_typo then return paths, covered, false end
         end
-        local unit_ranges = qp_jianpin_units(layout.qp.code, raw)
+        local unit_ranges = qp_jianpin_units(layout.qp.code, raw, layout.typo_on)
         if not unit_ranges or #unit_ranges == 0 then return paths, covered, false end
         local combined = compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, preference)
         if not combined or #combined == 0 then return paths, covered, false end
@@ -1880,6 +1881,9 @@ local function compose(raw,env)
         return exact>0 and math.min(3.5, 1.4*math.log(1+exact)) or 0
     end
     local stamp=table.concat({layout.name,layout.mode or "",layout.lead or "",
+        layout.english_on and "1" or "0",
+        layout.jianpin_on and "1" or "0",
+        layout.typo_on and "1" or "0",
         ctx:get_property("nova_fuzzy") or "",
         ctx:get_property("nova_algebra_dirs") or "",
         ctx:get_property("nova_plugins_gen") or "",

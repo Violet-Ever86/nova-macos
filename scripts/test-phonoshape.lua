@@ -322,7 +322,7 @@ do
             nova_ps_lead = ";",
             nova_fuzzy = "z-zh",
             nova_plugins_gen = "p2-1",
-        }, { english = true })
+        }, { english = true, jianpin = true, typo_correct = true })
         local l_qp = assert(decode.layout(c_qp))
         assert(l_qp.is_quanpin and l_qp.mode == "explicit" and l_qp.lead == ";", "quanpin must force explicit mode")
         assert(en.tags_match(ps_seg, { engine = { context = c_qp } }) == true, "quanpin must allow english")
@@ -349,7 +349,7 @@ do
             nova_ps_sp = "flypy", nova_ps_aux = "aux-zrm",
             nova_ps_aux_mode = "explicit", nova_ps_lead = "",
             nova_plugins_gen = "p2-2",
-        })
+        }, { typo_correct = true })
         local l_sp_fix = assert(decode.layout(c_sp_fix))
         local p_hard, cov_hard = decode.decode(l_sp_fix, "db", {}, none, {})
         assert(cov_hard == 2 and #p_hard > 0, "flypy explicit hard-typo db must recover via swap/adjacent")
@@ -639,7 +639,7 @@ do
                 nova_layout_type = "phonoshape",
                 nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "explicit", nova_plugins_gen = "m1-qp-jp",
-            }, { english = false }, jp_dict)
+            }, { english = false, jianpin = true }, jp_dict)
 
             -- woxiangqubj -> 我想去北京，带 GPT-2 可重排类型 nova_ps 与合法 readings（woxlqu----）。
             local cands = run_translate(env, ctx, "woxiangqubj")
@@ -702,7 +702,7 @@ do
                 nova_layout_type = "phonoshape",
                 nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "explicit", nova_plugins_gen = "m1-qp-jp-en",
-            }, { english = true }, jp_dict)
+            }, { english = true, jianpin = true }, jp_dict)
             local c_wme = run_translate(env_qpe, ctx_qpe, "wmjtzmq")
             assert(c_wme[1].text == "我们今天怎么去", "wmjtzmq with english=true must yield 我们今天怎么去")
             local wme_tree = ctx_qpe:get_property("nova_tree")
@@ -730,7 +730,7 @@ do
                 nova_layout_type = "phonoshape",
                 nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "explicit", nova_plugins_gen = "m1-sp-jp",
-            }, { english = false }, jp_dict)
+            }, { english = false, jianpin = true }, jp_dict)
 
             -- wo'm -> 我们
             local c_wom = run_translate(env_sp, ctx_sp, "wo'm")
@@ -772,7 +772,7 @@ do
                 nova_layout_type = "phonoshape",
                 nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "lower", nova_plugins_gen = "m1-sp-lo",
-            }, { english = false }, lo_jp_dict)
+            }, { english = false, jianpin = true }, lo_jp_dict)
             assert(run_translate(env_lo, ctx_lo, "wo'm")[1].text == "我们", "lower wo'm -> 我们")
             assert(run_translate(env_lo, ctx_lo, "h'd")[1].text == "很多", "lower h'd -> 很多")
             assert(run_translate(env_lo, ctx_lo, "wm")[1].text == "我们", "lower wm -> 我们")
@@ -803,7 +803,7 @@ do
                 nova_layout_type = "phonoshape",
                 nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "explicit", nova_plugins_gen = "m1-st",
-            }, { english = false }, {})
+            }, { english = false, typo_correct = true }, {})
 
             -- 高频真词 nihk / womf / zjuide 绝不标橙也不被抢首选。
             for _, clean_in in ipairs({ "nihk", "womf", "zjuide" }) do
@@ -845,12 +845,12 @@ do
             local c_mid2 = run_translate(env_st, ctx_st, "womfnihj")
             assert(c_mid2[1].text == "我们你好", "womfnihj after adopt -> 我们你好, got " .. tostring(c_mid2[1] and c_mid2[1].text))
 
-            -- lower 模式必须关闭弱软错键。
+            -- lower 模式必须关闭弱软错键（即使 typo_correct=true）。
             local env_st_lo, ctx_st_lo = make_ps_env({
                 nova_layout_type = "phonoshape",
                 nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "lower", nova_plugins_gen = "m1-st-lo",
-            }, { english = false }, {})
+            }, { english = false, typo_correct = true }, {})
             run_translate(env_st_lo, ctx_st_lo, "nihj")
             assert(not ctx_st_lo:get_property("nova_tree"):find("你好", 1, true),
                 "lower mode must not emit soft-typo alt 你好")
@@ -914,7 +914,7 @@ do
                 nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "explicit", nova_fuzzy = "",
                 nova_plugins_gen = "m15-qp",
-            }, { english = false })
+            }, { english = false, jianpin = true, typo_correct = true })
             local l_m15 = assert(decode.layout(c_m15))
 
             local function assert_path_invariants(raw, paths_list, cov)
@@ -991,7 +991,7 @@ do
             local c_fly_sh = make_ctx({
                 nova_ps_sp = "flypy", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "explicit", nova_plugins_gen = "m15-fly-sh",
-            })
+            }, { typo_correct = true })
             local ps_fly_sho, cov_fly_sho = decode.decode(assert(decode.layout(c_fly_sh)), "sho", {}, none, {})
             assert(cov_fly_sho < 3 and ps_fly_sho[1].text ~= "说",
                 "flypy sho must not use quanpin C+o shorthand: got " .. tostring(ps_fly_sho[1] and ps_fly_sho[1].text))
@@ -1053,7 +1053,7 @@ do
                 nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "explicit", nova_fuzzy = "",
                 nova_plugins_gen = "m15-ps",
-            }, { english = false }, {
+            }, { english = false, jianpin = true, typo_correct = true }, {
                 ["wzuVme"] = { "为什么" },
                 ["wzuV"] = { "为啥", "卫生" },
                 ["uVme"] = { "什么", "上面" },
@@ -1373,7 +1373,7 @@ do
                         nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
                         nova_ps_aux_mode = "explicit", nova_plugins_gen = "m2-tree-page",
                         nova_keymap_dirs = km_dir .. "/",
-                    }, { english = false })
+                    }, { english = false, typo_correct = true })
 
                     -- (3a) 无焦点单块一展开即给满 8 条（p1/N）；↓/↑ 直接放行 return 2 且不写 nova_list / h<idx>
                     run_translate(env, ctx, "ui")
@@ -1730,7 +1730,7 @@ do
                         nova_layout_type = "phonoshape",
                         nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
                         nova_ps_aux_mode = "explicit", nova_plugins_gen = "m2-omni",
-                    }, { english = true })
+                    }, { english = true, typo_correct = true })
                     local qp_layout = decode.layout(qp_ctx)
                     assert(qp_layout and qp_layout.is_quanpin)
                     local p_nian, c_nian = decode.decode(qp_layout, "nian", {}, none, {})
@@ -1822,7 +1822,7 @@ do
                         nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
                         nova_ps_aux_mode = "explicit", nova_plugins_gen = "m2-disp-mem-qp",
                         nova_ps_mem_n = "2",
-                    }, { english = false })
+                    }, { english = false, typo_correct = true })
                     run_translate(q_env, q_ctx, "xiaoxingshouna")
                     run_translate(q_env, q_ctx, "xiaoxingshounah")
                     local saved_after_h = q_env.ps_disp
@@ -1849,7 +1849,7 @@ do
                         nova_layout_type = "phonoshape",
                         nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
                         nova_ps_aux_mode = "explicit", nova_plugins_gen = "m2-p3-jp",
-                    }, { english = false }, {
+                    }, { english = false, jianpin = true }, {
                         ["zVtVfg"] = { "再通风" },
                         ["zVtV"] = { "主题", "主体" },
                     })

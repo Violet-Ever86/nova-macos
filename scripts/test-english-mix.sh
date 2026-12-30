@@ -37,6 +37,7 @@ static void use(const char* layout) {
   api->clear_composition(sid);
   const string l = layout;
   api->set_option(sid, "zrm", l == "zrm"); api->set_option(sid, "quanpin", l == "quanpin"); api->set_option(sid, "english", True);
+  api->set_option(sid, "jianpin", True); api->set_option(sid, "typo_correct", True);
   api->set_property(sid, "nova_layout", layout); api->set_property(sid, "nova_plugins_gen", "1");
   api->set_property(sid, "nova_lm_reset", "1"); committed.clear();
 }

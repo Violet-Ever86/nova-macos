@@ -37,6 +37,7 @@ static void use(const char* layout) {
   api->clear_composition(sid);
   const string l = layout;
   api->set_option(sid, "zrm", l == "zrm"); api->set_option(sid, "quanpin", l == "quanpin"); api->set_option(sid, "english", True);
+  api->set_option(sid, "jianpin", True); api->set_option(sid, "typo_correct", True);
   api->set_property(sid, "nova_layout", layout); api->set_property(sid, "nova_plugins_gen", "1");
   api->set_property(sid, "nova_lm_reset", "1"); committed.clear();
 }
@@ -67,8 +68,21 @@ int main(int, char** v) {
   api->setup(&t); api->initialize(&t);
   if (api->start_maintenance(True)) api->join_maintenance_thread();
   sid = api->create_session(); if (!api->select_schema(sid, "nova")) return 1;
+  // schema 默认三开关全关
+  check(!api->get_option(sid, "english") && !api->get_option(sid, "jianpin") && !api->get_option(sid, "typo_correct"),
+        "schema 默认三开关全关", "");
   for (int i = 0; i < 600 && prop("nova_lm_ready") != "1"; i++) { use("zrm"); type("ni"); std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
   if (prop("nova_lm_ready") != "1") { std::puts("FAIL 模型没加载"); return 1; }
+
+  // 全拼开关关闭态：jianpin=False 不出简拼，typo_correct=False 不纠错
+  {
+    use("quanpin");
+    api->set_option(sid, "jianpin", False); api->set_option(sid, "typo_correct", False);
+    type("wm"); check(top() != "我们", "全拼 jianpin=False wm 不出简拼", top());
+    use("quanpin");
+    api->set_option(sid, "jianpin", False); api->set_option(sid, "typo_correct", False);
+    type("nihooma"); check(top() != "你好吗", "全拼 typo_correct=False nihooma 不纠错", top());
+  }
 
   for (auto& [in, want] : std::map<string, string>{{"nihooma", "你好吗"}, {"nohaoma", "你好吗"}, {"nihaoma", "你好吗"},
          {"zhegewnetihenjiandan", "这个问题很简单"},
