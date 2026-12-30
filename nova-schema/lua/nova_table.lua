@@ -439,7 +439,10 @@ end
 -- 唯一的 Lua segmentor，放这里不用改方案的 segmentors。
 function M.seg(segmentation, env)
     local ctx = env.engine.context
-    if ctx:get_property("nova_layout_type") == "phonoshape" then return require("nova_phonoshape").seg(segmentation, ctx) end
+    if ctx:get_property("nova_layout_type") == "phonoshape" then
+        if not require("nova_raw_keys").seg(segmentation, env) then return false end
+        return require("nova_phonoshape").seg(segmentation, ctx)
+    end
     local st = state_for(ctx)
     if not st then return require("nova_raw_keys").seg(segmentation, env) end
     local input = segmentation.input

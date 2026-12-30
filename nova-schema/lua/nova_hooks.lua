@@ -53,8 +53,57 @@ local kRejected, kAccepted, kNoop = 0, 1, 2
 
 local ok_qp, quanpin = pcall(require, "nova_quanpin")
 if not ok_qp then quanpin = nil end
+local ok_layouts, layouts = pcall(require, "nova_layout")
+if not ok_layouts then layouts = nil end
 local ok_dicts, dicts = pcall(require, "nova_dicts")
 if not ok_dicts then dicts = nil end
+
+local function is_phonoshape(ctx)
+    return ctx and ctx.get_property and ctx:get_property("nova_layout_type") == "phonoshape"
+end
+
+local PS_BLOCKED_IDS = {
+    ["sp-jianpin"] = true,
+    ["sp-typo-adjacent"] = true,
+    ["sp-typo-swap"] = true,
+}
+local PS_LOWER_BLOCKED_IDS = {
+    ["english-complete"] = true,
+    ["abbrev-memory"] = true,
+}
+
+local function ps_plugin_blocked(p, ctx)
+    if not p or not is_phonoshape(ctx) then return false end
+    if PS_BLOCKED_IDS[p.id] then return true end
+    if PS_LOWER_BLOCKED_IDS[p.id] then
+        local sp = ctx.get_property and (ctx:get_property("nova_ps_sp") or "") or ""
+        local mode = ctx.get_property and (ctx:get_property("nova_ps_aux_mode") or "") or ""
+        return sp ~= "quanpin" and mode ~= "explicit"
+    end
+    return false
+end
+
+local function effective_layout_id(c)
+    if is_phonoshape(c) then
+        local ps_sp = c.get_property and (c:get_property("nova_ps_sp") or "") or ""
+        if ps_sp ~= "" then
+            if ps_sp ~= "quanpin" and ps_sp ~= "table" and ps_sp ~= "zrm" and layouts and layouts.load then
+                local gen = c:get_property("nova_plugins_gen") or ""
+                local dir = c:get_property("nova_ps_sp_dir") or ""
+                if dir ~= "" or (layouts.find_file and layouts.find_file("plugins/" .. ps_sp .. "/keys.tsv")) then
+                    pcall(layouts.load, ps_sp, gen, dir)
+                end
+            end
+            return ps_sp
+        end
+        return "zrm"
+    end
+    if quanpin and quanpin.active_layout and c then
+        local ok_l, lid = pcall(quanpin.active_layout, c)
+        if ok_l and lid then return lid end
+    end
+    return "zrm"
+end
 
 local loaded_stamp = nil
 local plugins = {}
@@ -952,7 +1001,17 @@ local function has_pending_syllable(c, lid, inp, has_blocks, covered_to)
         if tonumber(pend_len) == #inp then return true end
     end
     if has_blocks and covered_to < #inp then return true end
-    if lid ~= "quanpin" and not has_blocks and inp:match("^[a-z]$") ~= nil then return true end
+    if (is_phonoshape(c) or (lid ~= "quanpin" and not has_blocks)) and inp:match("^[a-z]$") ~= nil then return true end
+    return false
+end
+
+local function is_focused(c)
+    if not c or not c.get_property then return false end
+    if (c:get_property("nova_cursor") or "") ~= "" then return true end
+    if is_phonoshape(c) then
+        local pf = c:get_property("nova_ps_focus") or ""
+        return pf ~= "" and pf ~= "0"
+    end
     return false
 end
 
@@ -1077,7 +1136,7 @@ local function make_nova_api(plugin)
         layout = function(ctx)
             return run_trusted(function()
                 local c = unwrap_ctx(ctx)
-                local lid = (quanpin and quanpin.active_layout and c) and quanpin.active_layout(c) or "zrm"
+                local lid = effective_layout_id(c)
                 local inp = (c and c.input) or ""
                 local raw = (c and c.get_property and (c:get_property("nova_qp_raw") or "")) or ""
                 if raw == "" then raw = inp end
@@ -1090,7 +1149,7 @@ local function make_nova_api(plugin)
                     is_shuangpin = lid ~= "quanpin" and lid ~= "table",
                     raw = raw,
                     input = inp,
-                    focused = cur_str ~= "",
+                    focused = is_focused(c),
                     cursor = tonumber(cur_str) or #inp,
                     covered_to = covered_to,
                     pending = has_pending_syllable(c, lid, inp, has_blocks, covered_to),
@@ -1141,24 +1200,21 @@ local function make_nova_api(plugin)
         sp_to_zrm = function(pair_or_str, layout_id)
             return run_trusted(function()
                 if not quanpin or not quanpin.sp_pair_to_zrm then return nil end
-                local lid = layout_id
-                if not lid and quanpin.active_layout then lid = quanpin.active_layout(active_ctx) end
+                local lid = layout_id or effective_layout_id(active_ctx)
                 return quanpin.sp_pair_to_zrm(pair_or_str, lid)
             end)
         end,
         sp_initial = function(ch, layout_id)
             return run_trusted(function()
                 if not quanpin or not quanpin.sp_initial_to_zrm then return nil end
-                local lid = layout_id
-                if not lid and quanpin.active_layout then lid = quanpin.active_layout(active_ctx) end
+                local lid = layout_id or effective_layout_id(active_ctx)
                 return quanpin.sp_initial_to_zrm(ch, lid)
             end)
         end,
         sp_keys = function(layout_id)
             return run_trusted(function()
                 if not quanpin or not quanpin.sp_keys_copy then return {} end
-                local lid = layout_id
-                if not lid and quanpin.active_layout then lid = quanpin.active_layout(active_ctx) end
+                local lid = layout_id or effective_layout_id(active_ctx)
                 return quanpin.sp_keys_copy(lid)
             end)
         end,
@@ -1270,7 +1326,7 @@ local function make_nova_api(plugin)
         alt_gate_allow = function(ctx)
             local c = unwrap_ctx(ctx)
             if not c or not c.input or c.input == "" then return false end
-            if c.get_property and (c:get_property("nova_cursor") or "") ~= "" then
+            if is_focused(c) then
                 return true
             end
             local any_gate = false
@@ -1546,11 +1602,9 @@ function M.sync(ctx)
     services = {}
     hook_conflicts = {}
     if dirs == "" then return true end
-    if quanpin and quanpin.active_layout then
-        local ok_l, lid = pcall(quanpin.active_layout, ctx)
-        if ok_l and lid and lid ~= "quanpin" and lid ~= "table" and quanpin.sp_initial_to_zrm then
-            pcall(quanpin.sp_initial_to_zrm, "l", lid)
-        end
+    local lid = effective_layout_id(ctx)
+    if lid and lid ~= "quanpin" and lid ~= "table" and quanpin and quanpin.sp_initial_to_zrm then
+        pcall(quanpin.sp_initial_to_zrm, "l", lid)
     end
     local idx = 0
     for dir in dirs:gmatch("[^\r\n]+") do
@@ -1635,7 +1689,7 @@ function processor.init(env)
             local text = c:get_commit_text()
             local c_proxy = make_ctx_proxy(c)
             for _, p in ipairs(plugins) do
-                if not p.disabled and plugin_allows_point(p, "commit") and type(p.hooks.on_commit) == "function" then
+                if not p.disabled and not ps_plugin_blocked(p, c) and plugin_allows_point(p, "commit") and type(p.hooks.on_commit) == "function" then
                     call_hook(env, c, p, "on_commit", p.hooks.on_commit, text, c_proxy)
                 end
             end
@@ -1654,7 +1708,6 @@ end
 
 function processor.func(key, env)
     local ctx = env.engine.context
-    if ctx:get_property("nova_layout_type") == "phonoshape" then return 2 end
     M.sync(ctx)
     check_output_owner(ctx)
 
@@ -1667,7 +1720,7 @@ function processor.func(key, env)
         ctx:set_property("nova_idle_state", inp)
         local c_proxy = make_ctx_proxy(ctx)
         for _, p in ipairs(plugins) do
-            if not p.disabled and plugin_allows_point(p, "idle") and type(p.hooks.on_idle) == "function" then
+            if not p.disabled and not ps_plugin_blocked(p, ctx) and plugin_allows_point(p, "idle") and type(p.hooks.on_idle) == "function" then
                 call_hook(env, ctx, p, "on_idle", p.hooks.on_idle, c_proxy)
             end
         end
@@ -1688,7 +1741,7 @@ function processor.func(key, env)
     local c_proxy = make_ctx_proxy(ctx)
     local selected = capture.match(ctx, key, loaded_stamp, navigation_module)
     for _, p in ipairs(plugins) do
-        if not p.disabled and (not p.capabilities.capture_keys or selected == p) and plugin_allows_point(p, "key") and type(p.hooks.on_key) == "function" then
+        if not p.disabled and not ps_plugin_blocked(p, ctx) and (not p.capabilities.capture_keys or selected == p) and plugin_allows_point(p, "key") and type(p.hooks.on_key) == "function" then
             local ok, res = call_hook(env, ctx, p, "on_key", p.hooks.on_key, key, c_proxy)
             if selected == p then
                 if not ok then capture.clear(ctx) end
@@ -1718,12 +1771,11 @@ end
 
 function translator.func(input, seg, env)
     local ctx = env.engine.context
-    if ctx:get_property("nova_layout_type") == "phonoshape" then return end
     M.sync(ctx)
     if #plugins == 0 then return end
     local c_proxy = make_ctx_proxy(ctx)
     for _, p in ipairs(plugins) do
-        if not p.disabled and plugin_allows_point(p, "translate") and type(p.hooks.on_translate) == "function" then
+        if not p.disabled and not ps_plugin_blocked(p, ctx) and plugin_allows_point(p, "translate") and type(p.hooks.on_translate) == "function" then
             local ok, res = call_hook(env, ctx, p, "on_translate", p.hooks.on_translate, input, seg, c_proxy)
             if ok and type(res) == "table" then
                 for _, item in ipairs(res) do
@@ -1756,7 +1808,7 @@ local function annotate(ctx, env)
     if #plugins == 0 then return end
     local subscribers = {}
     for _, p in ipairs(plugins) do
-        if not p.disabled and p.capabilities.candidate_annotation and plugin_allows_point(p, "filter")
+        if not p.disabled and not ps_plugin_blocked(p, ctx) and p.capabilities.candidate_annotation and plugin_allows_point(p, "filter")
             and type(p.hooks.on_annotate) == "function" then subscribers[#subscribers+1] = p end
     end
     if #subscribers == 0 then return end
@@ -1848,14 +1900,14 @@ function filter.func(translation, env)
     local ctx = env.engine.context
     M.sync(ctx)
     check_output_owner(ctx)
-    local ps_mode = ctx:get_property("nova_layout_type") == "phonoshape"
+    local ps_mode = is_phonoshape(ctx)
     local has_filter = false
-    if not ps_mode then
-        for _, p in ipairs(plugins) do
-            if not p.disabled and type(p.hooks.on_filter) == "function" then
-                has_filter = true
-                break
-            end
+    for _, p in ipairs(plugins) do
+        if not p.disabled and not ps_plugin_blocked(p, ctx)
+            and (not ps_mode or plugin_allows_point(p, "filter"))
+            and type(p.hooks.on_filter) == "function" then
+            has_filter = true
+            break
         end
     end
     if not has_filter then
@@ -1898,7 +1950,7 @@ function filter.func(translation, env)
     end
 
     for _, p in ipairs(plugins) do
-        if not p.disabled and plugin_allows_point(p, "filter") and type(p.hooks.on_filter) == "function" then
+        if not p.disabled and not ps_plugin_blocked(p, ctx) and plugin_allows_point(p, "filter") and type(p.hooks.on_filter) == "function" then
             local view = {}
             for i = 1, #cands do view[i] = make_cand_proxy(cands[i]) end
             local ok, res, _, registration = call_hook(env, ctx, p, "on_filter", p.hooks.on_filter, view, c_proxy)

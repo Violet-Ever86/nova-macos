@@ -1272,6 +1272,487 @@ do
     env.nova_lookup_tr = nil
 end
 
+-- 13. 智能音形（phonoshape）M2 插件生态接入：通用钩子放行、冲突钩子运行态屏蔽、带空格第 4 列 nova_tree、pending_punctuation 符号保护
+do
+    -- 13a. 运行态冲突屏蔽（不改启用状态）+ 通用插件放行
+    local ps_ids = {
+        "sp-jianpin", "sp-typo-adjacent", "sp-typo-swap",
+        "english-complete", "abbrev-memory",
+        "mode-switch", "pairsym", "emoji-suggest", "rmb-uppercase",
+    }
+    local ps_dirs = {}
+    for _, id in ipairs(ps_ids) do
+        local d = tmp_root .. "/ps_suite/" .. id .. "/"
+        mkdir(d)
+        local extra_cap = id == "mode-switch" and "capabilities: [toggle_mode, transform_text]\n" or ""
+        write_file(d .. "manifest.yaml", "id: " .. id .. "\ntype: hook\n" .. extra_cap)
+        write_file(d .. "hook.lua", string.format([[
+            local function bump(pt)
+                local cur = tonumber(nova.storage.get(pt) or "0") or 0
+                nova.storage.set(pt, tostring(cur + 1))
+            end
+            return {
+                on_key = function(key, c)
+                    if key.keycode == 0x71 then
+                        bump("key")
+                        if %q == "mode-switch" then
+                            nova.set_output(c, "s2t.json")
+                            return true
+                        end
+                    end
+                    return nil
+                end,
+                on_translate = function(input, seg, c)
+                    bump("translate")
+                    if input == "R12" and %q == "rmb-uppercase" then
+                        return { { text = "壹拾贰元整", type = "nova_phrase" } }
+                    end
+                    return nil
+                end,
+                on_filter = function(cands, c)
+                    bump("filter")
+                    if %q == "emoji-suggest" then
+                        nova.tree.add_alts(c, 1, { { text = "😄", from = 0, to = #c.input } })
+                    end
+                    return nil
+                end,
+                on_idle = function(c) bump("idle") end,
+                on_commit = function(text, c) bump("commit") end,
+            }
+        ]], id, id, id))
+        ps_dirs[id] = d
+    end
+
+    local function read_counts(id)
+        local f = io.open(tmp_root .. "/user_data/plugin_data/" .. id .. ".tsv", "rb")
+        if not f then return {} end
+        local txt = f:read("a") or ""
+        f:close()
+        local out = {}
+        for k, v in txt:gmatch("([^\t\n]+)\t([^\n]*)\n?") do out[k] = tonumber(v) or 0 end
+        return out
+    end
+
+    local all_ps_hooks = {}
+    for _, id in ipairs(ps_ids) do all_ps_hooks[#all_ps_hooks + 1] = ps_dirs[id] end
+    ctx:set_property("nova_hooks", table.concat(all_ps_hooks, "\n"))
+    ctx:set_property("nova_plugins_gen", "ps_m2_1")
+    ctx:set_property("nova_output", "")
+    ctx:set_property("nova_output_owner", "")
+    ctx:set_property("nova_qp_raw", "")
+    ctx:set_property("nova_cursor", "")
+    ctx:set_property("nova_idle_ms", "")
+    ctx:set_property("nova_idle_state", "")
+    ctx:set_property("nova_idle_fired", "")
+    ctx.get_option = function() return false end
+    ctx.set_option = function() end
+    ctx.is_composing = function() return true end
+    ctx.refresh_non_confirmed_composition = function() end
+
+    local function run_all_points(inp, tree)
+        ctx.input = inp
+        ctx:set_property("nova_tree", tree)
+        hooks.processor.func({ keycode = 0x71 }, env)
+        ctx:set_property("nova_idle_fired", "1")
+        hooks.processor.func({ keycode = 0xffd1 }, env)
+        local tr_out = {}
+        yield = function(c) tr_out[#tr_out + 1] = c end
+        hooks.translator.func(inp, { _start = 0, _end = #inp }, env)
+        local top = Candidate("nova_ps", 0, #inp, "你好")
+        local fl_out = {}
+        yield = function(c) fl_out[#fl_out + 1] = c end
+        hooks.filter.func(stream({ top }), env)
+        ctx:fire_commit("你好")
+        return tr_out, fl_out, top
+    end
+
+    -- 1) phonoshape + 双拼 lower 模式：sp-jianpin/sp-typo-* 与 english-complete/abbrev-memory 均跳过；通用插件放行
+    ctx:set_property("nova_layout_type", "phonoshape")
+    ctx:set_property("nova_ps_sp", "zrm")
+    ctx:set_property("nova_ps_aux_mode", "lower")
+    local tr1 = select(1, run_all_points("R12", ""))
+    check(ctx:get_property("nova_output") == "s2t.json", "phonoshape mode-switch sets nova_output")
+    check(#tr1 == 1 and tr1[1].text == "壹拾贰元整", "phonoshape rmb-uppercase on_translate runs")
+    local _, fl1, top1 = run_all_points("nihk", "0a0\t0\t4\tnihk\t你好\31")
+    check(#fl1 == 1 and rawequal(fl1[1], top1), "phonoshape preserves cands[1] rawequal")
+    check((ctx:get_property("nova_tree") or ""):find("😄", 1, true) ~= nil, "phonoshape emoji-suggest add_alts works")
+    for _, id in ipairs({ "sp-jianpin", "sp-typo-adjacent", "sp-typo-swap", "english-complete", "abbrev-memory" }) do
+        local c = read_counts(id)
+        check(next(c) == nil, "phonoshape lower mode skips " .. id .. " across all hook points")
+    end
+    for _, id in ipairs({ "mode-switch", "pairsym", "emoji-suggest", "rmb-uppercase" }) do
+        local c = read_counts(id)
+        check((c.translate or 0) == 2 and (c.filter or 0) == 2 and (c.idle or 0) == 2 and (c.commit or 0) == 2,
+            "phonoshape lower mode runs general hook " .. id)
+    end
+
+    -- 2) phonoshape + explicit 模式：sp-* 仍跳过，english-complete/abbrev-memory 放行
+    ctx:set_property("nova_ps_aux_mode", "explicit")
+    run_all_points("nihk", "0a0\t0\t4\tnihk\t你好\31")
+    for _, id in ipairs({ "sp-jianpin", "sp-typo-adjacent", "sp-typo-swap" }) do
+        check(next(read_counts(id)) == nil, "phonoshape explicit still skips " .. id)
+    end
+    for _, id in ipairs({ "english-complete", "abbrev-memory" }) do
+        local c = read_counts(id)
+        check((c.translate or 0) == 1 and (c.filter or 0) == 1 and (c.idle or 0) == 1 and (c.commit or 0) == 1,
+            "phonoshape explicit allows " .. id)
+    end
+
+    -- 3) phonoshape + quanpin 模式：sp-* 仍跳过，english-complete/abbrev-memory 放行
+    ctx:set_property("nova_ps_sp", "quanpin")
+    ctx:set_property("nova_ps_aux_mode", "")
+    run_all_points("nihao", "0a0\t0\t5\tnihao\t你好\31")
+    for _, id in ipairs({ "sp-jianpin", "sp-typo-adjacent", "sp-typo-swap" }) do
+        check(next(read_counts(id)) == nil, "phonoshape quanpin still skips " .. id)
+    end
+    for _, id in ipairs({ "english-complete", "abbrev-memory" }) do
+        local c = read_counts(id)
+        check((c.filter or 0) == 2 and (c.commit or 0) == 2, "phonoshape quanpin allows " .. id)
+    end
+
+    -- 4) 切回普通双拼（同 gen，不改 nova_hooks）：旧双拼钩子立刻恢复（证明未改启用状态）
+    ctx:set_property("nova_layout_type", "")
+    ctx:set_property("nova_ps_sp", "")
+    ctx:set_property("nova_ps_aux_mode", "")
+    run_all_points("nihk", "0a0\t0\t4\tnihk\t你好\31")
+    for _, id in ipairs({ "sp-jianpin", "sp-typo-adjacent", "sp-typo-swap" }) do
+        local c = read_counts(id)
+        check((c.filter or 0) == 1 and (c.commit or 0) == 1, "switching back to normal shuangpin resumes " .. id .. " without reload")
+    end
+
+    -- 13b. 音形带空格第 4 列 nova_tree、p1/2 标记、nova.layout 与红线守卫
+    local p_probe = tmp_root .. "/ps_tree_probe/"
+    mkdir(p_probe)
+    write_file(p_probe .. "manifest.yaml", "id: ps_tree_probe\ntype: hook\n")
+    write_file(p_probe .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                local info = nova.layout(c)
+                local blocks = nova.tree.blocks(c)
+                local k1 = blocks[1] and blocks[1].key or ""
+                local k2 = blocks[2] and blocks[2].key or ""
+                local sc = nova.sp_keys(info.id)[";"] or nova.sp_keys(info.id)["x;"] or ""
+                nova.storage.set("probe", table.concat({
+                    tostring(info.id), tostring(info.is_quanpin), tostring(info.is_shuangpin),
+                    tostring(info.pending), k1, k2, tostring(sc ~= ""),
+                }, "|"))
+                nova.tree.add_alts(c, 2, { { text = "和平", from = 3, to = 7 } })
+                return { { text = "篡改首选" }, cands[1] }
+            end,
+        }
+    ]])
+    if os.execute('test -d plugins/mspy') then
+        mkdir(tmp_root .. "/shared/plugins/mspy")
+        assert(os.execute('cp -R plugins/mspy/* "' .. tmp_root .. '/shared/plugins/mspy/"'))
+    end
+    ctx:set_property("nova_hooks", p_probe)
+    ctx:set_property("nova_plugins_gen", "ps_probe_1")
+    ctx:set_property("nova_layout_type", "phonoshape")
+    ctx:set_property("nova_ps_sp", "mspy")
+    ctx:set_property("nova_ps_aux_mode", "lower")
+    ctx.input = "wopheni"
+    local spaced_tree = "0p1/2a0\t0\t3\twop \t我\31\n0ua0\t3\t7\the ni\t和你\31"
+    ctx:set_property("nova_tree", spaced_tree)
+    local orig_ps = Candidate("nova_ps", 0, 7, "我和你")
+    local p_out = {}
+    yield = function(c) p_out[#p_out + 1] = c end
+    hooks.filter.func(stream({ orig_ps }), env)
+    -- 篡改首选被拦截，cands[1] 仍为 orig_ps；带空格第 4 列与 p1/2 / u 块成功追加备选并标 o
+    check(#p_out == 1 and rawequal(p_out[1], orig_ps), "phonoshape blocks cands[1] hijack while nova_tree active")
+    local t_after = ctx:get_property("nova_tree") or ""
+    check(t_after:find("0p1/2a0\t0\t3\twop \t我\31", 1, true) ~= nil, "block 1 spaced key preserved")
+    check(t_after:find("0uoa0\t3\t7\the ni\t和你\031\t和平\031\0317\0313", 1, true) ~= nil, "block 2 spaced key + u + add_alts preserved")
+    local pf = assert(io.open(tmp_root .. "/user_data/plugin_data/ps_tree_probe.tsv", "rb"))
+    local pdata = pf:read("a"); pf:close()
+    check(pdata:find("probe\tmspy|false|true|false|wop |he ni|true", 1, true) ~= nil,
+        "phonoshape layout reports mspy, spaced keys, and semicolon sp_keys (got: " .. pdata .. ")")
+
+    -- 单字母未完成态 pending == true
+    ctx.input = "w"
+    ctx:set_property("nova_tree", "0a0\t0\t1\tw\tw\31")
+    hooks.filter.func(stream({ Candidate("nova_ps_local", 0, 1, "w") }), env)
+    local pf2 = assert(io.open(tmp_root .. "/user_data/plugin_data/ps_tree_probe.tsv", "rb"))
+    local pdata2 = pf2:read("a"); pf2:close()
+    check(pdata2:find("|true|w||true", 1, true) ~= nil, "phonoshape single-letter reports pending=true")
+
+    -- 音形 Tab 聚焦（nova_ps_focus="1"，nova_cursor=""）下 nova.layout.focused == true
+    local p_focus = tmp_root .. "/ps_suite/ps_focus_probe/"
+    mkdir(p_focus)
+    write_file(p_focus .. "manifest.yaml", "id: ps_focus_probe\ntype: hook\n")
+    write_file(p_focus .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                nova.storage.set("focused", tostring(nova.layout(c).focused))
+                return nil
+            end,
+        }
+    ]])
+    ctx:set_property("nova_hooks", p_focus)
+    ctx:set_property("nova_plugins_gen", "ps_focus_probe_1")
+    ctx.input = "nihk"
+    ctx:set_property("nova_cursor", "")
+    ctx:set_property("nova_ps_focus", "1")
+    ctx:set_property("nova_tree", "0fa0\t0\t4\tnihk\t你好\31")
+    hooks.filter.func(stream({ Candidate("nova_ps", 0, 4, "你好") }), env)
+    local ff = assert(io.open(tmp_root .. "/user_data/plugin_data/ps_focus_probe.tsv", "rb"))
+    local fdata = ff:read("a"); ff:close()
+    check(fdata:find("focused\ttrue", 1, true) ~= nil, "phonoshape nova_ps_focus sets nova.layout(c).focused=true")
+    ctx:set_property("nova_ps_focus", "")
+    ctx:set_property("nova_hooks", p_probe)
+    ctx:set_property("nova_plugins_gen", "ps_probe_2")
+
+    -- quanpin 音形 is_quanpin == true
+    ctx:set_property("nova_ps_sp", "quanpin")
+    ctx.input = "nihao"
+    ctx:set_property("nova_tree", "0a0\t0\t5\tni hao\t你好\31")
+    hooks.filter.func(stream({ Candidate("nova_ps", 0, 5, "你好") }), env)
+    local pf3 = assert(io.open(tmp_root .. "/user_data/plugin_data/ps_tree_probe.tsv", "rb"))
+    local pdata3 = pf3:read("a"); pf3:close()
+    check(pdata3:find("probe\tquanpin|true|false|false|ni hao||false", 1, true) ~= nil, "phonoshape quanpin layout reports is_quanpin=true")
+
+    -- 含 x / t 块或显式大写/反引号辅码时拒绝 add_alts
+    ctx:set_property("nova_ps_sp", "zrm")
+    ctx:set_property("nova_ps_aux_mode", "explicit")
+    ctx.input = "wopheni"
+    ctx:set_property("nova_tree", "0xa0\t0\t3\twop \t我\31\n0a0\t3\t7\the ni\t和你\31")
+    hooks.filter.func(stream({ orig_ps }), env)
+    check((ctx:get_property("nova_tree") or ""):find("和平", 1, true) == nil, "phonoshape x block refuses add_alts")
+
+    ctx:set_property("nova_tree", "0a0\t0\t3\twop \t我\31\n0ta0\t3\t7\the ni\t和你\31")
+    hooks.filter.func(stream({ orig_ps }), env)
+    check((ctx:get_property("nova_tree") or ""):find("和平", 1, true) == nil, "phonoshape t block refuses add_alts")
+
+    ctx.input = "wo`p"
+    ctx:set_property("nova_tree", "0a0\t0\t4\two`p \t我\31")
+    hooks.filter.func(stream({ Candidate("nova_ps", 0, 4, "我") }), env)
+    check((ctx:get_property("nova_tree") or ""):find("和平", 1, true) == nil, "phonoshape backtick aux refuses add_alts")
+
+    -- aux-code-hint (on_annotate) 在智能音形下正常通过 nova_ps_decode.aux_code 输出辅码注释
+    local p_ann = tmp_root .. "/ps_suite/aux-code-hint/"
+    mkdir(p_ann)
+    write_file(p_ann .. "manifest.yaml", "id: aux-code-hint\ntype: hook\ncapabilities: [candidate_annotation]\nhook_point: [filter]\n")
+    write_file(p_ann .. "hook.lua", [[
+        return {
+            on_annotate = function(items)
+                local out = {}
+                for _, item in ipairs(items) do
+                    local c = nova.aux_code(item.id)
+                    if c then out[item.id] = { label = c } end
+                end
+                return out
+            end,
+        }
+    ]])
+    local saved_ps_decode = package.loaded["nova_ps_decode"]
+    package.loaded["nova_ps_decode"] = {
+        aux_code = function(_, text) return text == "哦" and "kb" or nil end,
+    }
+    ctx:set_property("nova_hooks", p_ann)
+    ctx:set_property("nova_plugins_gen", "ps_ann_1")
+    ctx.input = "wo"
+    ctx:set_property("nova_tree", "0oa0\t0\t2\two\t我\031\t哦\031\0312\0310")
+    hooks.filter.func(stream({ Candidate("nova_ps", 0, 2, "我") }), env)
+    check((ctx:get_property("nova_annotations") or "") == "1:1:dim:12:kb",
+        "phonoshape aux-code-hint on_annotate works via nova_ps_decode.aux_code (got: " .. tostring(ctx:get_property("nova_annotations")) .. ")")
+    package.loaded["nova_ps_decode"] = saved_ps_decode
+    ctx:set_property("nova_annotations", "")
+    ctx:set_property("nova_annotation_source", "")
+
+    -- 13c. 若存在真实 ../nova-plugins/plugins，端到端实测真实市场插件（mode-switch/pairsym/emoji-suggest/rmb-uppercase/component-lookup/sp-jianpin/english-complete）
+    local real_plugins = "../nova-plugins/plugins"
+    if os.execute('test -d "' .. real_plugins .. '/emoji-suggest"') then
+        local real_list = {}
+        for _, id in ipairs({ "mode-switch", "pairsym", "emoji-suggest", "rmb-uppercase", "component-lookup",
+                              "sp-jianpin", "sp-typo-adjacent", "sp-typo-swap", "english-complete", "abbrev-memory" }) do
+            local rd = tmp_root .. "/real_suite/" .. id .. "/"
+            mkdir(rd)
+            assert(os.execute('cp -R "' .. real_plugins .. '/' .. id .. '/"* "' .. rd .. '"'))
+            real_list[#real_list + 1] = rd
+        end
+        ctx:set_property("nova_hooks", table.concat(real_list, "\n"))
+        ctx:set_property("nova_plugins_gen", "ps_real_1")
+        ctx:set_property("nova_layout_type", "phonoshape")
+        ctx:set_property("nova_ps_sp", "zrm")
+        ctx:set_property("nova_ps_aux_mode", "lower")
+        ctx:set_property("nova_output", "")
+        ctx:set_property("nova_output_owner", "")
+        ctx:set_property("nova_idle_ms", "")
+        ctx:set_property("nova_idle_state", "")
+
+        -- real mode-switch: Ctrl+Shift+F (ctrl=true, shift=true, 0x46)
+        local key_csf = {
+            keycode = 0x46,
+            ctrl = function() return true end,
+            shift = function() return true end,
+            alt = function() return false end,
+            super = function() return false end,
+            release = function() return false end,
+        }
+        check(hooks.processor.func(key_csf, env) == 1 and ctx:get_property("nova_output") == "s2t.json",
+            "real mode-switch toggles s2t.json in phonoshape")
+
+        -- real rmb-uppercase: R100
+        local rmb_out = {}
+        yield = function(c) rmb_out[#rmb_out + 1] = c end
+        hooks.translator.func("R100", { _start = 0, _end = 4 }, env)
+        check(#rmb_out >= 1 and rmb_out[1].text == "壹佰元整", "real rmb-uppercase translates R100 in phonoshape")
+
+        -- real component-lookup + real emoji-suggest + real pairsym (backslash + q) + sp-jianpin blocked
+        ctx.input = "hoho"
+        ctx:set_property("nova_tree", "0a0\t0\t4\thoho\t好好\31")
+        local comp_top = Candidate("nova_ps", 0, 4, "好好")
+        local comp_out = {}
+        yield = function(c) comp_out[#comp_out + 1] = c end
+        hooks.filter.func(stream({ comp_top }), env)
+        local t_comp = ctx:get_property("nova_tree") or ""
+        check(rawequal(comp_out[1], comp_top) and t_comp:find("炎\31", 1, true) ~= nil,
+            "real component-lookup adds 炎 without altering cands[1] in phonoshape")
+
+        ctx.input = "haha"
+        ctx:set_property("nova_tree", "0a0\t0\t4\thaha\t哈哈\31")
+        local em_top = Candidate("nova_ps", 0, 4, "哈哈")
+        local em_out = {}
+        yield = function(c) em_out[#em_out + 1] = c end
+        hooks.filter.func(stream({ em_top }), env)
+        local t_em = ctx:get_property("nova_tree") or ""
+        check(rawequal(em_out[1], em_top) and t_em:find("😄", 1, true) ~= nil,
+            "real emoji-suggest adds emoji alt in phonoshape")
+
+        -- real pairsym: \ + q wraps 哈哈 -> （哈哈）
+        local plain_key = function(kc)
+            return {
+                keycode = kc,
+                ctrl = function() return false end,
+                shift = function() return false end,
+                alt = function() return false end,
+                super = function() return false end,
+                release = function() return false end,
+            }
+        end
+        check(hooks.processor.func(plain_key(0x5c), env) == 1, "real pairsym accepts backslash in phonoshape")
+        check(hooks.processor.func(plain_key(0x77), env) == 1, "real pairsym accepts w in phonoshape")
+        hooks.filter.func(stream({ em_top }), env)
+        check((ctx:get_property("nova_tree") or ""):find("（哈哈）", 1, true) ~= nil,
+            "real pairsym injects （哈哈） alt in phonoshape")
+        ctx:fire_commit("（哈哈）")
+
+        -- real english-complete: blocked in lower, allowed in explicit
+        ctx.input = "pyth"
+        ctx:set_property("nova_tree", "0ea0\t0\t4\tpyth\tpyth\31")
+        hooks.filter.func(stream({ Candidate("nova_ps", 0, 4, "pyth") }), env)
+        check((ctx:get_property("nova_tree") or "") == "0ea0\t0\t4\tpyth\tpyth\31",
+            "real english-complete blocked in phonoshape lower mode")
+
+        ctx:set_property("nova_ps_aux_mode", "explicit")
+        hooks.filter.func(stream({ Candidate("nova_ps", 0, 4, "pyth") }), env)
+        check((ctx:get_property("nova_tree") or ""):find("python", 1, true) ~= nil,
+            "real english-complete allowed in phonoshape explicit mode")
+    end
+
+    -- 13d. nova_pending_punctuation 在智能音形下放行且绝不抢夺 / ; [ ` '
+    local km_dir = tmp_root .. "/ps_km/"
+    mkdir(km_dir)
+    write_file(km_dir .. "keys.yaml", "pending_punctuation: true\n")
+    local pend = require("nova_pending_punctuation")
+    local pend_commits, pend_replayed = {}, {}
+    local pctx = make_ctx()
+    pctx.update_notifier = { connect = function() return { disconnect = function() end } end }
+    pctx.option_update_notifier = { connect = function() return { disconnect = function() end } end }
+    pctx.input = ""
+    pctx.caret_pos = 0
+    pctx.commit_text = "你好"
+    pctx:set_property("nova_layout_type", "phonoshape")
+    pctx:set_property("nova_keymap_dirs", km_dir)
+    pctx:set_property("nova_plugins_gen", "ps_pend_1")
+    pctx:set_property("nova_pending_prefix", "")
+    pctx:set_property("nova_cursor", "")
+    pctx:set_property("nova_qp_raw", "")
+    function pctx:get_option(k) return false end
+    function pctx:clear() self.input = ""; self.caret_pos = 0; self:set_property("nova_pending_prefix", "") end
+    function pctx:commit() pend_commits[#pend_commits + 1] = (self:get_property("nova_pending_prefix") or "") .. self.commit_text; self:clear() end
+
+    KeyEvent = function(b) return { byte = b } end
+    local penv = {
+        engine = {
+            context = pctx,
+            schema = {
+                config = {
+                    get_string = function(_, path)
+                        if path == "punctuator/half_shape/," then return "，" end
+                        if path == "punctuator/half_shape/;" then return "；" end
+                        return nil
+                    end,
+                },
+            },
+            commit_text = function(_, t) pend_commits[#pend_commits + 1] = t end,
+            process_key = function(_, ev) pend_replayed[#pend_replayed + 1] = ev.byte end,
+        },
+    }
+    local function mk_key(kc)
+        return {
+            keycode = kc,
+            release = function() return false end,
+            ctrl = function() return false end,
+            alt = function() return false end,
+            super = function() return false end,
+            shift = function() return false end,
+        }
+    end
+    pend.init(penv)
+    -- 空输入逗号交由 Rime 独立标点处理
+    check(pend.func(mk_key(0x2c), penv) == 2, "phonoshape pending_punctuation passes standalone comma when input empty")
+
+    -- 组字中按音形内部符号键 / ; [ ` ' 必须放行 (return 2)
+    pctx.input = "ni"
+    pctx.caret_pos = 2
+    for _, kc in ipairs({ 0x2f, 0x3b, 0x5b, 0x60, 0x27 }) do
+        check(pend.func(mk_key(kc), penv) == 2,
+            string.format("phonoshape pending_punctuation yields internal key 0x%02x while composing", kc))
+        check((pctx:get_property("nova_pending_prefix") or "") == "", "internal key did not touch pending prefix")
+    end
+
+    -- 组字中按逗号暂存分句
+    pctx.input = "nihk"
+    pctx.caret_pos = 4
+    pctx.commit_text = "你好"
+    check(pend.func(mk_key(0x2c), penv) == 1, "phonoshape pending_punctuation stages comma while composing")
+    check(pctx:get_property("nova_pending_prefix") == "你好，" and pctx.input == "",
+        "phonoshape pending_punctuation saved 你好， and cleared input")
+
+    -- 已有暂存前文且正在续写新句时，按 / ; [ ` ' 依然放行给 nova_phonoshape.keys
+    pctx.input = "wo"
+    pctx.caret_pos = 2
+    for _, kc in ipairs({ 0x2f, 0x3b, 0x5b, 0x60, 0x27 }) do
+        check(pend.func(mk_key(kc), penv) == 2,
+            string.format("phonoshape pending_punctuation yields internal key 0x%02x with active prefix", kc))
+        check(pctx:get_property("nova_pending_prefix") == "你好，", "internal key kept pending prefix intact")
+    end
+
+    -- 仅剩暂存前文时 Backspace 撤回并重放 raw
+    pctx.input = ""
+    pctx.caret_pos = 0
+    check(pend.func(mk_key(0xff08), penv) == 1, "phonoshape pending_punctuation backspace pops staged clause")
+    check((pctx:get_property("nova_pending_prefix") or "") == "" and table.concat(pend_replayed) == "nihk",
+        "phonoshape pending_punctuation backspace replayed raw nihk")
+
+    -- 再次暂存后 Space 提交
+    pctx.input = "nihk"
+    pctx.caret_pos = 4
+    pctx.commit_text = "你好"
+    check(pend.func(mk_key(0x2c), penv) == 1, "restage comma")
+    pctx.commit_text = ""
+    check(pend.func(mk_key(0x20), penv) == 1 and pend_commits[#pend_commits] == "你好，",
+        "phonoshape pending_punctuation space commits staged prefix")
+    pend.fini(penv)
+
+    ctx:set_property("nova_layout_type", "")
+    ctx:set_property("nova_ps_sp", "")
+    ctx:set_property("nova_ps_aux_mode", "")
+    ctx:set_property("nova_output", "")
+    ctx:set_property("nova_output_owner", "")
+    ctx.get_option, ctx.set_option, ctx.is_composing, ctx.refresh_non_confirmed_composition = nil, nil, nil, nil
+end
+
 hooks.processor.fini(env)
 os.execute('rm -rf "' .. tmp_root .. '"')
 

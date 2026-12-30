@@ -6,6 +6,7 @@ local BACKSPACE, ESCAPE, RETURN, SPACE = 0xff08, 0xff1b, 0xff0d, 0x20
 local PROPERTY = "nova_pending_prefix"
 local MARKS = { [","] = true, ["."] = true, ["?"] = true, ["!"] = true,
                 [":"] = true, [";"] = true, ["\\"] = true }
+local PS_INTERNAL_KEYS = { [0x2f] = true, [0x3b] = true, [0x5b] = true, [0x60] = true, [0x27] = true }
 
 local function pending_mark(key, env, ctx)
     if key.keycode < 0x21 or key.keycode > 0x7e then return end
@@ -14,7 +15,7 @@ local function pending_mark(key, env, ctx)
     -- A semicolon can be part of a double-pinyin syllable or a shape-code word.
     if char == ";" and (quanpin.uses_semicolon(ctx) or
                        ctx:get_property("nova_layout_type") == "table") then return end
-    local raw = ctx:get_property("nova_qp_raw")
+    local raw = ctx:get_property("nova_qp_raw") or ""
     if raw == "" then raw = ctx.input end
     if char == "." and raw == "www" then return end
     if char == ":" and raw:lower():match("^%a+$") then
@@ -25,6 +26,11 @@ local function pending_mark(key, env, ctx)
     if raw:match("^%a[%w_+.-]*@") or raw:match("^www%.") or raw:match("^%a+:[/%.]") then return end
     if ctx.caret_pos ~= #ctx.input or ctx:get_property("nova_cursor") ~= "" then return end
     if hotkeys.action(key, ctx) then return end
+    -- 英文散文/代码语境下交由 nova_raw_keys 直接输出半角 ASCII 标点，不暂存为中文标点。
+    if ctx:get_property("nova_layout_type") == "phonoshape" then
+        local cmode = ctx:get_property("nova_ctx_mode") or "zh"
+        if cmode == "en_prose" or cmode == "code" then return end
+    end
     -- 英文标点沿用实际按键；仍须先排除网址、双拼分号、快捷键和编辑状态。
     if ctx:get_option("ascii_punct") then return char end
     local shape = ctx:get_option("full_shape") and "full_shape" or "half_shape"
@@ -54,12 +60,16 @@ end
 local function func(key, env)
     if key:release() or key:ctrl() or key:alt() or key:super() then return 2 end
     local ctx = env.engine.context
-    local prefix = ctx:get_property(PROPERTY)
-    if ctx:get_property("nova_layout_type") == "phonoshape" then return 2 end
+    local code = key.keycode
+    -- 智能音形组字时绝不抢夺音形自用符号键（/ ; [ ` '），直接放行给 nova_phonoshape.keys。
+    if ctx:get_property("nova_layout_type") == "phonoshape"
+        and (ctx.input or "") ~= "" and PS_INTERNAL_KEYS[code] then
+        return 2
+    end
+    local prefix = ctx:get_property(PROPERTY) or ""
     local enabled = hotkeys.pending_punctuation(ctx)
     if not enabled and prefix == "" then return 2 end
     if ctx:get_option("ascii_mode") then return 2 end
-    local code = key.keycode
     if prefix ~= "" and code == ESCAPE then
         ctx:clear()
         return 1
@@ -87,7 +97,7 @@ local function func(key, env)
     if not enabled or (prefix == "" and ctx.input == "") then return 2 end
     local mark = pending_mark(key, env, ctx)
     if not mark or mark == "" or #prefix + #ctx.input >= 3072 then return 2 end
-    local raw = ctx:get_property("nova_qp_raw")
+    local raw = ctx:get_property("nova_qp_raw") or ""
     if raw == "" then raw = ctx.input end
     local pending = ctx:get_commit_text() .. mark
     if #pending > 3072 then return 2 end

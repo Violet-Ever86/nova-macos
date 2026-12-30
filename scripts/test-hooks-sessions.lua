@@ -226,5 +226,61 @@ for _, q in ipairs(queries) do
     check(q.engine == "E" and not q.dead, "session E lookups read engine E only")
 end
 
+-- 5. 多会话共用同一份插件集：普通双拼、音形 lower、音形 explicit 各自按运行态过滤，绝不改全局禁用态。
+destroy_session(e)
+local ps_mix_dirs = {}
+for _, id in ipairs({ "sp-jianpin", "english-complete", "mode-switch" }) do
+    local d = tmp_root .. "/mix_suite/" .. id .. "/"
+    mkdir(d)
+    write_file(d .. "manifest.yaml", "id: " .. id .. "\ntype: hook\n")
+    write_file(d .. "hook.lua", string.format([[
+        return {
+            on_filter = function(cands, c)
+                nova.storage.set(c:get_property("nova_layout_type") .. ":" .. tostring(c:get_property("nova_layout")), "ran")
+                local n = tonumber(nova.storage.get("hits") or "0") or 0
+                nova.storage.set("hits", tostring(n + 1))
+                return nil
+            end,
+        }
+    ]], id))
+    ps_mix_dirs[#ps_mix_dirs + 1] = d
+end
+
+local s_norm = make_session("N1", ps_mix_dirs, "ps_mix_1")
+s_norm.engine.context:set_property("nova_layout", "zrm")
+s_norm.engine.context:set_property("nova_layout_type", "")
+
+local s_ps_lo = make_session("P_LO", ps_mix_dirs, "ps_mix_1")
+s_ps_lo.engine.context:set_property("nova_layout", "phonoshape")
+s_ps_lo.engine.context:set_property("nova_layout_type", "phonoshape")
+s_ps_lo.engine.context:set_property("nova_ps_sp", "zrm")
+s_ps_lo.engine.context:set_property("nova_ps_aux_mode", "lower")
+
+local s_ps_ex = make_session("P_EX", ps_mix_dirs, "ps_mix_1")
+s_ps_ex.engine.context:set_property("nova_layout", "phonoshape")
+s_ps_ex.engine.context:set_property("nova_layout_type", "phonoshape")
+s_ps_ex.engine.context:set_property("nova_ps_sp", "zrm")
+s_ps_ex.engine.context:set_property("nova_ps_aux_mode", "explicit")
+
+filter_all(s_ps_lo)
+filter_all(s_ps_ex)
+filter_all(s_norm)
+
+local function read_hits(id)
+    local f = io.open(tmp_root .. "/user_data/plugin_data/" .. id .. ".tsv", "rb")
+    if not f then return 0 end
+    local txt = f:read("a") or ""
+    f:close()
+    return tonumber(txt:match("hits\t(%d+)")) or 0
+end
+
+check(read_hits("sp-jianpin") == 1, "sp-jianpin ran only in normal shuangpin session, skipped in phonoshape sessions")
+check(read_hits("english-complete") == 2, "english-complete paused in lower, allowed in explicit and normal sessions")
+check(read_hits("mode-switch") == 3, "mode-switch ran in all 3 sessions")
+
+destroy_session(s_norm)
+destroy_session(s_ps_lo)
+destroy_session(s_ps_ex)
+
 os.execute('rm -rf "' .. tmp_root .. '"')
 print(string.format("PASS %d nova_hooks session checks", passed))

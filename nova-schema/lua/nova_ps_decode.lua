@@ -262,6 +262,16 @@ local ADJ = {
     z="asx", x="zsdc", c="xdfv", v="cfgb", b="vghn", n="bhjm", m="njk",
 }
 
+local EN_SHORT_GUARD = {}
+for w in ("in on or is it if of at as up by my we be am us ok go " ..
+          "the for not and but are was has had out big new now way day may say see try use " ..
+          "run fix log bug app api url cli sql css pdf ppt csv dev doc git npm ssh vim mac win ios " ..
+          "ddl fyi wfh tbd btw asap"):gmatch("%S+") do
+    EN_SHORT_GUARD[w] = true
+end
+
+local QP_INIT_2 = { zh = true, ch = true, sh = true }
+
 local function fuzzy_enabled(groups, enabled)
     if not groups or groups == "" then return true end
     if not enabled then return false end
@@ -319,7 +329,7 @@ function M.layout(ctx)
             initial_map=sp_entry and sp_entry.initial_map or nil,
             initial_syl=sp_entry and sp_entry.initial_syl or nil,
             finals_map=sp_entry and sp_entry.finals_map or nil,
-            qp=qp_table, fuzzy=qp_fuzzy,
+            qp=qp_table, fuzzy=qp_fuzzy, english_on=(ctx.get_option and ctx:get_option("english")) and true or false,
             aux=aux_entry.map, aux_first=aux_entry.first,
             codes=syllables, mode=mode, lead=lead, postfix_slash=postfix_slash}
 end
@@ -380,8 +390,20 @@ function M.word_freq(z, text)
     return 0
 end
 
--- 枚举词块区间 blocks[first..last] 的合法同音词备选（严格满足区间内每字的辅码与 pin 约束）。
-function M.word_alts(layout, blocks, first, last, exclude, limit)
+-- 检查音节 z 下是否存在匹配辅码 aux 的合法汉字（供中英混输区分真双辅码与 2 位全大写英文缩写如 zhegePR）。
+function M.has_aux_match(layout, z, aux)
+    if not layout or not layout.aux or not z or not aux or aux == "" then return true end
+    local list = lookup(z)
+    if not list then return false end
+    local pat = "," .. aux
+    for _, v in ipairs(list) do
+        if (layout.aux[v[1]] or ""):find(pat, 1, true) then return true end
+    end
+    return false
+end
+
+-- 枚举词块区间 blocks[first..last] 的合法同音词备选（严格满足区间内每字的辅码与 pin 约束；ignore_pin=true 时忽略 pin，仅按辅码过滤）。
+function M.word_alts(layout, blocks, first, last, exclude, limit, ignore_pin)
     limit = limit or 8
     local n = last - first + 1
     if n < 1 then return {} end
@@ -392,6 +414,7 @@ function M.word_alts(layout, blocks, first, last, exclude, limit)
         codes[#codes + 1] = e.z
     end
     local z = table.concat(codes)
+    if z:find("[^a-z]") then return {} end
     local out, seen = {}, {}
     if exclude then
         if type(exclude) == "table" then
@@ -405,22 +428,52 @@ function M.word_alts(layout, blocks, first, last, exclude, limit)
         seen[text] = true
         out[#out + 1] = text
     end
+    local function match_edge(edge, ch)
+        if ignore_pin then
+            return edge.aux == "" or (layout.aux[ch] or ""):find("," .. edge.aux, 1, true)
+        end
+        return matches(layout, edge, ch)
+    end
+    local function allow_word(text)
+        if not ignore_pin then return allow(layout, parts, text) end
+        if utf8.len(text) ~= #parts then return false end
+        local i = 0
+        for _, cp in utf8.codes(text) do
+            i = i + 1
+            if not match_edge(parts[i], utf8.char(cp)) then return false end
+        end
+        return true
+    end
     if n == 1 then
-        for _, v in ipairs(parts[1].chars or {}) do
-            push(v[1])
-            if #out >= limit then break end
+        if not ignore_pin then
+            for _, v in ipairs(parts[1].chars or {}) do
+                push(v[1])
+                if #out >= limit then break end
+            end
         end
         if #out < limit then
             for _, v in ipairs(lookup(z) or {}) do
-                if matches(layout, parts[1], v[1]) then push(v[1]) end
+                if match_edge(parts[1], v[1]) then push(v[1]) end
                 if #out >= limit then break end
             end
         end
         return out
     end
+    for _, item in ipairs(learned.lookup(z) or {}) do
+        if not item.rejected and allow_word(item.text) then push(item.text) end
+        if #out >= limit then return out end
+    end
     for _, v in ipairs(lookup(z) or {}) do
-        if allow(layout, parts, v[1]) then push(v[1]) end
-        if #out >= limit then break end
+        if allow_word(v[1]) then push(v[1]) end
+        if #out >= limit then return out end
+    end
+    for _, name in ipairs(names[z] or {}) do
+        if allow_word(name) then push(name) end
+        if #out >= limit then return out end
+    end
+    for _, item in ipairs(dicts.lookup(z) or {}) do
+        if allow_word(item[1]) then push(item[1]) end
+        if #out >= limit then return out end
     end
     return out
 end
@@ -441,10 +494,12 @@ function M.segment_words(path, raw)
             local ok = true
             local jp_grp = blocks[i].edge.jp_group
             local same_jp = jp_grp ~= nil
+            local first_hard = blocks[i].edge.pin ~= nil and not blocks[i].edge.soft_pin
             if l > 1 then
                 for k = i, j do
                     local e = blocks[k].edge
                     if e.span_pin then ok = false; break end
+                    if (e.pin ~= nil and not e.soft_pin) ~= first_hard then ok = false; break end
                     if e.force and e.aux ~= "" and #(e.chars or {}) > 1 then ok = false; break end
                     if e.jp_group ~= jp_grp then ok = false; break end
                     if k < j and raw and raw:sub(e.to, e.to) == "'" and not same_jp then ok = false; break end
@@ -465,6 +520,7 @@ function M.segment_words(path, raw)
                         txt = txt .. blocks[k].text
                     end
                     local f = M.word_freq(z, txt)
+                    if f == 0 and learned.active(z, txt) then f = 50000 end
                     if f > 0 then
                         sc = dp[i - 1].score - 16.0 + math.log(1 + f)
                     end
@@ -493,7 +549,7 @@ function M.segment_words(path, raw)
             local b = blocks[j]
             parts[#parts + 1] = b.text
             zparts[#zparts + 1] = b.edge.z
-            if not b.edge.pin then pinned = false end
+            if not b.edge.pin or b.edge.soft_pin then pinned = false end
             if b.edge.force and b.edge.aux ~= "" then force_aux = true end
         end
         out[#out + 1] = {
@@ -539,7 +595,7 @@ local function emit_aux_edges(layout, raw, pos, py_len, z, base_cost, pins, out,
         if valid then
             local e = {from=pos,to=stop,py_len=py_len,z=z,aux=aux,force=explicit or is_postfix_slash,
                        slash=is_postfix_slash,typo=is_typo or false,soft=is_soft or false,
-                       pin=pins[pos] and pins[pos].text, chars={}}
+                       pin=pins[pos] and pins[pos].text,soft_pin=pins[pos] and pins[pos].soft or false,chars={}}
             for _, word in ipairs(list) do
                 if matches(layout,e,word[1]) then
                     e.chars[#e.chars+1] = word
@@ -578,6 +634,7 @@ local function edges_quanpin(layout, raw, pos, pins)
         if not chunk:match("^[a-z]+$") then break end
         local canon = SYLL_ALIAS[chunk] or chunk
         local z = T.code[canon]
+        local standalone_en = layout.english_on and pos == 0 and len == #raw and EN_SHORT_GUARD[chunk]
         if z then
             add(len, z, 0, false, false, false)
             if fuzzy and T.fuzzy and T.fuzzy[canon] then
@@ -594,7 +651,7 @@ local function edges_quanpin(layout, raw, pos, pins)
                     if az then add(len, az, 5.2, true, false, true) end
                 end
             end
-        elseif QP_SHORTHAND_UO[chunk] then
+        elseif QP_SHORTHAND_UO[chunk] and not standalone_en then
             local sh = QP_SHORTHAND_UO[chunk]
             local sz = T.code[sh]
             if sz then
@@ -608,7 +665,7 @@ local function edges_quanpin(layout, raw, pos, pins)
                     end
                 end
             end
-        else
+        elseif not standalone_en then
             if fuzzy and T.fuzzy_typo and T.fuzzy_typo[chunk] then
                 for _, item in pairs(T.fuzzy_typo[chunk]) do
                     if fuzzy_enabled(item.groups, fuzzy) then
@@ -618,7 +675,9 @@ local function edges_quanpin(layout, raw, pos, pins)
                 end
             end
             -- 末尾半截合法音节前缀（T.lp[chunk]）当没打完不纠，与 nova_quanpin 原则一致。
-            if len >= 2 and T.fix and T.fix[chunk] and (pos + len < #raw or not (T.lp and T.lp[chunk])) then
+            -- 同时禁止单音节纠错表吞并「双声母简拼 + 完整音节」（如 zhge -> zhe 吞掉 ge，漏出「这个」）。
+            local is_init_plus_syl = len >= 4 and QP_INIT_2[chunk:sub(1, 2)] and T.code[chunk:sub(3)] ~= nil
+            if len >= 2 and not is_init_plus_syl and T.fix and T.fix[chunk] and (pos + len < #raw or not (T.lp and T.lp[chunk])) then
                 local fixes = T.fix[chunk]
                 for i = 1, math.min(6, #fixes) do
                     local syl = fixes[i]
@@ -723,7 +782,7 @@ end
 local function make_span_pin_edge(pos, pin)
     return {
         from = pos, to = pin.to, py_len = pin.to - pos, z = "--", aux = "",
-        force = true, slash = false, typo = false, pin = pin.text,
+        force = true, slash = false, typo = false, pin = pin.text, soft_pin = pin.soft or false,
         chars = { { pin.text, 1000000 } }, cost = 0, span_pin = true,
     }
 end
@@ -1221,6 +1280,16 @@ function M.decode(layout,raw,pins,preference,cache,locks)
             end
             if #kept>0 then paths=kept end
         end
+    end
+    -- 独立单全拼音节（如 nian / jian / dian / xian，无隔音符 '）若单字首选已成立，
+    -- 不让低分两字拆音（ni+an 你按/你安）混进前 8 被下游按字均分反超；显式 ni'an / xi'an 仍正常拆两字。
+    if layout.is_quanpin and last == #raw and #paths > 0 and layout.qp and layout.qp.code
+        and layout.qp.code[SYLL_ALIAS[raw] or raw] and #paths[1].blocks == 1 then
+        local single_only = {}
+        for _, p in ipairs(paths) do
+            if #p.blocks == 1 then single_only[#single_only + 1] = p end
+        end
+        if #single_only > 0 then paths = single_only end
     end
     return paths,last,chosen
 end
@@ -1874,33 +1943,99 @@ local function edited_positions(layout,base,anchor)
     if n_edited>0 and n_kept>0 then return edited end
 end
 
+-- 为逐字 beam 漏掉的高频同音整词补充 1 条定点词级反事实候选，放进富余槽位给整句模型评分。
+local function word_counterfactual(base,raw,lead,texts,limit,existing)
+    if not lead or #base.blocks<4 or #base.blocks>16 then return nil end
+    local lead_chars=split_chars(lead)
+    if #lead_chars~=#base.blocks then return nil end
+    local in_texts={}
+    for i=1,math.min(#texts,limit) do in_texts[texts[i]]=true end
+    local lead_blocks={}
+    for j,b in ipairs(base.blocks) do lead_blocks[j]={edge=b.edge,text=lead_chars[j]} end
+    local span_sets={M.segment_words({blocks=lead_blocks},raw),M.segment_words(base,raw)}
+    local seen_span,best_alt,best_gain={},nil,-1e18
+    for _,words in ipairs(span_sets) do
+        for _,w in ipairs(words) do
+            local len=w.last-w.first+1
+            local key=w.first..":"..w.last
+            if (len==2 or len==3) and not w.pinned and #w.z==2*len and not seen_span[key] then
+                seen_span[key]=true
+                local list=lookup(w.z)
+                if list then
+                    local cur_parts={}
+                    for k=w.first,w.last do cur_parts[#cur_parts+1]=lead_chars[k] end
+                    local cur_txt=table.concat(cur_parts)
+                    local cur_freq=M.word_freq(w.z,cur_txt)
+                    for idx=1,math.min(4,#list) do
+                        local cand_w,cand_f=list[idx][1],list[idx][2] or 0
+                        if cand_w~=cur_txt and cand_f>=1000 and (cur_freq==0 or cand_f>=0.15*cur_freq) then
+                            local out={}
+                            for k=1,w.first-1 do out[#out+1]=lead_chars[k] end
+                            out[#out+1]=cand_w
+                            for k=w.last+1,#lead_chars do out[#out+1]=lead_chars[k] end
+                            local alt=table.concat(out)
+                            if not existing[alt] and not in_texts[alt] then
+                                local gain=math.log(1+cand_f)-(cur_freq>0 and 0.65*math.log(1+cur_freq) or 0)
+                                if gain>best_gain then best_gain,best_alt=gain,alt end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best_alt
+end
+
 -- 先圈定需要保留的路径，再替换末尾候选。不能边去重边覆盖：
 -- 模型首选可能恰好在词典第七位，若让后续提议覆盖该槽位就会丢掉首选。
 function M.expand(ctx,paths,raw,preference,layout,history,edit_anchor)
     ctx:set_property("nova_ps_recheck","")
-    local plain,shape
+    local plain,shape,pinned_base
+    local has_pin=false
     local existing={}
     for _,p in ipairs(paths) do
         existing[p.text]=p
-        local pure=true
+        local pure,any_pin,bad_pin,unpinned=true,false,false,false
         for _,b in ipairs(p.blocks) do
-            if b.edge.pin then return end
+            if b.edge.pin then
+                any_pin=true
+                has_pin=true
+                if b.edge.span_pin or b.edge.jp or b.edge.typo or not b.edge.z or #b.edge.z~=2 then
+                    bad_pin=true
+                end
+            else
+                unpinned=true
+            end
             if b.edge.aux~="" then pure=false end
         end
-        if pure then plain=plain or p else shape=shape or p end
+        if any_pin then
+            if not pinned_base and not bad_pin and unpinned and p.tail=="" then
+                pinned_base=p
+            end
+        elseif pure then
+            plain=plain or p
+        else
+            shape=shape or p
+        end
     end
+    if has_pin and not layout then return end
     local keep={[paths[1]]=true}
     if plain then keep[plain]=true end
     if shape then keep[shape]=true end
+    if pinned_base then keep[pinned_base]=true end
     local added={}
     local frames,proposals
     local function propose(base,masked,limit,spare)
-        if not base or #base.blocks<3 or #base.blocks>64 then return end
+        local min_blocks = layout and 1 or 3
+        if not base or #base.blocks<min_blocks or #base.blocks>64 then return end
         local codes,parts,masks={},{},{}
         for i,b in ipairs(base.blocks) do
             local e=b.edge
             codes[i],parts[i],masks[i]=e.z,e,"-"
-            if masked and e.aux~="" then
+            if masked and e.pin then
+                masks[i]=e.pin
+            elseif masked and e.aux~="" then
                 -- Filter before model pruning, not only after it. The 12
                 -- dictionary display choices are not the legal character set.
                 if not e.mask then
@@ -1953,7 +2088,7 @@ function M.expand(ctx,paths,raw,preference,layout,history,edit_anchor)
                 if #texts==((not masked and limit==5) and 10 or limit) then break end
             end
         end
-        local carried,bonus,anchor
+        local carried,bonus,anchor,cf_text
         if spare then
             frames=previous_frames(texts,base,raw,history)
             carried,bonus,anchor=advance(texts,base,frames)
@@ -1989,6 +2124,14 @@ function M.expand(ctx,paths,raw,preference,layout,history,edit_anchor)
                     texts[limit]=peer
                 end
                 ctx:set_property("nova_ps_recheck",table.concat({texts[1],peer,evidence},"\n"))
+            end
+        end
+        if spare and limit==5 and texts[1] and #base.blocks>=4 and #base.blocks<=16 then
+            local cf=word_counterfactual(base,raw,texts[1],texts,limit,existing)
+            if cf then
+                cf_text=cf
+                limit=math.min(limit,#texts)+1
+                texts[limit]=cf
             end
         end
         local repair_anchor,edited,anchor_chars
@@ -2074,7 +2217,7 @@ function M.expand(ctx,paths,raw,preference,layout,history,edit_anchor)
                 minimal_rank=minimal_rank+1
             end
             local p=existing[text]
-            local prior=base.score+(text==carried and bonus or -0.6*rank)
+            local prior=base.score+(text==carried and bonus or (text==cf_text and -1.8 or -0.6*rank))
             if text==restored then prior=base.score+weight end
             if p then
                 p.score=math.max(p.score,prior)
@@ -2114,6 +2257,9 @@ function M.expand(ctx,paths,raw,preference,layout,history,edit_anchor)
     end
     -- At most three dictionary anchors + five proposals. Plain and mixed
     -- queries have disjoint LM prefix caches; the ordinary beam is never used.
+    if pinned_base and layout then
+        propose(pinned_base,true,5,false)
+    end
     local mixed=layout and shape and (not plain or shape.score>=plain.score-2)
     if mixed then
         propose(shape,true,plain and 2 or 3)

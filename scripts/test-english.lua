@@ -537,12 +537,12 @@ do
 
     -- 1. 双拼 explicit：大写、`、;、[、后置 /、前置 / + 英文并存（含句中与句首英文、pending 英文前缀）
     for _, case in ipairs({
-        { raw = "woPDysgithub", lead = "", want = "我用github", en_from = 6, en_to = 12, col4_1 = "woPD " },
-        { raw = "wo`pdysgithub", lead = "", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wo`pd " },
-        { raw = "wo;pdysgithub", lead = ";", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wo;pd " },
-        { raw = "wo[pdysgithub", lead = "[", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wo[pd " },
-        { raw = "wopd/ysgithub", lead = "", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wopd/ " },
-        { raw = "wo/pdysgithub", lead = "/", want = "我用github", en_from = 7, en_to = 13, col4_1 = "wo/pd " },
+        { raw = "woPDysgithub", lead = "", want = "我用GitHub", en_from = 6, en_to = 12, col4_1 = "woPD " },
+        { raw = "wo`pdysgithub", lead = "", want = "我用GitHub", en_from = 7, en_to = 13, col4_1 = "wo`pd " },
+        { raw = "wo;pdysgithub", lead = ";", want = "我用GitHub", en_from = 7, en_to = 13, col4_1 = "wo;pd " },
+        { raw = "wo[pdysgithub", lead = "[", want = "我用GitHub", en_from = 7, en_to = 13, col4_1 = "wo[pd " },
+        { raw = "wopd/ysgithub", lead = "", want = "我用GitHub", en_from = 7, en_to = 13, col4_1 = "wopd/ " },
+        { raw = "wo/pdysgithub", lead = "/", want = "我用GitHub", en_from = 7, en_to = 13, col4_1 = "wo/pd " },
     }) do
         local cands, t, props = run_ps("flypy", "explicit", case.lead, case.raw)
         assert(cands[1].text == case.want, case.raw .. " -> " .. tostring(cands[1].text))
@@ -550,24 +550,24 @@ do
         local blks = parse_lines(t)
         assert(#blks == 3, case.raw .. " expected 3 blocks, got " .. #blks)
         assert(blks[1].fields[4] == case.col4_1, case.raw .. " col4: '" .. tostring(blks[1].fields[4]) .. "'")
-        assert(blks[3].flags == "0ea0" and blks[3].from == case.en_from and blks[3].to == case.en_to and blks[3].text == "github",
-               case.raw .. " missing 0ea0 github: " .. tostring(t))
+        assert(blks[3].flags == "0ea0" and blks[3].from == case.en_from and blks[3].to == case.en_to and blks[3].text == "GitHub",
+               case.raw .. " missing 0ea0 GitHub: " .. tostring(t))
     end
 
     -- 句中英文 + 前后中文均有辅助码
     do
         local cands, t = run_ps("flypy", "explicit", "", "woPDysgithubhfRG")
-        assert(cands[1].text == "我用github很", "mid-en woPDysgithubhfRG: " .. cands[1].text)
+        assert(cands[1].text == "我用GitHub很", "mid-en woPDysgithubhfRG: " .. cands[1].text)
         local blks = parse_lines(t)
-        assert(#blks == 4 and blks[3].flags == "0ea0" and blks[3].text == "github" and blks[4].text == "很")
+        assert(#blks == 4 and blks[3].flags == "0ea0" and blks[3].text == "GitHub" and blks[4].text == "很")
     end
 
     -- 句首英文 + 后续中文带辅助码
     do
         local cands, t = run_ps("flypy", "explicit", "", "githubwoPDys")
-        assert(cands[1].text == "github我用", "lead-en githubwoPDys: " .. cands[1].text)
+        assert(cands[1].text == "GitHub我用", "lead-en githubwoPDys: " .. cands[1].text)
         local blks = parse_lines(t)
-        assert(#blks == 3 and blks[1].flags == "0ea0" and blks[1].text == "github" and blks[2].text == "我")
+        assert(#blks == 3 and blks[1].flags == "0ea0" and blks[1].text == "GitHub" and blks[2].text == "我")
     end
 
     -- 末尾 5 字母英文前缀防闪烁（上游含 0ta0）
@@ -602,7 +602,7 @@ do
         { raw = "woyongpython", lead = "", want = "我用python", en_from = 6, en_to = 12 },
         { raw = "ni`rehaopythonxiedaima", lead = "", want = "你好python写代码", en_from = 8, en_to = 14 },
         { raw = "ba'nova", lead = "", want = "把nova", en_from = 3, en_to = 7 },
-        { raw = "zhegegithub", lead = "", want = "这个github", en_from = 5, en_to = 11 },
+        { raw = "zhegegithub", lead = "", want = "这个GitHub", en_from = 5, en_to = 11 },
     }) do
         local cands, t = run_ps("quanpin", "explicit", case.lead, case.raw)
         assert(cands[1].text == case.want, "qp ps " .. case.raw .. " -> " .. tostring(cands[1].text))
@@ -636,11 +636,12 @@ do
         assert(context.properties.nova_tree == jp_tree, "qp ps wmjtzmq must preserve jianpin tree")
         n = n + 1
 
-        for _, en_word in ipairs({ "python", "github", "pyth" }) do
+        for _, item in ipairs({ { "python", "python" }, { "github", "GitHub" }, { "pyth", "pyth" } }) do
+            local en_word, want_en = item[1], item[2]
             local up = "0ta0\t0\t" .. #en_word .. "\t" .. en_word .. "\t" .. en_word .. "\31"
             local c_en, t_en = run_ps("quanpin", "explicit", "", en_word, up)
-            assert(c_en[1].text == en_word and t_en:find("^0ea0\t0\t" .. #en_word .. "\t"),
-                   "qp ps " .. en_word .. " must promote to English")
+            assert(c_en[1].text == want_en and t_en:find("^0ea0\t0\t" .. #en_word .. "\t"),
+                   "qp ps " .. en_word .. " must promote to English " .. want_en .. ", got " .. tostring(c_en[1].text))
         end
     end
 
@@ -686,15 +687,15 @@ do
 
         -- 3. 省介音 + 英文词/前缀混输，以及常见英文词不被省介音误吞
         for _, case in ipairs({
-            { raw = "woxiangshogithub", want = "我想说github", en_from = 10, en_to = 16 },
-            { raw = "zhonggogithub", want = "中国github", en_from = 7, en_to = 13 },
-            { raw = "niRExiangshogithub", want = "你想说github", en_from = 12, en_to = 18 },
+            { raw = "woxiangshogithub", want = "我想说GitHub", en_from = 10, en_to = 16 },
+            { raw = "zhonggogithub", want = "中国GitHub", en_from = 7, en_to = 13 },
+            { raw = "niRExiangshogithub", want = "你想说GitHub", en_from = 12, en_to = 18 },
         }) do
             local cands, t = run_ps("quanpin", "explicit", "", case.raw)
             assert(cands[1].text == case.want, "m1.5 mixed " .. case.raw .. " -> " .. tostring(cands[1].text))
             local blks = parse_lines(t)
             local last = blks[#blks]
-            assert(last and last.flags == "0ea0" and last.from == case.en_from and last.to == case.en_to and last.text == "github",
+            assert(last and last.flags == "0ea0" and last.from == case.en_from and last.to == case.en_to and last.text == "GitHub",
                    "m1.5 mixed " .. case.raw .. " tree: " .. tostring(t))
         end
         do
@@ -707,7 +708,7 @@ do
         end
         for _, en_word in ipairs({ "short", "show", "good", "soon", "docker", "echo", "sudo", "todo", "someone" }) do
             local cands = run_ps("quanpin", "explicit", "", en_word)
-            assert(cands[1].text == en_word, "m1.5 English word " .. en_word .. " must stay English, got " .. tostring(cands[1].text))
+            assert(cands[1].text:lower() == en_word, "m1.5 English word " .. en_word .. " must stay English, got " .. tostring(cands[1].text))
         end
 
         -- 4. 跨音节颠倒 / 软纠错 / 简拼词句在 english=true 时不被英文或原串劫持
@@ -734,7 +735,7 @@ do
     do
         -- Tab 聚焦第 1 块「我」（0..4）：标 0fa0，带全串坐标 0..4 局部备选，github 保持 0ea0
         local cands, t, props = run_ps("flypy", "explicit", "", "woPDysgithub", nil, { nova_ps_focus = "1" })
-        assert(cands[1].text == "我用github" and props.nova_ps_pick == "")
+        assert(cands[1].text == "我用GitHub" and props.nova_ps_pick == "")
         local blks = parse_lines(t)
         assert(blks[1].flags == "0fa0" and blks[1].fields[6] == nil, "focused single-match pd has 0 extra alts")
     end
@@ -742,27 +743,27 @@ do
         -- 用 wo`oysgithub 测试单码模糊辅：我(pd)/握(fd) 不重合，改用 woFD`? 用 ni`rhaopython（你=re, 泥=dn? 无重叠）
         -- 改用无重码前缀 woysgithub（wo: 我/握/卧，ys: 用/拥/永），聚焦第 1 块我(0..2) 验证 word_alts 全串坐标
         local cands, t, props = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_focus = "1" })
-        assert(cands[1].text == "我用github" and props.nova_ps_pick == "")
+        assert(cands[1].text == "我用GitHub" and props.nova_ps_pick == "")
         local blks = parse_lines(t)
         assert(blks[1].flags == "0fa0" and blks[1].from == 0 and blks[1].to == 2)
         assert(blks[1].fields[6] == "握\31\31" .. "2\31" .. "0", "focused alt full coords: " .. tostring(blks[1].fields[6]))
-        assert(blks[3].flags == "0ea0" and blks[3].text == "github", "0ea0 preserved on focus=1")
+        assert(blks[3].flags == "0ea0" and blks[3].text == "GitHub", "0ea0 preserved on focus=1")
 
-        -- 数字键选「握」写入 nova_ps_pins="0:2:握"，保住 0ea0 github 且块 1 标绿 1a0，清 nova_ps_pick
+        -- 数字键选「握」写入 nova_ps_pins="0:2:握"，保住 0ea0 GitHub 且块 1 标绿 1a0，清 nova_ps_pick
         local cands2, t2, props2 = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_pins = "0:2:握" })
-        assert(cands2[1].text == "握用github" and props2.nova_ps_pick == "", "pinned top: " .. cands2[1].text)
+        assert(cands2[1].text == "握用GitHub" and props2.nova_ps_pick == "", "pinned top: " .. cands2[1].text)
         local b2 = parse_lines(t2)
         assert(b2[1].flags == "1a0" and b2[1].text == "握", "pinned block 1 must be 1a0")
         assert(b2[2].flags == "0a0" and b2[2].text == "用")
-        assert(b2[3].flags == "0ea0" and b2[3].text == "github", "0ea0 github preserved when pinned")
+        assert(b2[3].flags == "0ea0" and b2[3].text == "GitHub", "0ea0 GitHub preserved when pinned")
 
         -- 锁定第 1 块后继续 Tab 聚焦第 2 块「用」（4..6，带全串坐标 2..4）
         local cands3, t3 = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_pins = "0:2:握", nova_ps_focus = "2" })
-        assert(cands3[1].text == "握用github")
+        assert(cands3[1].text == "握用GitHub")
         local b3 = parse_lines(t3)
         assert(b3[1].flags == "1a0" and b3[2].flags == "0fa0")
         assert(b3[2].fields[6] == "拥\31\31" .. "4\31" .. "2", "block 2 focused alt coords: " .. tostring(b3[2].fields[6]))
-        assert(b3[3].flags == "0ea0" and b3[3].text == "github")
+        assert(b3[3].flags == "0ea0" and b3[3].text == "GitHub")
 
         -- 聚焦英文块（focus = 3）标 0efa0；focus 越界自动清零不丢 0ea0
         local _, t_en_f = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_focus = "3" })
@@ -773,9 +774,9 @@ do
         -- 句首英文 + 后半中文带辅码且锁定中文块（偏移 -c0）：githubwoPDys + pin 6:10:我
         local cands_lead, t_lead = run_ps("flypy", "explicit", "", "githubwoPDys", nil,
             { nova_ps_pins = "6:10:我", nova_ps_focus = "3" })
-        assert(cands_lead[1].text == "github我用")
+        assert(cands_lead[1].text == "GitHub我用")
         local bl_lead = parse_lines(t_lead)
-        assert(bl_lead[1].flags == "0ea0" and bl_lead[1].text == "github")
+        assert(bl_lead[1].flags == "0ea0" and bl_lead[1].text == "GitHub")
         assert(bl_lead[2].flags == "1a0" and bl_lead[2].from == 6 and bl_lead[2].to == 10)
         assert(bl_lead[3].flags == "0fa0" and bl_lead[3].fields[6] == "拥\31\31" .. "12\31" .. "10")
 
@@ -798,31 +799,46 @@ do
         assert(cands_pure_p[1].text == "音形中文", "pure_en pinned to Chinese must yield")
     end
 
-    -- 4. lower 模式边界：暂停纯小写英文与混输；非 nova_ps（首字母大写/URL/邮箱）及 iOS 直出不受阻
+    -- 4. lower 模式 L1/L2 分层通用边界：
+    --    - L1 零冲突层放行：大写/驼峰混输（woaiysAI / woysGitHub / wopdysGitHub / iOS / uppercase）、
+    --      音形解不通或 5+ 字母品牌/科技英文（python / github / docker / woysgithub）、强左文 2 键撞词（我爱用+ai / woaiysai -> 我爱用AI）；
+    --    - L2 严守小写形码优先：3–4 字母能合法解出中文/形码的串（wopd / nire / woPD / make / code）绝不抢 #1，英文仅挂备选 #2；
+    --    - 关闭 english 开关时 tags_match 返回 false，零介入。
     do
-        for _, raw in ipairs({ "python", "woysgithub", "woPDysgithub", "iOS" }) do
-            local ps_seg = { _start = 0, _end = #raw, has_tag = function(_, tag) return tag == "nova_ps" end }
-            context.options = { english = true }
-            context.properties = { nova_layout_type = "phonoshape", nova_ps_sp = "flypy", nova_ps_aux_mode = "lower" }
-            assert(english.tags_match(ps_seg, env) == false, "lower mode tags_match must pause " .. raw)
-            local up_text = raw == "iOS" and "iOS" or "音形中文"
-            local up = "0a0\t0\t" .. #raw .. "\t" .. raw .. "\t" .. up_text .. "\31"
-            local cands, t
-            if raw == "iOS" then
-                context.options = { english = true }
-                context.input = raw
-                seg = { _start = 0, _end = #raw, has_tag = function(_, tag) return tag == "nova_ps" end }
-                context.properties = { nova_layout_type = "phonoshape", nova_ps_sp = "flypy", nova_ps_aux_mode = "lower", nova_tree = up }
-                cands = {}
-                yield = function(c) cands[#cands + 1] = c end
-                english.func(stream({ Candidate("nova_ps", 0, #raw, up_text) }), env)
-                t = context.properties.nova_tree
-                n = n + 1
-            else
-                cands, t = run_ps("flypy", "lower", "", raw, up)
+        local ps_seg = { _start = 0, _end = 6, has_tag = function(_, tag) return tag == "nova_ps" end }
+        context.options = { english = true }
+        context.properties = { nova_layout_type = "phonoshape", nova_ps_sp = "flypy", nova_ps_aux_mode = "lower" }
+        assert(english.tags_match(ps_seg, env) == true, "lower mode with english=true must allow L1 layer")
+        context.options = { english = false }
+        assert(english.tags_match(ps_seg, env) == false, "lower mode with english=false must skip")
+        context.options = { english = true }
+
+        -- L2 保护：wopd / woPD / make / code 在 lower 模式且上游已完整解码中文时严守中文 #1
+        for _, raw in ipairs({ "wopd", "woPD", "make", "code" }) do
+            local up = "0a0\t0\t" .. #raw .. "\t" .. raw .. "\t音形中文\31"
+            local cands, t = run_ps("flypy", "lower", "", raw, up)
+            assert(cands[1].text == "音形中文", "lower mode L2 must keep Chinese #1 for " .. raw .. ", got " .. tostring(cands[1].text))
+            if raw == "make" or raw == "code" then
+                assert(t:find(raw .. "\31\031" .. #raw .. "\0310", 1, true), "lower mode L2 should attach " .. raw .. " as overview alt")
             end
-            assert(cands[1].text == up_text and t == up, "lower mode must not rewrite " .. raw)
         end
+
+        -- L1 零冲突层：音形未覆盖（0ta0）或 5+ 字母品牌/科技词、iOS、大写混输 woaiysAI / wopdysGitHub / 强左文我爱用+ai
+        local c_py = run_ps("flypy", "lower", "", "python", "0ta0\t0\t6\tpython\tpython\31")
+        assert(c_py[1].text == "python", "lower L1 unparsed python -> python, got " .. tostring(c_py[1].text))
+        local c_gh = run_ps("flypy", "lower", "", "github", "0ta0\t0\t6\tgithub\tgithub\31")
+        assert(c_gh[1].text == "GitHub", "lower L1 github -> GitHub, got " .. tostring(c_gh[1].text))
+        local c_ios = run_ps("flypy", "lower", "", "iOS", "0a0\t0\t3\tiOS\tiOS\31")
+        assert(c_ios[1].text == "iOS", "lower L1 iOS -> iOS, got " .. tostring(c_ios[1].text))
+        local c_ai_l1 = run_ps("flypy", "lower", "", "ai", "0a0\t0\t2\tai\t爱\31", { nova_lm_surrounding = "我爱用" })
+        assert(c_ai_l1[1].text == "AI", "lower L1 我爱用+ai -> AI, got " .. tostring(c_ai_l1[1].text))
+        local c_ai_zh = run_ps("flypy", "lower", "", "ai", "0a0\t0\t2\tai\t爱\31", { nova_lm_surrounding = "我很" })
+        assert(c_ai_zh[1].text == "音形中文", "lower L1 我很+ai must keep Chinese, got " .. tostring(c_ai_zh[1].text))
+        local c_mix_PPT = run_ps("flypy", "lower", "", "woysPPT")
+        assert(c_mix_PPT[1].text == "我用PPT", "lower L1 woysPPT -> 我用PPT, got " .. tostring(c_mix_PPT[1].text))
+        local c_mix_gh = run_ps("flypy", "lower", "", "woysGitHub")
+        assert(c_mix_gh[1].text == "我用GitHub", "lower L1 woysGitHub -> 我用GitHub, got " .. tostring(c_mix_gh[1].text))
+
         for _, tag in ipairs({ "uppercase", "url", "email" }) do
             local s = { _start = 0, _end = 6, has_tag = function(_, t) return t == tag end }
             context.options = { english = true }
@@ -838,10 +854,51 @@ do
         end
     end
 
-    -- 5. 若本地存在真实 phonoshape.idx（NOVA_TEST_SHARED 或 .scratch），追加真实词典端到端验证
+    -- 4b. 全拼连续英文语境（en_streak）、防双空格（nova_en_spaced）、reset_seq 隔离与数字后单位直出（3:30pm / 2.5kg / 30cm / 600km）
+    do
+        -- 数字后跟单位（pm / kg / cm / km）直出英文单位；无前置数字不抢占普通中文
+        for _, unit in ipairs({ "pm", "kg", "cm", "km" }) do
+            local up = "0a0\t0\t" .. #unit .. "\t" .. unit .. "\t简拼词\31"
+            local c_dig = run_ps("quanpin", "explicit", "", unit, up, { nova_after_digit = "1" })
+            assert(c_dig[1].text == unit, "after_digit unit " .. unit .. " must output English, got " .. tostring(c_dig[1].text))
+            local c_plain = run_ps("quanpin", "explicit", "", unit, up, { nova_after_digit = "" })
+            assert(c_plain[1].text == "音形中文", "standalone " .. unit .. " without digit must keep Chinese, got " .. tostring(c_plain[1].text))
+        end
+
+        -- 英文短语连打：未手动敲空格自动补 1 个前导空格；手动敲过空格（nova_en_spaced=1）绝不补双空格；reset_seq 变更立刻清连打态
+        env.en_streak = 1
+        env.last_en_word = "Please"
+        env.en_time = os.time()
+        env.last_reset_seq = "seq-1"
+        env.last_surrounding = ""
+        local up_rev = "0a0\t0\t6\treview\t热词\31"
+        local c_auto = run_ps("quanpin", "explicit", "", "review", up_rev, { nova_lm_reset_seq = "seq-1", nova_en_spaced = "" })
+        assert(c_auto[1].text == " review", "en_streak without manual space must prepend 1 space, got " .. tostring(c_auto[1].text))
+        local c_spaced = run_ps("quanpin", "explicit", "", "review", up_rev, { nova_lm_reset_seq = "seq-1", nova_en_spaced = "1" })
+        assert(c_spaced[1].text == "review", "en_streak with nova_en_spaced=1 must not double-space, got " .. tostring(c_spaced[1].text))
+        local c_can = run_ps("quanpin", "explicit", "", "can", "0a0\t0\t3\tcan\t参\31", { nova_lm_reset_seq = "seq-1", nova_en_spaced = "" })
+        assert(c_can[1].text == " can", "en_streak must disambiguate collision word 'can', got " .. tostring(c_can[1].text))
+        local c_reset = run_ps("quanpin", "explicit", "", "can", "0a0\t0\t3\tcan\t参\31", { nova_lm_reset_seq = "seq-2", nova_en_spaced = "" })
+        assert(c_reset[1].text == "音形中文", "changed nova_lm_reset_seq must clear en_streak, got " .. tostring(c_reset[1].text))
+        -- 缩略词 let's 后连打 go 自动补空格；code 态单字母 u/i 保持原小写
+        env.en_streak = 1
+        env.last_en_word = "let's"
+        env.en_time = os.time()
+        env.last_reset_seq = "seq-2"
+        local c_lets_go = run_ps("quanpin", "explicit", "", "go", "0a0\t0\t2\tgo\t过\31", { nova_lm_reset_seq = "seq-2", nova_en_spaced = "" })
+        assert(c_lets_go[1].text == " go", "contraction let's + go must prepend space, got " .. tostring(c_lets_go[1].text))
+        local c_code_u = run_ps("quanpin", "explicit", "", "u", "0a0\t0\t1\tu\tu\31", { nova_lm_reset_seq = "seq-2", nova_en_spaced = "1", nova_ctx_mode = "code" })
+        assert(c_code_u[1].text == "u", "code mode single-letter u must stay lowercase u, got " .. tostring(c_code_u[1].text))
+        local c_code_i = run_ps("quanpin", "explicit", "", "i", "0a0\t0\t1\ti\ti\31", { nova_lm_reset_seq = "seq-2", nova_en_spaced = "1", nova_ctx_mode = "code" })
+        assert(c_code_i[1].text == "i", "code mode single-letter i must NOT capitalize to I, got " .. tostring(c_code_i[1].text))
+        env.en_streak, env.last_en_word = 0, ""
+    end
+
+    -- 5. 若本地存在真实 phonoshape.idx（NOVA_TEST_SHARED / build-release / .scratch），追加真实词典端到端验证
     local real_shared
     for _, cand_dir in ipairs({
         os.getenv("NOVA_TEST_SHARED") or "",
+        "build-release/Build/Products/Release/Squirrel.app/Contents/SharedSupport",
         "/Users/chenyibin/Documents/prj/nova-ime/nova-macos/.scratch/phonoshape-v16/Build/Products/Release/Squirrel.app/Contents/SharedSupport",
     }) do
         if cand_dir ~= "" then
@@ -854,17 +911,131 @@ do
         rime_api.get_shared_data_dir = function() return real_shared end
         rime_api.get_user_data_dir = function() return "/nonexistent-nova-test-user" end
         local real_decode = require("nova_ps_decode")
-        -- 用真实词典检验：双拼 woPDysgithub / wo`pdysgithub / wopd/ysgithub、全拼 ni`rehaopython、以及 pin/focus 联动
+        -- 用真实词典检验：双拼 woPDysgithub / wo`pdysgithub / wopd/ysgithub、全拼 ni`rehaopython、嵌入驼峰/全大写混输、以及 pin/focus 联动
         local c1, t1 = run_ps("flypy", "explicit", "", "woPDysgithub", nil, { nova_plugins_gen = "real-1" })
-        assert(c1[1].text == "我用github" and t1:find("0ea0\t6\t12\tgithub\tgithub\31", 1, true), "real flypy woPDysgithub: " .. c1[1].text)
+        assert(c1[1].text == "我用GitHub" and t1:find("0ea0\t6\t12\tgithub\tGitHub\31", 1, true), "real flypy woPDysgithub: " .. c1[1].text)
         local c2 = run_ps("flypy", "explicit", "", "wopd/ysgithub", nil, { nova_plugins_gen = "real-1" })
-        assert(c2[1].text == "我用github", "real flypy wopd/ysgithub: " .. c2[1].text)
+        assert(c2[1].text == "我用GitHub", "real flypy wopd/ysgithub: " .. c2[1].text)
         local c3, t3 = run_ps("quanpin", "explicit", "", "ni`rehaopython", nil, { nova_plugins_gen = "real-1" })
         assert(c3[1].text == "你好python" and t3:find("0ea0\t8\t14\tpython\tpython\31", 1, true), "real qp ni`rehaopython: " .. c3[1].text)
         local c4, t4 = run_ps("flypy", "explicit", "", "woysgithub", nil, { nova_ps_pins = "0:2:握", nova_ps_focus = "2", nova_plugins_gen = "real-1" })
-        assert(c4[1].text == "握用github", "real flypy pin+focus: " .. c4[1].text)
+        assert(c4[1].text == "握用GitHub", "real flypy pin+focus: " .. c4[1].text)
         local b4 = parse_lines(t4)
         assert(b4[1].flags == "1a0" and b4[2].flags == "0fa0" and b4[3].flags == "0ea0", "real pin+focus tree: " .. t4)
+        -- 嵌入大写/驼峰/全大写粘连混输 + 纯小写联合切分格（zaiios / kanimax / jira+github+pr）+ 纯驼峰标识符 + 缩略词 + Phase 5 词库专有大小写与英文纠错
+        for _, tc in ipairs({
+            { "fageiwoPPT", "PPT" },
+            { "diankaiZoomhuiyi", "Zoom" },
+            { "wogangyongPythonxieleyigejiaoben", "Python" },
+            { "zidongbachaodadeCSVzhuanchengExcel", "CSV" },
+            { "qingbangwozaiGitHubshangreviewyixiazhegePR", "GitHub" },
+            { "zhegebugzaiWindows", "Windows" },
+            { "hemacOSshangdoufuxianle", "macOS" },
+            { "zhegeappzaiiosshangshantui", "iOS" },
+            { "zhegeappzaiiosshangshantui", "App" },
+            { "niyongVSCodechuangjianyigexindeDockerwenjian", "VSCode" },
+            { "zhoumoyuegebrunchranhouqukanimaxdianyingzenmeyang", "imax" },
+            { "bangwokanxiajirahegithubshangdepr", "GitHub" },
+            { "bangwokanxiajirahegithubshangdepr", "pr" },
+            { "activeUsers", "activeUsers" },
+            { "let's", "let's" },
+            { "pyhton", "python" },
+            { "asdfghjkl", "asdfghjkl" },
+        }) do
+            local cm = run_ps("quanpin", "explicit", "", tc[1], nil, { nova_plugins_gen = "real-1" })
+            assert(cm[1].text:find(tc[2], 1, true), "real mixed-case " .. tc[1] .. " must contain " .. tc[2] .. ", got " .. cm[1].text)
+        end
+        -- Phase 5: 大写起头粘连中文（recognizer uppercase 段）与英文连打大写词自动补空格
+        do
+            local function run_ps_upper(raw, extra_props)
+                context.options = { english = true }
+                context.input = raw
+                seg = { _start = 0, _end = #raw, has_tag = function(_, tag) return tag == "uppercase" end }
+                context.properties = {
+                    nova_layout_type = "phonoshape", nova_ps_sp = "quanpin", nova_ps_aux = "aux-zrm",
+                    nova_ps_aux_mode = "explicit", nova_plugins_gen = "real-1",
+                }
+                for k, v in pairs(extra_props or {}) do context.properties[k] = v end
+                local out = {}
+                yield = function(c) out[#out + 1] = c end
+                english.func(stream({ Candidate("uppercase", 0, #raw, raw) }), env)
+                n = n + 1
+                return out
+            end
+            local cu1 = run_ps_upper("Windows11shangcainengfuxian")
+            assert(cu1[1].text:find("^Windows11上才能") ~= nil, "upper-start Windows11 mixed: " .. tostring(cu1[1].text))
+            local cu2 = run_ps_upper("Costcotunhuoba")
+            assert(cu2[1].text:find("^Costco") ~= nil and cu2[1].text:find("[\228-\233]") ~= nil, "upper-start Costco mixed: " .. tostring(cu2[1].text))
+            env.en_streak, env.last_en_word, env.en_time = 1, "The", os.time()
+            env.last_reset_seq, env.last_surrounding = "p5-u", ""
+            local cu3 = run_ps_upper("GUI", { nova_lm_reset_seq = "p5-u", nova_en_spaced = "" })
+            assert(cu3[1].text == " GUI", "The + GUI must prepend space, got " .. tostring(cu3[1].text))
+            env.en_streak, env.last_en_word = 0, ""
+        end
+        -- Phase 5: 词库专有名词规范化（code 态与 nova_ps_en_case=0 自动关闭）
+        local c_iph = run_ps("quanpin", "explicit", "", "iphone", "0ta0\t0\t6\tiphone\tiphone\31", { nova_plugins_gen = "real-1" })
+        assert(c_iph[1].text == "iPhone", "iphone must normalize to iPhone, got " .. tostring(c_iph[1].text))
+        local c_iph_off = run_ps("quanpin", "explicit", "", "iphone", "0ta0\t0\t6\tiphone\tiphone\31", { nova_plugins_gen = "real-1", nova_ps_en_case = "0" })
+        assert(c_iph_off[1].text == "iphone", "nova_ps_en_case=0 must keep lowercase iphone")
+        local c_gh_code = run_ps("quanpin", "explicit", "", "github", "0ta0\t0\t6\tgithub\tgithub\31", { nova_plugins_gen = "real-1", nova_ctx_mode = "code" })
+        assert(c_gh_code[1].text == "github", "code mode must keep lowercase github")
+        -- 撞词左文消歧（含 nova_lm_surrounding 回退）：我很爱/用ai、本地run/想润、命令行+gui、资深+fan、这条+pin
+        env.en_streak, env.last_en_word = 0, ""
+        env.ctx_zh_tail = "我很"
+        local c_ai_zh = run_ps("quanpin", "explicit", "", "ai", "0a0\t0\t2\tai\t爱\31", { nova_plugins_gen = "real-1" })
+        assert(c_ai_zh[1].text == "音形中文", "我很+ai must keep Chinese, got " .. tostring(c_ai_zh[1].text))
+        env.ctx_zh_tail = ""
+        env.last_surrounding = ""
+        local c_ai_en = run_ps("quanpin", "explicit", "", "ai", "0a0\t0\t2\tai\t爱\31", { nova_plugins_gen = "real-1", nova_lm_surrounding = "我很爱用" })
+        assert(c_ai_en[1].text == "AI", "surrounding 用+ai must output AI, got " .. tostring(c_ai_en[1].text))
+        -- 双拼 explicit 同样支持左文撞词（我爱用+ai -> AI、本地+run -> run）、连打 woaiysai -> 我爱用AI、woaiysAI -> 我爱用AI，以及单个技术名词不误触发 en_streak
+        local c_sp_ai = run_ps("flypy", "explicit", "", "ai", "0a0\t0\t2\tai\t爱\31", { nova_plugins_gen = "real-1", nova_lm_surrounding = "我爱用" })
+        assert(c_sp_ai[1].text == "AI", "flypy surrounding 我爱用+ai must output AI, got " .. tostring(c_sp_ai[1].text))
+        local c_sp_ai_zh = run_ps("flypy", "explicit", "", "ai", "0a0\t0\t2\tai\t爱\31", { nova_plugins_gen = "real-1", nova_lm_surrounding = "我很" })
+        assert(c_sp_ai_zh[1].text == "音形中文", "flypy 我很+ai must keep Chinese, got " .. tostring(c_sp_ai_zh[1].text))
+        do
+            context.options = { english = true }
+            context.input = "woaiysai"
+            seg = { _start = 0, _end = 8, has_tag = function(_, tag) return tag == "nova_ps" end }
+            context.properties = {
+                nova_layout_type = "phonoshape", nova_ps_sp = "flypy", nova_ps_aux = "aux-zrm",
+                nova_ps_aux_mode = "explicit", nova_plugins_gen = "real-1",
+                nova_tree = "0a0\t0\t4\two ai\t我爱\31\n0a0\t4\t8\tys ai\t用爱\31", nova_ps_pick = "1",
+            }
+            local out = {}
+            yield = function(c) out[#out + 1] = c.text end
+            english.func(stream({ Candidate("nova_ps", 0, 8, "我爱用爱") }), env)
+            assert(out[1] == "我爱用AI" and out[2] == "我爱用爱",
+                "flypy continuous woaiysai must yield 我爱用AI (#1) and 我爱用爱 (#2), got " .. tostring(out[1]) .. "/" .. tostring(out[2]))
+            n = n + 1
+        end
+        local c_sp_AI = run_ps("flypy", "explicit", "", "woaiysAI", nil, { nova_plugins_gen = "real-1" })
+        assert(c_sp_AI[1].text == "我爱用AI", "flypy woaiysAI must output 我爱用AI, got " .. tostring(c_sp_AI[1].text))
+        local c_low_AI = run_ps("flypy", "lower", "", "woaiysAI", nil, { nova_plugins_gen = "real-1" })
+        assert(c_low_AI[1].text == "我爱用AI", "flypy lower L1 woaiysAI -> 我爱用AI, got " .. tostring(c_low_AI[1].text))
+        local c_low_gh = run_ps("flypy", "lower", "", "wopdysGitHub", nil, { nova_plugins_gen = "real-1" })
+        assert(c_low_gh[1].text == "我用GitHub", "flypy lower L1 wopdysGitHub -> 我用GitHub, got " .. tostring(c_low_gh[1].text))
+        -- 单次技术名词（如 bug）后绝不误开 en_streak 抢后面中文（如 you/nan/he）
+        env.en_streak, env.last_en_word, env.en_time = 1, "bug", os.time()
+        env.last_reset_seq, env.last_surrounding = "no-flicker", ""
+        local c_no_flk = run_ps("quanpin", "explicit", "", "you", "0a0\t0\t3\tyou\t有\31", { nova_plugins_gen = "real-1", nova_lm_reset_seq = "no-flicker" })
+        assert(c_no_flk[1].text == "音形中文", "single tech noun 'bug' must NOT hijack next Chinese 'you', got " .. tostring(c_no_flk[1].text))
+        env.en_streak, env.last_en_word = 0, ""
+        local c_gui_en = run_ps("quanpin", "explicit", "", "gui", "0a0\t0\t3\tgui\t规\31", { nova_plugins_gen = "real-1", nova_lm_surrounding = "程序目前只有命令行版本，下一步我们打算给它做一个" })
+        assert(c_gui_en[1].text == "GUI", "surrounding 命令行+gui must output GUI, got " .. tostring(c_gui_en[1].text))
+        local c_fan_en = run_ps("quanpin", "explicit", "", "fan", "0a0\t0\t3\tfan\t饭\31", { nova_plugins_gen = "real-1", nova_lm_surrounding = "他追这个乐队十年了，绝对是资深" })
+        assert(c_fan_en[1].text == "fan", "surrounding 资深+fan must output fan, got " .. tostring(c_fan_en[1].text))
+        local c_pin_en = run_ps("quanpin", "explicit", "", "pin", "0a0\t0\t3\tpin\t拼\31", { nova_plugins_gen = "real-1", nova_lm_surrounding = "群公告又被刷下去了，麻烦把这条" })
+        assert(c_pin_en[1].text == "pin", "surrounding 这条+pin must output pin, got " .. tostring(c_pin_en[1].text))
+        env.last_surrounding = ""
+        env.ctx_zh_tail = "代码在本地"
+        local c_run_en = run_ps("quanpin", "explicit", "", "run", "0a0\t0\t3\trun\t润\31", { nova_plugins_gen = "real-1", nova_lm_surrounding = "" })
+        assert(c_run_en[1].text == "run", "本地+run must output English run, got " .. tostring(c_run_en[1].text))
+        env.ctx_zh_tail = "我真的想"
+        local c_run_zh = run_ps("quanpin", "explicit", "", "run", "0a0\t0\t3\trun\t润\31", { nova_plugins_gen = "real-1", nova_lm_surrounding = "" })
+        assert(c_run_zh[1].text == "音形中文", "想+run must keep Chinese, got " .. tostring(c_run_zh[1].text))
+        env.ctx_zh_tail = ""
+        env.last_surrounding = ""
         local _ = real_decode
     end
 

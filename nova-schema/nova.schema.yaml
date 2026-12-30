@@ -137,7 +137,7 @@ recognizer:
   patterns:
     punct: '^/([0-9]0?|[A-Za-z]+)$'
     uppercase: "^[A-Z][-_+.'0-9A-Za-z]*$"
-    email: "^[A-Za-z][-_.0-9A-Za-z]*@.*$"
+    email: "^[A-Za-z][-_.+0-9A-Za-z]*@.*$"
     url: "^(www[.]|https?:|ftp[.:]|mailto:|file:).*$"
 
 

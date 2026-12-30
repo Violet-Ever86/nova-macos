@@ -48,8 +48,19 @@ local SHORT = {
 local base_words, base_prefixes
 local words     -- 小写词 -> true；一个词库都读不到时是 false
 local prefixes  -- 三个字母以上的词的前缀（两个字母起）
+local lower_seen = {}       -- en.dict.yaml 里存在全小写普通词条的词（避免把 apple/may/python 等普通词误大写）
+local base_proper = {}      -- en.dict.yaml 中的混合大小写 / 全大写缩写
+local ext_proper = {}       -- en_ext.dict.yaml 中的科技品牌 / 缩写规范大小写
+local base_custom_proper = {} -- en_custom.dict.yaml 中的用户自定义专有名词大小写
+local custom_proper = {}    -- en_custom.dict.yaml + lang: en 插件 words.tsv 合并后的最高优规范大小写
 local max_len = 0
 local en_plugin_stamp = nil
+
+-- 常见中英混输品牌（虽在英文词典含普通小写词条，在中文句混输语境中默认按品牌规范大小写；en_prose/code 态不改）。
+local BRAND_TITLE_ALLOW = {
+    app = "App", android = "Android", obsidian = "Obsidian", notion = "Notion",
+    lightning = "Lightning", teams = "Teams", apple = "Apple",
+}
 
 local function add_word(w, dst_words, dst_prefixes)
     if #w >= 3 or SHORT[w] then
@@ -59,6 +70,49 @@ local function add_word(w, dst_words, dst_prefixes)
             for i = 2, #w - 1 do dst_prefixes[w:sub(1, i)] = true end
         end
     end
+end
+
+local function record_proper(disp, low, source_kind, dst_custom)
+    if not disp or disp == "" or disp:find("%s") then return end
+    if disp:lower() ~= low then return end
+    if disp == low then
+        if source_kind == "base" then lower_seen[low] = true end
+        return
+    end
+    if source_kind == "custom" then
+        (dst_custom or base_custom_proper)[low] = disp
+        return
+    end
+    local is_all_caps = disp:match("^[A-Z]+$") ~= nil
+    local is_title = disp:match("^[A-Z][a-z]+$") ~= nil
+    local is_mixed = (not is_all_caps) and (not is_title) and disp:find("%u") ~= nil
+    if source_kind == "ext" then
+        if is_mixed or (is_all_caps and #low >= 3) or (is_title and #low >= 4 and not lower_seen[low]) then
+            ext_proper[low] = ext_proper[low] or disp
+        end
+    elseif source_kind == "base" then
+        if is_mixed or (is_all_caps and #low >= 3) then
+            base_proper[low] = base_proper[low] or disp
+        end
+    end
+end
+
+-- 词库驱动的英文专有名词/缩写规范化（仅智能音形生效，code 态、raw_mode、CLI 关键字与用户主动敲大写时不介入）。
+local CODE_KEYWORDS
+local function canon_en_word(ctx, w, ctx_mode, in_mixed)
+    if not w or w == "" or w ~= w:lower() then return w end
+    if ctx and ctx.get_property and ctx:get_property("nova_ps_en_case") == "0" then return w end
+    if ctx_mode == "code" or (CODE_KEYWORDS and CODE_KEYWORDS[w]) then return w end
+    if custom_proper[w] then return custom_proper[w] end
+    local c = ext_proper[w] or (not lower_seen[w] and base_proper[w] or nil)
+    if c then
+        if ctx_mode == "en_prose" and c:match("^[A-Z][a-z]+$") then return w end
+        return c
+    end
+    if (in_mixed or ctx_mode == "zh") and BRAND_TITLE_ALLOW[w] then
+        return BRAND_TITLE_ALLOW[w]
+    end
+    return w
 end
 
 local function is_en_dict_plugin(dir)
@@ -80,9 +134,10 @@ local function sync_plugin_en_dicts(ctx)
     local stamp = gen .. "\n" .. dirs
     if stamp == en_plugin_stamp then return end
     en_plugin_stamp = stamp
-    words, prefixes = {}, {}
+    words, prefixes, custom_proper = {}, {}, {}
     for k, v in pairs(base_words) do words[k] = v end
     for k, v in pairs(base_prefixes) do prefixes[k] = v end
+    for k, v in pairs(base_custom_proper) do custom_proper[k] = v end
     if dirs == "" then return end
     for dir in dirs:gmatch("[^\r\n]+") do
         if dir ~= "" then
@@ -94,7 +149,9 @@ local function sync_plugin_en_dicts(ctx)
                         if raw ~= "" and raw:sub(1, 1) ~= "#" then
                             local w = raw:match("^([^\t]+)")
                             if w and w:match("^[A-Za-z][A-Za-z0-9'.-]*$") then
-                                add_word(w:lower(), words, prefixes)
+                                local low = w:lower()
+                                add_word(low, words, prefixes)
+                                record_proper(w, low, "custom", custom_proper)
                             end
                         end
                     end
@@ -114,15 +171,16 @@ local function find_file(name)
 end
 
 -- 标准的 Rime 词库：`---` 到 `...` 是文件头，后面每行 `词\t码`，码就是小写的词。
-local function load_dict(path)
+local function load_dict(path, source_kind)
     local body = false
     for line in io.lines(path) do
         if not body then
             body = line:match("^%.%.%.%s*$") ~= nil
         elseif line ~= "" and line:sub(1, 1) ~= "#" then
-            local code = line:match("^[^\t]*\t([^\t]+)") or line
-            code = code:match("^%s*(%a+)%s*$")
-            if code then
+            local col1, col2 = line:match("^([^\t]+)\t([^\t]+)")
+            local disp = (col1 or line):match("^%s*(.-)%s*$")
+            local code = (col2 or col1 or line):match("^%s*(.-)%s*$")
+            if code and code:match("^%a+$") then
                 local w = code:lower()
                 if #w >= 3 or SHORT[w] then
                     words[w] = true
@@ -131,6 +189,12 @@ local function load_dict(path)
                         for i = 2, #w - 1 do prefixes[w:sub(1, i)] = true end
                     end
                 end
+                record_proper(disp, w, source_kind)
+            elseif disp and disp:match("^[A-Za-z][A-Za-z0-9-]*$") and disp:find("-", 1, true) and disp:find("%u") then
+                -- 带连字符专有词（如 USB-C）：记入规范大小写表供连字符组合还原。
+                local low = disp:lower()
+                if source_kind == "custom" then base_custom_proper[low] = disp
+                else ext_proper[low] = ext_proper[low] or disp end
             end
         end
     end
@@ -139,11 +203,13 @@ end
 local function load_words()
     if words ~= nil then return end
     words, prefixes = {}, {}
+    lower_seen, base_proper, ext_proper, base_custom_proper, custom_proper = {}, {}, {}, {}, {}
     local loaded = false
-    for _, name in ipairs(DICTS) do
+    local kinds = { "base", "ext", "custom" }
+    for idx, name in ipairs(DICTS) do
         local path = find_file(name)
         if path then
-            load_dict(path)
+            load_dict(path, kinds[idx] or "ext")
             loaded = true
         end
     end
@@ -154,6 +220,7 @@ local function load_words()
         base_words, base_prefixes = {}, {}
         for k, v in pairs(words) do base_words[k] = v end
         for k, v in pairs(prefixes) do base_prefixes[k] = v end
+        for k, v in pairs(base_custom_proper) do custom_proper[k] = v end
     end
 end
 
@@ -1114,7 +1181,7 @@ local function ps_pins_fit(pins, parts)
     return true
 end
 
-local function ps_decode_cn(ps_decode, layout, raw, c0, c1, ps_pins, ps_locks)
+local function ps_decode_cn(ctx, ps_decode, layout, raw, c0, c1, ps_pins, ps_locks)
     local cn_raw = raw:sub(c0 + 1, c1)
     local cn_pins = {}
     for _, pin in ipairs(ps_pins or {}) do
@@ -1131,6 +1198,24 @@ local function ps_decode_cn(ps_decode, layout, raw, c0, c1, ps_pins, ps_locks)
     local paths, cov = ps_decode.decode(layout, cn_raw, cn_pins, function() return 0 end, {}, cn_locks)
     if cov ~= #cn_raw or not paths or not paths[1] or paths[1].tail ~= "" then
         return nil
+    end
+    -- 对混输切出的多字中文段走隔离式批量 GPT-2 重排（不碰主 beam/缓存），消除「和并到」「买被」「会来」等纯词频失误。
+    if ctx and ctx.get_property and ctx.set_property and #paths >= 2
+        and #(paths[1].blocks or {}) >= 2 and ctx:get_property("nova_lm_ready") == "1" then
+        local base_sc = paths[1].score or 0
+        local lines = {}
+        local limit = math.min(8, #paths)
+        for i = 1, limit do
+            local p = paths[i]
+            local z = (ps_decode.readings and ps_decode.readings(p)) or ""
+            lines[#lines + 1] = table.concat({ p.text, tostring((p.score or 0) - base_sc), z }, "\t")
+        end
+        ctx:set_property("nova_ps_rerank_best", "")
+        ctx:set_property("nova_ps_rerank_cands", table.concat(lines, "\n"))
+        local best = tonumber(ctx:get_property("nova_ps_rerank_best")) or 1
+        if best > 1 and best <= limit then
+            paths[1], paths[best] = paths[best], paths[1]
+        end
     end
     return { raw = cn_raw, paths = paths, path = paths[1] }
 end
@@ -1237,10 +1322,254 @@ local function qp_typing_chinese(layout, w)
     return units ~= nil and typing_chinese(units, 1, #units)
 end
 
--- 智能音形显式模式（含全拼与双拼 explicit）：支持中文前缀/中段携带显式辅助码（大写 A-Z、`、;、[、/、'），
--- 在词界或末尾切出纯小写英文段，并校验中文段可由 nova_ps_decode 完整解码。
-local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_locks)
-    if not layout or layout.mode ~= "explicit" or #raw < 3 then return nil end
+-- 智能音形粘连混输与连续英文语境常用词表。
+local EN_ACRONYMS_2 = {}
+for w in ("PR AI UI OK OS IP ID IO QA PM HR VP DB JS TS CI CD ML DL CV VR AR CT B1"):gmatch("%S+") do
+    EN_ACRONYMS_2[w] = true
+end
+
+local EN_STANDALONE_SHORT = {}
+for w in ("in on or is it if of at as up by my we be am us ok go " ..
+          "ddl fyi wfh tbd btw asap"):gmatch("%S+") do
+    EN_STANDALONE_SHORT[w] = true
+end
+
+local EN_STREAK_EXTRA = {}
+for w in ("a i an am in on or of is it if at as up by my we be us ok to do go no so " ..
+          "he me ai can fan sun ran man die pie you big run pin main gate fire hill now way for not this"):gmatch("%S+") do
+    EN_STREAK_EXTRA[w] = true
+end
+
+local EN_LOWER_PROSE_LEADERS = {}
+for w in ("the a an i he she we you they it this that these those there here " ..
+          "what when where why how who please let let's don't can't won't it's i'm you're we're they're " ..
+          "is are was were be been have has had do does did can could will would should may might must " ..
+          "to of in on for with from by at as or and but if not no so my your our his her their"):gmatch("%S+") do
+    EN_LOWER_PROSE_LEADERS[w] = true
+end
+
+local EN_PHRASE_LEADERS = {}
+for w in ("I He She We You They It Please This That There Here What When Where Why How " ..
+          "Do Does Did Can Could Will Would Should Have Has May Might Let Let's Don't"):gmatch("%S+") do
+    EN_PHRASE_LEADERS[w] = true
+end
+
+local EN_CAMEL_HUMPS = {}
+for w in ("mac os pad pro bay mix git hub chat gpt type script flat white we app ios ui ux api sdk sql db"):gmatch("%S+") do
+    EN_CAMEL_HUMPS[w] = true
+end
+
+local EN_SHORT_UNIT = {
+    am = true, pm = true, kg = true, cm = true, km = true, mm = true, mg = true, ml = true,
+    px = true, gb = true, mb = true, kb = true, tb = true, ms = true, hz = true, db = true,
+    pr = true, ui = true, ux = true,
+}
+
+local EN_BRAND_PREFIX = {}
+for w in ("ipad iphone ios imac icloud itunes ipod ebay"):gmatch("%S+") do
+    EN_BRAND_PREFIX[w] = true
+end
+
+-- 高频小写科技/产品/品牌词（补齐词典缺失或避免被贪心全拼吃掉首字母，如 zai+ios / kan+imax / jira / github / pr）。
+local EN_TECH_TERMS = {}
+for w in ("ios imax ipad iphone imac macos jira figma obsidian discord valorant netflix starbucks brunch " ..
+          "github gitlab docker kubernetes python rust golang react vue vite nextjs nodejs npm pnpm yarn git " ..
+          "bash zsh curl ssh http https json yaml toml html css sql redis nginx linux ubuntu android wechat " ..
+          "slack notion linear vercel openai claude gemini deepseek llama cursor xcode vscode log bug app " ..
+          "api sdk cli ide llm rag mcp gpu cpu ram ssd cdn dns vpn tls ssl jwt oauth crud rest grpc ppt pdf csv excel word"):gmatch("%S+") do
+    EN_TECH_TERMS[w] = true
+end
+
+local EN_LOWER_ACRONYM_2 = {}
+for w in ("pr ui ux os db io ip id qa ci cd js ts py ml dl cv vr ar pm am bi"):gmatch("%S+") do
+    EN_LOWER_ACRONYM_2[w] = true
+end
+
+local EN_CONTRACTIONS = {}
+for w in ("let's don't can't won't it's i'm you're we're they're that's what's who's where's " ..
+          "didn't doesn't isn't aren't wasn't weren't couldn't wouldn't shouldn't haven't hasn't hadn't there's here's"):gmatch("%S+") do
+    EN_CONTRACTIONS[w] = true
+end
+
+CODE_KEYWORDS = {}
+for w in ("const let var function class import export return async await def select from where insert update delete create limit " ..
+          "git npm pnpm yarn docker kubectl curl ssh sudo pip cargo mkdir chmod grep printf struct enum impl pub fn"):gmatch("%S+") do
+    CODE_KEYWORDS[w] = true
+end
+
+-- 中文句内高频中英撞词左文语境特征（仅在明确左文搭配下提权英文，空上下文或中文搭配保持中文）。
+local function collision_prefer_en(word, zh_tail)
+    if not zh_tail or zh_tail == "" then return false end
+    if word == "ai" then
+        if zh_tail:match("[很太真最不喜热恋亲疼可我你他她]$") then return false end
+        return zh_tail:match("[用学靠让问接调写做跑装玩训测帮]$") ~= nil
+            or zh_tail:find("模型", 1, true) ~= nil or zh_tail:find("工具", 1, true) ~= nil
+    elseif word == "run" then
+        if zh_tail:match("[想要快]$") or zh_tail:find("准备", 1, true) or zh_tail:find("打算", 1, true) then return false end
+        return zh_tail:find("本地", 1, true) ~= nil or zh_tail:find("代码", 1, true) ~= nil
+            or zh_tail:find("脚本", 1, true) ~= nil or zh_tail:find("程序", 1, true) ~= nil
+            or zh_tail:find("命令", 1, true) ~= nil or zh_tail:find("项目", 1, true) ~= nil
+            or zh_tail:find("容器", 1, true) ~= nil or zh_tail:find("后台", 1, true) ~= nil
+    elseif word == "pin" then
+        if zh_tail:find("一起", 1, true) or zh_tail:find("大家", 1, true) or zh_tail:match("[去想来好]$") then return false end
+        return zh_tail:find("公告", 1, true) ~= nil or zh_tail:find("消息", 1, true) ~= nil
+            or zh_tail:find("置顶", 1, true) ~= nil or zh_tail:find("群里", 1, true) ~= nil
+            or zh_tail:find("频道", 1, true) ~= nil or zh_tail:find("这条", 1, true) ~= nil
+    elseif word == "ban" then
+        return zh_tail:find("官方", 1, true) ~= nil or zh_tail:find("系统", 1, true) ~= nil
+            or zh_tail:find("平台", 1, true) ~= nil or zh_tail:find("账号", 1, true) ~= nil
+            or zh_tail:find("永久", 1, true) ~= nil or zh_tail:find("直接被", 1, true) ~= nil
+    elseif word == "die" then
+        if zh_tail:find("股票", 1, true) or zh_tail:find("股价", 1, true) or zh_tail:find("大盘", 1, true)
+            or zh_tail:find("基金", 1, true) or zh_tail:match("[暴大小下]$") then return false end
+        return zh_tail:find("进程", 1, true) ~= nil or zh_tail:find("服务", 1, true) ~= nil
+            or zh_tail:find("节点", 1, true) ~= nil or zh_tail:find("容器", 1, true) ~= nil
+            or zh_tail:find("线程", 1, true) ~= nil or zh_tail:find("后台", 1, true) ~= nil
+    elseif word == "gui" then
+        return zh_tail:find("命令行", 1, true) ~= nil or zh_tail:find("界面", 1, true) ~= nil
+            or zh_tail:find("前端", 1, true) ~= nil or zh_tail:find("桌面", 1, true) ~= nil
+            or zh_tail:find("做一个", 1, true) ~= nil or zh_tail:find("写一个", 1, true) ~= nil
+            or zh_tail:find("画一个", 1, true) ~= nil or zh_tail:find("工具", 1, true) ~= nil
+    elseif word == "bi" then
+        return zh_tail:find("报表", 1, true) ~= nil or zh_tail:find("看板", 1, true) ~= nil
+            or zh_tail:find("数据", 1, true) ~= nil or zh_tail:find("分析", 1, true) ~= nil
+    elseif word == "can" then
+        return zh_tail:find("总线", 1, true) ~= nil or zh_tail:find("协议", 1, true) ~= nil
+            or zh_tail:find("报文", 1, true) ~= nil or zh_tail:find("车载", 1, true) ~= nil
+    elseif word == "fan" then
+        return zh_tail:find("资深", 1, true) ~= nil or zh_tail:find("铁杆", 1, true) ~= nil
+            or zh_tail:find("忠实", 1, true) ~= nil or zh_tail:find("头号", 1, true) ~= nil
+            or zh_tail:find("乐队", 1, true) ~= nil or zh_tail:find("球队", 1, true) ~= nil
+    elseif word == "no" then
+        return zh_tail:match("别说$") ~= nil or zh_tail:match("不要说$") ~= nil
+    end
+    return false
+end
+
+local COLLISION_CAPS = { ai = "AI", bi = "BI", can = "CAN" }
+local function collision_canon(ctx, w, ctx_mode)
+    if ctx and ctx.get_property and ctx:get_property("nova_ps_en_case") == "0" then return w end
+    if ctx_mode == "code" then return w end
+    if COLLISION_CAPS[w] then return COLLISION_CAPS[w] end
+    return canon_en_word(ctx, w, ctx_mode, false)
+end
+
+-- 整句末尾连打 ai（如双拼 woaiysai / 全拼 woaiyongai）：仅在左侧已解中文命中明确科技左文（用/学/模型等）时
+-- 将末位 ai 升格为英文 AI，同时保留原中文整句作为备选 #2；「我很爱」等情感语境保持原中文不动。
+local function trailing_ai_mixed(ctx, word, cand_text, ctx_mode)
+    if not word or #word < 4 or word:sub(-2) ~= "ai" or not cand_text or cand_text == "" then return nil end
+    local ulen = utf8.len(cand_text) or 0
+    if ulen < 2 then return nil end
+    local last_off = utf8.offset(cand_text, ulen)
+    if not last_off or last_off <= 1 then return nil end
+    local last_ch = cand_text:sub(last_off)
+    if not last_ch:find("[\228-\233]") then return nil end
+    local prefix_zh = cand_text:sub(1, last_off - 1)
+    if not collision_prefer_en("ai", prefix_zh) then return nil end
+    return {
+        { c0 = 0, c1 = #word - 2 },
+        { en = collision_canon(ctx, "ai", ctx_mode), c0 = #word - 2, c1 = #word },
+    }
+end
+
+local function is_kbd_mash(w)
+    if not w or #w < 6 or not w:match("^[a-z]+$") then return false end
+    return ("qwertyuiop"):find(w, 1, true) ~= nil
+        or ("asdfghjkl"):find(w, 1, true) ~= nil
+        or ("zxcvbnm"):find(w, 1, true) ~= nil
+end
+
+-- 1 步相邻换序英文拼写纠错（如 pyhton -> python）：仅作用于无法切成合法拼音的 >=5 字母英文误拼，绝不误伤中文纠错。
+local function en_transposition_fix(layout, w)
+    if not w or #w < 5 or #w > 20 or not w:match("^[a-z]+$") then return nil end
+    if words[w] or EN_TECH_TERMS[w] then return nil end
+    if layout and layout.is_quanpin and qp_is_clean_word(layout, w) then return nil end
+    for i = 1, #w - 1 do
+        local a, b = w:sub(i, i), w:sub(i + 1, i + 1)
+        if a ~= b then
+            local cand = w:sub(1, i - 1) .. b .. a .. w:sub(i + 2)
+            if (words[cand] or EN_TECH_TERMS[cand])
+                and not (layout and layout.is_quanpin and qp_is_clean_word(layout, cand)) then
+                return cand
+            end
+        end
+    end
+    return nil
+end
+
+local EN_STREAK_COMMON_PINYIN_ALLOW = {}
+for w in ("a i an am in on or of is it if at as up by my we be us ok to do go no so " ..
+          "he me ai can fan sun ran man die pie you big run pin main gate fire hill now way for not this " ..
+          "she the had has have was are were will would could should may might must " ..
+          "all one two ten six men pen pan ban tan van dan jan lan nan san wan " ..
+          "get set let met net pet vet wet yet bet bit fit hit kit pit sit " ..
+          "cut but nut put out our day say pay lay may bay gay hay jay ray " ..
+          "see bee fee free tree three time line fine mine nine wine dine " ..
+          "make take cake lake wake bake fake sake gave save wave cave " ..
+          "come some home done none bone cone tone zone alone phone stone " ..
+          "good food mood wood hood cool tool pool fool look book cook took " ..
+          "work word world warm warn wall walk wait want water watch " ..
+          "pull push play plan plus please review request pull when where what who why how " ..
+          "buy guy try dry fry cry fly sky why my by " ..
+          "already always also about after again against before between because"):gmatch("%S+") do
+    EN_STREAK_COMMON_PINYIN_ALLOW[w] = true
+end
+
+-- 判断是否为合法的驼峰/首字母大写英文词（如 Zoom/Main/GitHub/Python/Excel/Windows/macOS/iPadPro/FlatWhite）。
+local function is_mixed_case_english(tok)
+    if #tok < 3 or not tok:find("%u") or not tok:find("%l") then return false end
+    local low = tok:lower()
+    if words[low] or EN_BRAND_PREFIX[low] then return true end
+    -- 按大写边界切分驼峰段（如 Git|Hub、Flat|White、i|Pad|Pro、mac|OS、Shenzhen|Bay|Mix|C）
+    local humps = {}
+    local i, n = 1, #tok
+    while i <= n do
+        local ch = tok:sub(i, i)
+        if ch:match("%u") then
+            local j = i + 1
+            if j <= n and tok:sub(j, j):match("%u") then
+                while j <= n and tok:sub(j, j):match("%u") do j = j + 1 end
+                if j <= n and tok:sub(j, j):match("%l") and j - i > 1 then j = j - 1 end
+            else
+                while j <= n and tok:sub(j, j):match("%l") do j = j + 1 end
+            end
+            humps[#humps + 1] = tok:sub(i, j - 1)
+            i = j
+        else
+            local j = i + 1
+            while j <= n and tok:sub(j, j):match("%l") do j = j + 1 end
+            humps[#humps + 1] = tok:sub(i, j - 1)
+            i = j
+        end
+    end
+    if #humps < 2 then return false end
+    -- 禁止单字母 i/e 任意拼普通大写词（防止 ka+iZoom、za+iWindows 误切），仅认真实品牌如 iPadPro/iPhone/macOS。
+    if #humps[1] == 1 then
+        local head2 = (humps[1] .. humps[2]):lower()
+        if not EN_BRAND_PREFIX[head2] then return false end
+    end
+    local known_cnt = 0
+    for idx, h in ipairs(humps) do
+        local hl = h:lower()
+        if words[hl] or EN_CAMEL_HUMPS[hl] or (h:match("^[A-Z][A-Z]+$") ~= nil) then
+            known_cnt = known_cnt + 1
+        elseif idx == 1 and #h == 1 and EN_BRAND_PREFIX[(h .. (humps[2] or "")):lower()] then
+            known_cnt = known_cnt + 1
+        else
+            return false
+        end
+    end
+    return known_cnt == #humps
+end
+
+-- 智能音形统一中英联合切分格（覆盖全拼、双拼 explicit 以及双拼 lower 的 L1 零冲突层）：
+-- - explicit / quanpin：中文段支持显式辅码，英文段支持大写/驼峰/缩写与纯小写词；
+-- - lower（L1 层）：中文段支持 0–2 位小写形码，英文段只放行零冲突的大写/驼峰/缩写与 5+ 字母品牌/科技词，绝不劫持小写形码。
+local function ps_explicit_mixed(env, ctx, ps_decode, layout, raw, tree, ps_pins, ps_locks, lower_l1)
+    if not layout or #raw < 3 then return nil end
+    local is_lower = layout.mode == "lower"
+    if is_lower and not lower_l1 then return nil end
+    if not is_lower and layout.mode ~= "explicit" then return nil end
     local fixes, cuts = typo_alts(tree or "")
     local n_raw = #raw
     local lead = layout.lead or ""
@@ -1252,7 +1581,7 @@ local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_
         if not layout.is_quanpin then
             local pair = raw:sub(pos + 1, pos + 2)
             local py = #pair == 2 and layout.sp and layout.sp[pair]
-            if py and layout.codes and layout.codes[py] then bases[1] = 2 end
+            if py and layout.codes and layout.codes[py] then bases[1] = { py_len = 2, z = layout.codes[py] } end
         else
             local T = layout.qp
             if T then
@@ -1260,17 +1589,20 @@ local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_
                     local chunk = raw:sub(pos + 1, pos + py_len)
                     if not chunk:match("^[a-z]+$") then break end
                     local canon = PS_SYLL_ALIAS[chunk] or chunk
-                    local ok_syl = T.code and T.code[canon] ~= nil
-                    if not ok_syl and layout.fuzzy and T.fuzzy_typo and T.fuzzy_typo[chunk] then
+                    local z = T.code and T.code[canon]
+                    if not z and layout.fuzzy and T.fuzzy_typo and T.fuzzy_typo[chunk] then
                         for _, item in pairs(T.fuzzy_typo[chunk]) do
-                            if ps_fuzzy_ok(item.groups, layout.fuzzy) then ok_syl = true; break end
+                            if ps_fuzzy_ok(item.groups, layout.fuzzy) and T.code[item.target] then
+                                z = T.code[item.target]; break
+                            end
                         end
                     end
-                    if ok_syl then bases[#bases + 1] = py_len end
+                    if z then bases[#bases + 1] = { py_len = py_len, z = z } end
                 end
             end
         end
-        for _, py_len in ipairs(bases) do
+        for _, base in ipairs(bases) do
+            local py_len = base.py_len
             local rest = raw:sub(pos + py_len + 1)
             local first_ch = rest:sub(1, 1)
             local tick = first_ch == "`" or (lead ~= "" and first_ch == lead)
@@ -1278,22 +1610,47 @@ local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_
             local upper = not tick and rest:match("^%u") ~= nil
             local explicit = upper or tick
             local max_n = #(rest:match(upper and "^%u%u?" or "^%l%l?") or "")
-            local lo_n = upper and max_n or (tick and 1 or 0)
-            for n = lo_n, max_n do
+            -- 大写后可能紧跟嵌入的大写/驼峰英文（如 fageiwoPPT / zaiGitHub / yongPython），
+            -- 同步发射 n=0（纯中文音节边）与 n=max_n（大写辅助码边），让后续英文边可达。
+            local n_list
+            if upper then
+                n_list = { 0, max_n }
+            else
+                n_list = {}
+                for n = (tick and 1 or 0), max_n do n_list[#n_list + 1] = n end
+            end
+            for _, n in ipairs(n_list) do
                 local at = pos + py_len + n + (tick and 1 or 0)
                 local mark = raw:sub(at + 1, at + 1)
                 local is_postfix_slash = postfix_slash and mark == "/"
                 local stop = at + ((mark == "'" or is_postfix_slash) and 1 or 0)
                 local valid = (not is_postfix_slash or n > 0) and not (tick and n == 0)
-                if not explicit and n > 0 and not is_postfix_slash then valid = false end
+                if not is_lower and not explicit and n > 0 and not is_postfix_slash then valid = false end
+                if upper and n == 0 and mark == "'" then valid = false end
                 if is_postfix_slash and ps_locks and ps_locks[at + 1] and ps_locks[at + 1] ~= pos then
                     valid = false
                 end
+                if valid and n > 0 and (upper or is_lower) and ps_decode and ps_decode.has_aux_match then
+                    -- 辅助码在该音节下若根本匹配不到合法汉字，绝不误吞后面的英文（如 woaiysAI / wopdysGitHub）。
+                    if not ps_decode.has_aux_match(layout, base.z, rest:sub(1, n):lower()) then
+                        valid = false
+                    end
+                end
                 if valid then
-                    local cost = 1.0 - 0.01 * py_len - (n > 0 and (0.1 * n + 0.05) or 0)
+                    -- lower 模式下无引导小写形码（n>0）成本必须高于拆分出的正常双拼音节（0.65*2=1.30 > 0.98），
+                    -- 防止 woaiysAI 把 aiys 吞成 1 个生僻字，同时正常支持无双拼替代的 wopdysGitHub。
+                    local aux_adj
+                    if is_lower and not explicit and n > 0 then
+                        aux_adj = 0.65 * n
+                    elseif n > 0 and not upper then
+                        aux_adj = -(0.1 * n + 0.05)
+                    else
+                        aux_adj = n > 0 and 0.05 or 0
+                    end
+                    local cost = 1.0 - 0.01 * py_len + aux_adj
                     edges[#edges + 1] = {
                         from = pos, to = stop, cost = cost,
-                        clean_lower = (not explicit and not is_postfix_slash and mark ~= "'"),
+                        clean_lower = (n == 0 and not is_postfix_slash and mark ~= "'"),
                     }
                 end
             end
@@ -1305,85 +1662,196 @@ local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_
         local edges = {}
         local after_sep = pos > 0 and raw:sub(pos, pos) == "'"
         local tail_all = raw:sub(pos + 1)
+        if not tail_all:match("^%a") then return edges end
+
+        -- 1) 嵌入的大写/驼峰英文（Zoom/Main/GitHub/Python/Excel/Windows11/macOS/VSCode/Costco）与全大写缩写（PPT/CSV/PDF/PR）。
+        local alpha_run = tail_all:match("^[A-Za-z]+") or ""
+        if alpha_run:find("%u") then
+            -- 1a) 全大写缩写（3–8 位绝不可能是 1–2 位辅助码；2 位常见缩写仅在无合法中文辅助码时胜出）
+            local caps = alpha_run:match("^[A-Z]+")
+            if caps then
+                local next_ch = alpha_run:sub(#caps + 1, #caps + 1)
+                if #caps >= 3 and #caps <= 8 and (next_ch == "" or next_ch:match("%l")) then
+                    edges[#edges + 1] = { from = pos, to = pos + #caps, en = caps, upper_en = true, cost = 0.2 - 0.01 * #caps }
+                    local digs = tail_all:sub(#caps + 1):match("^[0-9]+")
+                    if digs and #digs <= 4 then
+                        edges[#edges + 1] = { from = pos, to = pos + #caps + #digs, en = caps .. digs, upper_en = true, cost = -0.15 - 0.01 * (#caps + #digs) }
+                    end
+                elseif #caps == 2 and EN_ACRONYMS_2[caps] then
+                    edges[#edges + 1] = { from = pos, to = pos + 2, en = caps, upper_en = false, cost = 10000 - 2 }
+                end
+            end
+            -- 1b) 首字母大写 / 驼峰英文词（支持尾随版本号数字如 Windows11 / iPhone16；精确词典词优于多驼峰拼接，防止 VSCode 被 VSCodec 抢走）
+            local function starts_with_pinyin(s)
+                if not layout.is_quanpin or not layout.qp or not layout.qp.code then return true end
+                for l = 1, math.min(6, #s) do
+                    local ch = s:sub(1, l)
+                    if not ch:match("^[a-z]+$") then break end
+                    if layout.qp.code[PS_SYLL_ALIAS[ch] or ch] then return true end
+                end
+                return false
+            end
+            local max_mc = math.min(pos + #alpha_run, pos + max_len)
+            for e = max_mc, pos + 3, -1 do
+                local tok = raw:sub(pos + 1, e)
+                if tok:find("%u") and tok:find("%l") and is_mixed_case_english(tok) then
+                    local low = tok:lower()
+                    local exact_known = words[low] or EN_TECH_TERMS[low] or ext_proper[low] or base_proper[low] or custom_proper[low]
+                    local base_c = exact_known and -0.10 or 0.20
+                    local rest_after = raw:sub(e + 1)
+                    local digs = rest_after:match("^[0-9]+")
+                    if digs and #digs <= 4 then
+                        local after_digs = rest_after:sub(#digs + 1)
+                        local ok_d = after_digs == "" or not after_digs:match("^%l") or starts_with_pinyin(after_digs)
+                        if ok_d then
+                            edges[#edges + 1] = { from = pos, to = e + #digs, en = tok .. digs, upper_en = true, cost = base_c - 0.05 - 0.01 * (#tok + #digs) }
+                        end
+                    end
+                    local ok_boundary = rest_after == "" or not rest_after:match("^%l")
+                        or starts_with_pinyin(rest_after)
+                    if ok_boundary then
+                        edges[#edges + 1] = { from = pos, to = e, en = tok, upper_en = true, cost = base_c - 0.01 * #tok }
+                    end
+                end
+            end
+        end
+
         if not tail_all:match("^%l") then return edges end
-        -- 先检查纯小写前缀长度，确定最长连续纯小写英文边界。
+        -- 2) 纯小写英文边界：lower 模式 L1 层只放行 5+ 字母明确品牌/科技词且不构成合法双拼对，绝不劫持 3-4 字母小写形码。
         local lower_run = tail_all:match("^[a-z]+") or ""
         local max_e = math.min(pos + #lower_run, pos + max_len)
-        local min_len = after_sep and 4 or (layout.is_quanpin and 2 or 3)
+        local min_len = is_lower and 5 or (after_sep and 4 or (layout.is_quanpin and 2 or 3))
         -- 双拼若末尾正处于合法长英文词头（未达 PENDING_MIN 或未判错键），不拆成更短词。
         local block_short = false
-        if not layout.is_quanpin and #lower_run == #tail_all and #tail_all >= 4
+        if not layout.is_quanpin and not is_lower and #lower_run == #tail_all and #tail_all >= 4
             and prefixes[tail_all] and not words[tail_all] and not (fixes and is_pending(tail_all, pos, cuts)) then
             block_short = true
         end
         if not block_short then
             for e = max_e, pos + min_len, -1 do
                 local w = raw:sub(pos + 1, e)
-                local match_en
-                if layout.is_quanpin then
-                    match_en = words[w] and not qp_is_clean_word(layout, w)
+                local match_en, edge_cost
+                if is_lower then
+                    -- lower L1：仅放行 >=5 字母的科技/品牌/扩展专有词（如 github/python/docker/vscode/iphone/obsidian），
+                    -- 且不能是合法偶数双拼序列（避免抢占 6/8 键纯中文双拼词）。
+                    if (EN_TECH_TERMS[w] or ext_proper[w] or custom_proper[w])
+                        and (not ps_decode or not ps_decode.sp_pair_to_zrm or not ps_decode.sp_pair_to_zrm(ctx, w)) then
+                        match_en = true
+                        edge_cost = 10000 - 2 * #w
+                    end
+                elseif layout.is_quanpin then
+                    local clean_py = qp_is_clean_word(layout, w)
+                    if not clean_py then
+                        if words[w] or EN_TECH_TERMS[w] then
+                            match_en = true
+                            -- 较长英文词（如 imax > max、ios > os）享有更高边奖励，防止被贪心音节吞首字母。
+                            edge_cost = 10000 - 2 * #w - (EN_TECH_TERMS[w] and 1.5 or 0)
+                        elseif #w == 2 and (EN_LOWER_ACRONYM_2[w] or (pos == 0 and EN_SHORT_UNIT[w])) then
+                            -- 2 字母非拼音科技缩写仅在句首、句末或后接合法音节边界时放行，避免随机拆碎片。
+                            local rest_after = raw:sub(e + 1)
+                            local at_edge = (rest_after == "" or not rest_after:match("^%l") or (layout.qp and layout.qp.code and (
+                                layout.qp.code[rest_after:sub(1, 2)] or layout.qp.code[rest_after:sub(1, 3)]
+                                or layout.qp.code[rest_after:sub(1, 4)] or layout.qp.code[rest_after:sub(1, 1)])))
+                            if at_edge then
+                                match_en = true
+                                edge_cost = 10002 - #w
+                            end
+                        end
+                    end
                 else
-                    match_en = sentence_word(w)
+                    match_en = sentence_word(w) or EN_TECH_TERMS[w]
+                    edge_cost = 10000 - #w - (EN_TECH_TERMS[w] and 1.5 or 0)
                 end
                 if match_en then
-                    edges[#edges + 1] = { from = pos, to = e, en = w, cost = 10000 - #w }
+                    edges[#edges + 1] = { from = pos, to = e, en = w, cost = edge_cost, l1_brand = is_lower }
                 end
             end
         end
-        if not after_sep and #lower_run == #tail_all then
+        if not is_lower and not after_sep and #lower_run == #tail_all then
             if layout.is_quanpin then
-                local u = #lower_run >= 3 and prefixes[lower_run] and not words[lower_run]
+                local u = #lower_run >= 3 and prefixes[lower_run] and not words[lower_run] and not EN_TECH_TERMS[lower_run]
                     and not qp_is_clean_word(layout, lower_run) and not qp_typing_chinese(layout, lower_run)
                     and qp_tokenize_for_ps(layout, lower_run) or nil
                 if u and not (pos > 0 and #u == 1 and common_fix(u[1])) then
-                    edges[#edges + 1] = { from = pos, to = n_raw, en = lower_run, pending = true, cost = 10000 - #lower_run }
+                    edges[#edges + 1] = { from = pos, to = n_raw, en = lower_run, pending = true, cost = 10005 - #lower_run }
                 end
             elseif fixes and is_pending(lower_run, pos, cuts) then
-                edges[#edges + 1] = { from = pos, to = n_raw, en = lower_run, pending = true, fixes = fixes, cost = 10000 - #lower_run }
+                edges[#edges + 1] = { from = pos, to = n_raw, en = lower_run, pending = true, fixes = fixes, cost = 10005 - #lower_run }
             end
         end
         return edges
     end
 
-    local dp = { [0] = { cn_only = { cost = 0, segs = {} } } }
+    -- 有界联合切分格：每个 (pos, mode) 保留前 K=3 条异构切分假设，并允许连续英文段（mix_en -> mix_en），
+    -- 防止 #1 假设因 pin 或中文段解码失败而丢掉合法的 #2/#3 混输路径。
+    local MAX_HYPS = 3
+    local dp = { [0] = { cn_only = { { cost = 0, segs = {}, sig = "" } } } }
     local function relax(pos, key, cand_state)
         local slot = dp[pos]
         if not slot then slot = {}; dp[pos] = slot end
-        local prev = slot[key]
-        if not prev or cand_state.cost < prev.cost - 1e-9 then
-            slot[key] = cand_state
+        local list = slot[key]
+        if not list then
+            slot[key] = { cand_state }
+            return
+        end
+        for i, old in ipairs(list) do
+            if old.sig == cand_state.sig then
+                if cand_state.cost < old.cost - 1e-9 then
+                    list[i] = cand_state
+                    table.sort(list, function(a, b) return a.cost < b.cost end)
+                end
+                return
+            end
+        end
+        if #list < MAX_HYPS or cand_state.cost < list[#list].cost - 1e-9 then
+            list[#list + 1] = cand_state
+            table.sort(list, function(a, b) return a.cost < b.cost end)
+            if #list > MAX_HYPS then list[MAX_HYPS + 1] = nil end
         end
     end
-    local function extend_segs(segs, edge)
-        local out = { table.unpack(segs) }
-        out[#out + 1] = edge
-        return out
+    local function extend_state(st, edge, extra_cost)
+        local segs = { table.unpack(st.segs) }
+        segs[#segs + 1] = edge
+        local tag = edge.en and ("E" .. edge.from .. ":" .. edge.to) or "C"
+        local sig = (edge.en or st.sig == "" or st.sig:sub(-1) ~= "C") and (st.sig .. tag) or st.sig
+        return { cost = st.cost + edge.cost + (extra_cost or 0), segs = segs, sig = sig }
     end
 
     for pos = 0, n_raw - 1 do
         local cur = dp[pos]
         if cur then
             local cn_edges = cn_edges_at(pos)
-            local en_edges = (cur.cn_only or cur.mix_cn) and en_edges_at(pos) or {}
+            local en_edges = (cur.cn_only or cur.mix_cn or cur.mix_en) and en_edges_at(pos) or {}
             if cur.cn_only then
-                for _, ce in ipairs(cn_edges) do
-                    relax(ce.to, "cn_only", { cost = cur.cn_only.cost + ce.cost, segs = extend_segs(cur.cn_only.segs, ce) })
-                end
-                for _, ee in ipairs(en_edges) do
-                    relax(ee.to, "mix_en", { cost = cur.cn_only.cost + ee.cost, segs = extend_segs(cur.cn_only.segs, ee) })
+                for _, st in ipairs(cur.cn_only) do
+                    for _, ce in ipairs(cn_edges) do
+                        relax(ce.to, "cn_only", extend_state(st, ce))
+                    end
+                    for _, ee in ipairs(en_edges) do
+                        relax(ee.to, "mix_en", extend_state(st, ee))
+                    end
                 end
             end
             if cur.mix_cn then
-                for _, ce in ipairs(cn_edges) do
-                    relax(ce.to, "mix_cn", { cost = cur.mix_cn.cost + ce.cost, segs = extend_segs(cur.mix_cn.segs, ce) })
-                end
-                for _, ee in ipairs(en_edges) do
-                    relax(ee.to, "mix_en", { cost = cur.mix_cn.cost + ee.cost, segs = extend_segs(cur.mix_cn.segs, ee) })
+                for _, st in ipairs(cur.mix_cn) do
+                    for _, ce in ipairs(cn_edges) do
+                        relax(ce.to, "mix_cn", extend_state(st, ce))
+                    end
+                    for _, ee in ipairs(en_edges) do
+                        relax(ee.to, "mix_en", extend_state(st, ee))
+                    end
                 end
             end
             if cur.mix_en then
-                for _, ce in ipairs(cn_edges) do
-                    relax(ce.to, "mix_cn", { cost = cur.mix_en.cost + ce.cost, segs = extend_segs(cur.mix_en.segs, ce) })
+                for _, st in ipairs(cur.mix_en) do
+                    for _, ce in ipairs(cn_edges) do
+                        relax(ce.to, "mix_cn", extend_state(st, ce))
+                    end
+                    for _, ee in ipairs(en_edges) do
+                        if ee.upper_en then
+                            relax(ee.to, "mix_en", extend_state(st, ee, 0.5))
+                        end
+                    end
                 end
             end
         end
@@ -1392,11 +1860,42 @@ local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_
     local done = dp[n_raw]
     if not done then return nil end
 
-    local best_segs
-    if done.cn_only then
+    local mix_candidates = {}
+    if done.mix_cn then for _, st in ipairs(done.mix_cn) do mix_candidates[#mix_candidates + 1] = st end end
+    if done.mix_en then for _, st in ipairs(done.mix_en) do mix_candidates[#mix_candidates + 1] = st end end
+    table.sort(mix_candidates, function(a, b) return a.cost < b.cost end)
+
+    local win_mix = mix_candidates[1]
+    local mix_has_upper_en, mix_has_l1_brand = false, false
+    if win_mix then
+        for _, s in ipairs(win_mix.segs) do
+            if s.upper_en then mix_has_upper_en = true end
+            if s.l1_brand then mix_has_l1_brand = true end
+        end
+    end
+
+    local function realize_parts(parts)
+        if not ps_pins_fit(ps_pins, parts) then return nil end
+        for _, p in ipairs(parts) do
+            if not p.en then
+                local decoded = ps_decode_cn(ctx, ps_decode, layout, raw, p.c0, p.c1, ps_pins, ps_locks)
+                if not decoded then return nil end
+                p.cn_decoded = decoded
+            end
+        end
+        return parts
+    end
+
+    local cn_all_clean = true
+    if done.cn_only and done.cn_only[1] then
+        for _, s in ipairs(done.cn_only[1].segs) do
+            if not s.clean_lower then cn_all_clean = false; break end
+        end
+    end
+    if done.cn_only and done.cn_only[1] and not mix_has_upper_en and not (is_lower and mix_has_l1_brand and not cn_all_clean) then
         if not layout.is_quanpin then return nil end
         -- 全拼下整串切得成中文音节时，仅检查纯小写连续音节段是否夹带 lexicon_run 英文词（如 niREhaomeeting）。
-        local segs = done.cn_only.segs
+        local segs = done.cn_only[1].segs
         local i = 1
         while i <= #segs do
             if segs[i].clean_lower then
@@ -1431,8 +1930,8 @@ local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_
                                     rebuilt[#rebuilt + 1] = { c0 = segs[j].to, c1 = n_raw }
                                 end
                             end
-                            best_segs = rebuilt
-                            break
+                            local ok_parts = realize_parts(rebuilt)
+                            if ok_parts then return ok_parts end
                         end
                     end
                 end
@@ -1441,11 +1940,10 @@ local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_
                 i = i + 1
             end
         end
-        if not best_segs then return nil end
-    else
-        local win = done.mix_cn
-        if done.mix_en and (not win or done.mix_en.cost < win.cost) then win = done.mix_en end
-        if not win then return nil end
+        return nil
+    end
+
+    for _, win in ipairs(mix_candidates) do
         local parts, has_cn, has_en = {}, false, false
         for _, s in ipairs(win.segs) do
             if s.en then
@@ -1461,19 +1959,12 @@ local function ps_explicit_mixed(env, ps_decode, layout, raw, tree, ps_pins, ps_
                 has_cn = true
             end
         end
-        if not has_cn or not has_en then return nil end
-        best_segs = parts
-    end
-
-    if not ps_pins_fit(ps_pins, best_segs) then return nil end
-    for _, p in ipairs(best_segs) do
-        if not p.en then
-            local decoded = ps_decode_cn(ps_decode, layout, raw, p.c0, p.c1, ps_pins, ps_locks)
-            if not decoded then return nil end
-            p.cn_decoded = decoded
+        if has_cn and has_en then
+            local ok_parts = realize_parts(parts)
+            if ok_parts then return ok_parts end
         end
     end
-    return best_segs
+    return nil
 end
 
 -- 智能音形中英混输树构建：
@@ -1496,14 +1987,14 @@ local function ps_build_mixed_tree(ctx, ps_decode, layout, code, parts, upstream
                 fixes = p.fixes, pending = p.pending,
             }
         else
-            local slice = (ps_focus == 0 and #ps_pins == 0 and not has_fixes)
+            local slice = (ps_focus == 0 and #ps_pins == 0 and not has_fixes and not (layout.mode == "lower" and p.cn_decoded))
                 and upstream_slice(upstream, p.c0, p.c1) or nil
             if slice then
                 for _, b in ipairs(slice) do
                     blocks[#blocks + 1] = { is_raw_line = true, line = b.line, text = b.text, from = b.from, to = b.to }
                 end
             else
-                local decoded = p.cn_decoded or ps_decode_cn(ps_decode, layout, code, p.c0, p.c1, ps_pins, ps_locks)
+                local decoded = p.cn_decoded or ps_decode_cn(ctx, ps_decode, layout, code, p.c0, p.c1, ps_pins, ps_locks)
                 if not decoded then
                     local cn_raw = code:sub(p.c0 + 1, p.c1)
                     if p.c1 == #code and #cn_raw == 1 and not layout.is_quanpin then
@@ -1550,7 +2041,7 @@ local function ps_build_mixed_tree(ctx, ps_decode, layout, code, parts, upstream
                     .. ((b.fixes and #b.fixes > 0 and not selected) and "o" or "") .. "a0"
                 local row = { flags, tostring(b.from), tostring(b.to), b.code_col, b.text .. "\31" }
                 if selected and not b.pending then
-                    local fb = ps_decode_cn(ps_decode, layout, b.code_col, 0, #b.code_col, nil, nil)
+                    local fb = ps_decode_cn(ctx, ps_decode, layout, b.code_col, 0, #b.code_col, nil, nil)
                     if fb and fb.path.text ~= "" and fb.path.text ~= b.text then
                         row[#row + 1] = fb.path.text .. "\31\31" .. tostring(b.to) .. "\31" .. tostring(b.from)
                     end
@@ -1613,9 +2104,212 @@ local function ps_tree_covers_chinese(tree, len)
     return cur == len
 end
 
+local function tree_has_multi_han_word(tree)
+    if not tree or tree == "" then return false end
+    for line in tree:gmatch("[^\n]+") do
+        local flags, _, _, _, body = line:match("^([^\t]+)\t(%d+)\t(%d+)\t([^\t]+)\t(.+)$")
+        if flags and body and not (flags:match("^[^a]*") or ""):find("t", 1, true) then
+            local text = body:match("^([^\31]*)") or ""
+            if text:find("[\228-\233]") and (utf8.len(text) or 0) >= 2 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function tail_han_window(str, max_chars)
+    if not str or str == "" or not str:find("[\228-\233]") then return "" end
+    local len = utf8.len(str) or 0
+    if len <= max_chars then return str end
+    local off = utf8.offset(str, len - max_chars + 1)
+    return off and str:sub(off) or str
+end
+
+local function effective_zh_tail(env, ctx)
+    if env and env.ctx_zh_tail and env.ctx_zh_tail ~= "" then return env.ctx_zh_tail end
+    if env and env.surrounding_zh and env.surrounding_zh ~= "" then return env.surrounding_zh end
+    local sur = ctx and ctx.get_property and (ctx:get_property("nova_lm_surrounding") or "") or ""
+    if sur == "-" then sur = "" end
+    return tail_han_window(sur, 24)
+end
+
+local function is_en_streak(env, ctx)
+    if not env then return false end
+    if ctx and ctx.get_property then
+        local reset_hit = false
+        local rseq = ctx:get_property("nova_lm_reset_seq") or ""
+        if rseq ~= (env.last_reset_seq or "") then
+            env.last_reset_seq = rseq
+            env.en_streak, env.last_en_word, env.ctx_zh_tail = 0, "", ""
+            if ctx.set_property then
+                ctx:set_property("nova_en_spaced", "")
+                ctx:set_property("nova_after_en", "")
+                ctx:set_property("nova_ctx_mode", "zh")
+            end
+            reset_hit = true
+        end
+        if (ctx:get_property("nova_lm_reset") or "") ~= "" then
+            env.en_streak, env.last_en_word, env.ctx_zh_tail = 0, "", ""
+            if ctx.set_property then
+                ctx:set_property("nova_after_en", "")
+                ctx:set_property("nova_ctx_mode", "zh")
+            end
+            reset_hit = true
+        end
+        local sur = ctx:get_property("nova_lm_surrounding") or ""
+        if sur ~= "" and sur ~= (env.last_surrounding or "") then
+            env.last_surrounding = sur
+            env.en_streak, env.last_en_word = 0, ""
+            local zh_w = sur == "-" and "" or tail_han_window(sur, 24)
+            env.ctx_zh_tail = zh_w
+            env.surrounding_zh = zh_w
+            if ctx.set_property then
+                ctx:set_property("nova_en_spaced", "")
+                ctx:set_property("nova_after_en", "")
+                ctx:set_property("nova_ctx_mode", "zh")
+            end
+            return false
+        end
+        if reset_hit then return false end
+    end
+    if (env.en_streak or 0) <= 0 then return false end
+    if os.time() - (env.en_time or 0) > 15 then return false end
+    local cmode = ctx and ctx.get_property and (ctx:get_property("nova_ctx_mode") or "zh") or "zh"
+    if cmode == "code" then return true end
+    local last = env.last_en_word or ""
+    local cap_leader = last:match("^[A-Z][a-z']+$") ~= nil
+        and words and words[last:lower()] == true
+        and not base_proper[last:lower()] and not ext_proper[last:lower()] and not custom_proper[last:lower()]
+    return env.en_streak >= 2 or EN_PHRASE_LEADERS[last] == true or EN_LOWER_PROSE_LEADERS[last] == true or cap_leader
+end
+
+local function streak_word_ok(layout, word, known)
+    if EN_STREAK_EXTRA[word] or EN_STREAK_COMMON_PINYIN_ALLOW[word] then return true end
+    if not known then return false end
+    -- 若该词也是合法拼音音节（如 chi/wan），仅放行高频英文常用词，避免生僻英文词抢中文。
+    if layout and layout.is_quanpin and qp_is_clean_word(layout, word) then return false end
+    return true
+end
+
 local function init(env)
     load_words()
     env.translator = Component.Translator(env.engine, "", "script_translator@translator")
+    env.en_streak = 0
+    env.last_en_word = ""
+    env.en_time = 0
+    env.ctx_zh_tail = ""
+    env.surrounding_zh = ""
+    local ctx = env.engine and env.engine.context
+    if ctx and ctx.property_update_notifier then
+        -- nova_lm_filter 会先于 nova_english 消费并清空 nova_lm_surrounding，需在属性写入瞬间缓存中文左文窗口。
+        env.en_prop_conn = ctx.property_update_notifier:connect(function(c, key)
+            if key == "nova_lm_surrounding" then
+                local val = c:get_property(key) or ""
+                if val == "-" then
+                    env.surrounding_zh = ""
+                    env.ctx_zh_tail = ""
+                    env.en_streak, env.last_en_word = 0, ""
+                elseif val ~= "" then
+                    local zh_w = tail_han_window(val, 24)
+                    env.surrounding_zh = zh_w
+                    env.ctx_zh_tail = zh_w
+                    env.en_streak, env.last_en_word = 0, ""
+                end
+            elseif key == "nova_lm_reset" and (c:get_property(key) or "") ~= "" then
+                env.surrounding_zh = ""
+                env.ctx_zh_tail = ""
+                env.en_streak, env.last_en_word = 0, ""
+                if c.set_property then
+                    c:set_property("nova_ctx_mode", "zh")
+                    c:set_property("nova_en_spaced", "")
+                    c:set_property("nova_after_en", "")
+                end
+            end
+        end)
+    end
+    if ctx and ctx.commit_notifier then
+        env.en_commit_conn = ctx.commit_notifier:connect(function(c)
+            local text = c:get_commit_text() or ""
+            local trimmed = text:gsub("%s+$", "")
+            if c.set_property then
+                c:set_property("nova_en_spaced", "")
+                c:set_property("nova_after_digit", trimmed:match("%d$") and "1" or "")
+                c:set_property("nova_after_en", (not trimmed:find("[\228-\233]") and trimmed:match("[A-Za-z0-9]$")) and "1" or "")
+                c:set_property("nova_last_punct", "")
+            end
+            if c.get_property then
+                env.last_reset_seq = c:get_property("nova_lm_reset_seq") or ""
+                env.last_surrounding = c:get_property("nova_lm_surrounding") or ""
+            end
+            if trimmed == "" then return end
+            local cur_mode = c.get_property and (c:get_property("nova_ctx_mode") or "zh") or "zh"
+            if trimmed:match("[\n]$") or (cur_mode ~= "code" and trimmed:match("[.?!。？！]$")) then
+                env.en_streak, env.last_en_word, env.ctx_zh_tail = 0, "", ""
+                if c.set_property then c:set_property("nova_ctx_mode", "zh") end
+                return
+            end
+            local has_han = trimmed:find("[\228-\233]") ~= nil
+            local tail_word = trimmed:match("([A-Za-z][A-Za-z']*)$")
+            -- 代码态防误触：中文句里提到 docker/git/select/class/return 不锁进 code 态；
+            -- 仅在出现真实代码符号，或无中文前文（行首/纯代码句）输入代码关键字时进入 code 态。
+            local has_code_sym = trimmed:find("[_=>{}%(%)%[%]<>|&;:!]") ~= nil or trimmed:find("://", 1, true) ~= nil
+            local kw_at_code_start = (tail_word and CODE_KEYWORDS[tail_word:lower()])
+                and ((env.ctx_zh_tail or "") == "" or cur_mode == "code")
+            if not has_han and (has_code_sym or kw_at_code_start) then
+                env.en_streak = math.max(1, (env.en_streak or 0) + 1)
+                env.last_en_word = tail_word or trimmed
+                env.en_time = os.time()
+                if c.set_property then c:set_property("nova_ctx_mode", "code") end
+                return
+            end
+            if not has_han and not tail_word and trimmed:match("^[%p%s]+$") then
+                if cur_mode == "code" or cur_mode == "en_prose" then
+                    env.en_time = os.time()
+                    return
+                end
+            end
+            if tail_word and not has_han then
+                env.en_streak = (env.en_streak or 0) + 1
+                env.last_en_word = tail_word
+                env.en_time = os.time()
+                if c.set_property then
+                    if cur_mode == "code" then
+                        c:set_property("nova_ctx_mode", "code")
+                    elseif env.en_streak >= 2 or EN_PHRASE_LEADERS[tail_word] then
+                        c:set_property("nova_ctx_mode", "en_prose")
+                    else
+                        c:set_property("nova_ctx_mode", "zh")
+                    end
+                end
+            else
+                env.en_streak, env.last_en_word = 0, ""
+                if c.set_property then c:set_property("nova_ctx_mode", "zh") end
+                if has_han then
+                    local joined = (env.ctx_zh_tail or "") .. trimmed
+                    local len = utf8.len(joined) or 0
+                    if len > 12 then
+                        local off = utf8.offset(joined, len - 11)
+                        if off then joined = joined:sub(off) end
+                    end
+                    env.ctx_zh_tail = joined
+                elseif trimmed:match("[，,；;]$") then
+                    -- 逗号后保持近期中文窗口，避免跨小句丢失科技语境。
+                end
+            end
+        end)
+    end
+end
+
+local function fini(env)
+    if env.en_prop_conn then
+        env.en_prop_conn:disconnect()
+        env.en_prop_conn = nil
+    end
+    if env.en_commit_conn then
+        env.en_commit_conn:disconnect()
+        env.en_commit_conn = nil
+    end
 end
 
 local function func(input, env)
@@ -1623,16 +2317,72 @@ local function func(input, env)
     sync_plugin_en_dicts(ctx)
     local seg = not ctx.composition:empty() and ctx.composition:back() or nil
     local is_ps = seg and seg:has_tag("nova_ps") or false
-    local ps_qp = is_ps and ctx:get_property("nova_ps_sp") == "quanpin"
+    local ps_active = ctx:get_property("nova_layout_type") == "phonoshape"
+    local ps_qp = ps_active and ctx:get_property("nova_ps_sp") == "quanpin"
+    local ps_explicit = ps_active and (ps_qp or ctx:get_property("nova_ps_aux_mode") == "explicit")
+    local ps_lower = ps_active and not ps_explicit
+    local is_ps_upper = (not is_ps) and seg and seg:has_tag("uppercase") and ps_active
     local word = typed(ctx)
     if not words or not ctx:get_option("english") or not seg or seg._start ~= 0 or seg._end ~= #ctx.input
-        or (not seg:has_tag("abc") and not is_ps) or seg:has_tag("date")
-        or (is_ps and not ps_qp and ctx:get_property("nova_ps_aux_mode") ~= "explicit") then
+        or (not seg:has_tag("abc") and not is_ps and not is_ps_upper) or seg:has_tag("date") then
         for cand in input:iter() do yield(cand) end
         return
     end
+    local en_streak_now = (is_ps or is_ps_upper) and ps_explicit and is_en_streak(env, ctx)
+    local auto_space_en = en_streak_now and (ctx:get_property("nova_en_spaced") or "") == ""
+    local ctx_mode_pre = (is_ps or is_ps_upper) and (ctx:get_property("nova_ctx_mode") or "zh") or "zh"
+    -- 智能音形下大写起头段（L1 通用：全拼 / 双拼 explicit / 双拼 lower）：
+    -- 1) 英文起头粘连小写中文（Windows11shangcainengfuxian / Costcotunhuoba）切分为混输；
+    -- 2) 英文连打中的大写词（The GUI / username FROM / Iced Americano）补足被 Space 吞掉的前导空格。
+    if is_ps_upper then
+        local first_u
+        for cand in input:iter() do
+            if not first_u then
+                first_u = cand
+                local mixed_u
+                if #word >= 6 and word:match("^[A-Z][A-Za-z0-9]*[a-z][a-z][a-z]$")
+                    and not word:find("[-_.@:/]") and not words[word:lower()] and not is_mixed_case_english(word) then
+                    local ok_ps, ps_decode = pcall(require, "nova_ps_decode")
+                    local ps_layout = ok_ps and ps_decode and ps_decode.layout and ps_decode.layout(ctx) or nil
+                    if ps_layout then
+                        local mp = ps_explicit_mixed(env, ctx, ps_decode, ps_layout, word, "", {}, {}, ps_lower)
+                        if mp and #mp >= 2 then
+                            local cn_chars = 0
+                            for _, p in ipairs(mp) do
+                                if not p.en then cn_chars = cn_chars + (p.c1 - p.c0) end
+                            end
+                            -- 至少 4 字母中文尾段（避免把 Americano / Nintendo 等外来词末 2 字母拆成挪/多）。
+                            if cn_chars >= 4 then
+                                local top_u, tree_u = ps_build_mixed_tree(ctx, ps_decode, ps_layout, word, mp, "", {}, {}, 0)
+                                if top_u then mixed_u = { top = top_u, tree = tree_u } end
+                            end
+                        end
+                    end
+                end
+                if mixed_u then
+                    ctx:set_property("nova_ps_pick", "")
+                    ctx:set_property("nova_ps_orange_spans", "")
+                    ctx:set_property("nova_tree", mixed_u.tree)
+                    ctx:set_property("nova_tree_input", ctx.input)
+                    yield(Candidate("english", seg._start, seg._end, mixed_u.top, ""))
+                    if cand.text ~= mixed_u.top then yield(cand) end
+                elseif auto_space_en and cand.text:match("^[A-Z][A-Za-z0-9_'-]*$") then
+                    local spaced = " " .. cand.text
+                    ctx:set_property("nova_tree", english_tree(word, spaced, {}, false, true))
+                    ctx:set_property("nova_tree_input", ctx.input)
+                    yield(Candidate("english", seg._start, seg._end, spaced, ""))
+                else
+                    yield(cand)
+                end
+            else
+                yield(cand)
+            end
+        end
+        return
+    end
     if is_ps then
-        if not word:match("^[a-z][%a;'/`%[]+$") then
+        local single_en_ok = en_streak_now and (word == "a" or word == "i" or (ctx_mode_pre == "code" and word:match("^[a-z]$") ~= nil))
+        if not single_en_ok and not word:match("^[a-z][%a;'/`%[]+$") then
             for cand in input:iter() do yield(cand) end
             return
         end
@@ -1674,41 +2424,183 @@ local function func(input, env)
             local ps_pins = is_ps and ps_parse_pins(ctx) or nil
             local ps_locks = is_ps and ps_parse_locks(ctx) or nil
             local ps_focus = is_ps and (tonumber(ctx:get_property("nova_ps_focus")) or 0) or 0
-            local plain_word = word:match("^%l%l+$") ~= nil
+            local plain_word = word:match("^%l+$") ~= nil
+            local ctx_mode = ctx:get_property("nova_ctx_mode") or "zh"
             if is_ps and not plain_word then
-                mixed_parts = ps_explicit_mixed(env, ps_decode, ps_layout, word, tree, ps_pins, ps_locks)
-                if not mixed_parts and ps_qp and word:match("^%l+'%l%l%l%l+$") then
-                    pure_en, mixed_parts, second = quanpin_pick(env, word, tree, ps_layout)
+                if word:find("'", 1, true) and EN_CONTRACTIONS[word:lower()] then
+                    pure_en = auto_space_en and (" " .. word) or word
+                elseif word:match("^[a-z][A-Za-z0-9]*$") and word:find("%u")
+                    and (ps_qp or not word:match("^[a-z][a-z][A-Z][A-Z]?$"))
+                    and (is_mixed_case_english(word) or (ps_qp and ctx_mode == "code")) then
+                    -- 纯小写开头驼峰标识符（如 activeUsers / isActive / macOS / iPadPro / iOS）：L1 通用直出英文。
+                    pure_en = auto_space_en and (" " .. word) or word
+                else
+                    mixed_parts = ps_explicit_mixed(env, ctx, ps_decode, ps_layout, word, tree, ps_pins, ps_locks, ps_lower)
+                    if not mixed_parts and ps_qp and word:match("^%l+'%l%l%l%l+$") then
+                        pure_en, mixed_parts, second = quanpin_pick(env, word, tree, ps_layout)
+                    end
                 end
             elseif is_quanpin then
-                pure_en, mixed_parts, second = quanpin_pick(env, word, tree, ps_qp and ps_layout or nil)
-                if is_ps and ps_qp then
-                    if word == "go" and known then
-                        pure_en, mixed_parts = word, nil
-                    elseif ps_tree_covers_chinese(tree, #code) then
-                        if pure_en and not known then
-                            if prefixes[word] then attach_alt = true end
-                            pure_en = nil
-                        end
-                        if mixed_parts then
-                            local has_dict_en = false
-                            for _, p in ipairs(mixed_parts) do
-                                if p.en and words[p.en] then has_dict_en = true; break end
+                local after_digit = is_ps and ps_qp and (ctx:get_property("nova_after_digit") or "") == "1"
+                local zh_tail_now = is_ps and ps_qp and effective_zh_tail(env, ctx) or ""
+                if after_digit and EN_SHORT_UNIT[word] then
+                    pure_en, mixed_parts = word, nil
+                elseif is_ps and ps_qp and is_kbd_mash(word) then
+                    pure_en, mixed_parts = auto_space_en and (" " .. word) or word, nil
+                elseif is_ps and ps_qp and (EN_STANDALONE_SHORT[word]
+                    or (ctx_mode == "code" and (known or word:match("^[a-z]$") ~= nil))
+                    or (en_streak_now and streak_word_ok(ps_layout, word, known))
+                    or (not en_streak_now and collision_prefer_en(word, zh_tail_now))) then
+                    local hit_coll = (not en_streak_now) and collision_prefer_en(word, zh_tail_now)
+                    local en_txt = (word == "i" and en_streak_now and ctx_mode ~= "code") and "I"
+                        or (hit_coll and collision_canon(ctx, word, ctx_mode) or canon_en_word(ctx, word, ctx_mode, false))
+                    -- 英文短语连打且用户未手动敲空格时自动补前导空格，避免 Pleasereview / bigfan 粘连，也不产生双空格。
+                    if auto_space_en then en_txt = " " .. en_txt end
+                    pure_en, mixed_parts = en_txt, nil
+                else
+                    -- 全拼纯小写非完整拼音长串（如 zhegeappzaiiosshangshantui / kanimax / jirahegithubshangdepr）：
+                    -- 先走统一有界中英联合切分格，避免贪心全拼吃掉英文词首字母。
+                    local joint_parts
+                    if is_ps and ps_qp and #word >= 4 and not known and not EN_TECH_TERMS[word]
+                        and not qp_is_clean_word(ps_layout, word) then
+                        joint_parts = ps_explicit_mixed(env, ctx, ps_decode, ps_layout, word, tree, ps_pins, ps_locks)
+                        if joint_parts and ps_tree_covers_chinese(tree, #code) then
+                            local all_verified_en = true
+                            for _, p in ipairs(joint_parts) do
+                                if p.en and not (words[p.en] or EN_TECH_TERMS[p.en] or EN_LOWER_ACRONYM_2[p.en]) then
+                                    all_verified_en = false; break
+                                end
                             end
-                            if not has_dict_en then mixed_parts = nil end
+                            if not all_verified_en then joint_parts = nil end
+                        end
+                    end
+                    if joint_parts then
+                        mixed_parts = joint_parts
+                    else
+                        local typo_en = is_ps and ps_qp and en_transposition_fix(ps_layout, word) or nil
+                        if typo_en then
+                            local norm_en = canon_en_word(ctx, typo_en, ctx_mode, false)
+                            pure_en = auto_space_en and (" " .. norm_en) or norm_en
+                        else
+                            pure_en, mixed_parts, second = quanpin_pick(env, word, tree, ps_qp and ps_layout or nil)
+                            if is_ps and ps_qp then
+                                if word == "go" and known then
+                                    pure_en, mixed_parts = auto_space_en and (" " .. word) or word, nil
+                                elseif ps_tree_covers_chinese(tree, #code) then
+                                    if pure_en and not known then
+                                        if prefixes[word] then attach_alt = true end
+                                        pure_en = nil
+                                    end
+                                    if mixed_parts then
+                                        local has_dict_en = false
+                                        for _, p in ipairs(mixed_parts) do
+                                            if p.en and (words[p.en] or EN_TECH_TERMS[p.en]) then has_dict_en = true; break end
+                                        end
+                                        if not has_dict_en then mixed_parts = nil end
+                                    end
+                                end
+                                if pure_en then
+                                    local lead_sp = pure_en:sub(1, 1) == " " and " " or (auto_space_en and pure_en:match("^[A-Za-z]+$") and " " or "")
+                                    local core = pure_en:gsub("^%s+", "")
+                                    pure_en = lead_sp .. canon_en_word(ctx, core, ctx_mode, false)
+                                elseif not mixed_parts then
+                                    mixed_parts = trailing_ai_mixed(ctx, word, cand.text, ctx_mode)
+                                end
+                            end
                         end
                     end
                 end
+            elseif is_ps and ps_lower then
+                -- 双拼「小写直输（lower）」L1 零冲突层：
+                -- 1) 数字单位（30cm / 2.5kg / 3:30pm）、键盘乱敲（asdfghjkl）、强左文 2 键撞词（我爱用+ai / 报表+bi）；
+                -- 2) 音形未能解出合法中文（tree 含 0ta0 尾串）的已知英文词（file / test / good / python / github / obsidian）；
+                -- 3) 5+ 字母已知英文词且不构成合法双拼对、且音形仅凑出零散单字（如 docker->䒳樖 / python->坪姡 / linkedin->里聍嫡），
+                --    以及 5+ 字母明确品牌/科技专有词（iPhone / VSCode / GitHub / macOS）；
+                -- 4) 句末强左文连打 woaiysai -> 我爱用AI、含 5+ 字母品牌词混输 woysgithub -> 我用GitHub；
+                -- 5) 3–4 字母能解出合法中文/小写形码的词（wopd / nire / make / code / time）严守汉字优先，英文只挂备选 #2。
+                local after_digit = (ctx:get_property("nova_after_digit") or "") == "1"
+                local zh_tail_now = effective_zh_tail(env, ctx)
+                local covered = ps_tree_covers_chinese(tree, #code)
+                if after_digit and EN_SHORT_UNIT[word] then
+                    pure_en = word
+                elseif is_kbd_mash(word) then
+                    pure_en = word
+                elseif #word == 2 and collision_prefer_en(word, zh_tail_now) then
+                    pure_en = collision_canon(ctx, word, ctx_mode)
+                elseif not covered and (known or EN_TECH_TERMS[word]) then
+                    pure_en = canon_en_word(ctx, word, ctx_mode, false)
+                elseif #word >= 5 and (known or EN_TECH_TERMS[word]) then
+                    local is_brand = EN_TECH_TERMS[word] or ext_proper[word] or custom_proper[word]
+                    local valid_sp = ps_pair_fn and ps_pair_fn(word) ~= nil
+                    if is_brand or (not valid_sp and not tree_has_multi_han_word(tree)) then
+                        pure_en = canon_en_word(ctx, word, ctx_mode, false)
+                    else
+                        attach_alt = true
+                    end
+                else
+                    if not known and #word >= 5 then
+                        local l1_parts = ps_explicit_mixed(env, ctx, ps_decode, ps_layout, word, tree, ps_pins, ps_locks, true)
+                        if l1_parts then
+                            mixed_parts = l1_parts
+                        end
+                    end
+                    if not mixed_parts and not covered and #word >= 5 then
+                        local typo_en = en_transposition_fix(ps_layout, word)
+                        if typo_en then pure_en = canon_en_word(ctx, typo_en, ctx_mode, false) end
+                    end
+                    if not pure_en and not mixed_parts then
+                        mixed_parts = trailing_ai_mixed(ctx, word, cand.text, ctx_mode)
+                    end
+                    if not pure_en and not mixed_parts and known and #word >= 3 then
+                        attach_alt = true
+                    end
+                end
             else
-                pure_en, attach_alt = shuangpin_pick(ctx, word, ps_pair_fn)
-                if not known then
-                    local lid = quanpin.active_layout and quanpin.active_layout(ctx) or "zrm"
-                    local ok, parts = pcall(shuangpin_mixed, env, word, code, lid, tree, ps_pair_fn)
-                    if not ok then log.error("nova_english: " .. tostring(parts)) end
-                    mixed_parts = ok and parts or nil
-                    local bounds = not mixed_parts and #word == #code and shuangpin_bounds(word, lid, ps_pair_fn)
-                    local text = bounds and doubtful_english(word, bounds, tree, true)
-                    if text then second = { whole = text } end
+                local after_digit = is_ps and (ctx:get_property("nova_after_digit") or "") == "1"
+                local zh_tail_now = is_ps and effective_zh_tail(env, ctx) or ""
+                if after_digit and EN_SHORT_UNIT[word] then
+                    pure_en = word
+                elseif is_ps and is_kbd_mash(word) then
+                    pure_en = auto_space_en and (" " .. word) or word
+                elseif is_ps and ((ctx_mode == "code" and (known or word:match("^[a-z]$") ~= nil))
+                    or (en_streak_now and streak_word_ok(ps_layout, word, known))
+                    or (not en_streak_now and collision_prefer_en(word, zh_tail_now))) then
+                    local hit_coll = (not en_streak_now) and collision_prefer_en(word, zh_tail_now)
+                    local en_txt = (word == "i" and en_streak_now and ctx_mode ~= "code") and "I"
+                        or (hit_coll and collision_canon(ctx, word, ctx_mode) or canon_en_word(ctx, word, ctx_mode, false))
+                    if auto_space_en then en_txt = " " .. en_txt end
+                    pure_en = en_txt
+                else
+                    pure_en, attach_alt = shuangpin_pick(ctx, word, ps_pair_fn)
+                    if is_ps and pure_en then
+                        local norm_en = canon_en_word(ctx, pure_en, ctx_mode, false)
+                        pure_en = auto_space_en and (" " .. norm_en) or norm_en
+                    end
+                    if not known then
+                        -- 双拼 explicit 优先走统一 ps_explicit_mixed（共享 ps_decode 与 EN_TECH_TERMS），失败再退回旧 shuangpin_mixed。
+                        if is_ps and #word >= 4 and not (ps_pair_fn and ps_pair_fn(word)) then
+                            mixed_parts = ps_explicit_mixed(env, ctx, ps_decode, ps_layout, word, tree, ps_pins, ps_locks, false)
+                        end
+                        local lid = quanpin.active_layout and quanpin.active_layout(ctx) or "zrm"
+                        if not mixed_parts then
+                            local ok, parts = pcall(shuangpin_mixed, env, word, code, lid, tree, ps_pair_fn)
+                            if not ok then log.error("nova_english: " .. tostring(parts)) end
+                            mixed_parts = ok and parts or nil
+                        end
+                        if is_ps and not pure_en and not mixed_parts and not (ps_pair_fn and ps_pair_fn(word)) then
+                            local typo_en = en_transposition_fix(ps_layout, word)
+                            if typo_en then
+                                local norm_en = canon_en_word(ctx, typo_en, ctx_mode, false)
+                                pure_en = auto_space_en and (" " .. norm_en) or norm_en
+                            end
+                        end
+                        local bounds = not mixed_parts and not pure_en and #word == #code and shuangpin_bounds(word, lid, ps_pair_fn)
+                        local text = bounds and doubtful_english(word, bounds, tree, true)
+                        if text then second = { whole = text } end
+                    end
+                    if is_ps and not pure_en and not mixed_parts then
+                        mixed_parts = trailing_ai_mixed(ctx, word, cand.text, ctx_mode)
+                    end
                 end
             end
             local pins
@@ -1756,6 +2648,11 @@ local function func(input, env)
             if mixed_parts then
                 local top, new_tree
                 if is_ps then
+                    for _, p in ipairs(mixed_parts) do
+                        if p.en and not p.pending then
+                            p.en = canon_en_word(ctx, p.en, ctx_mode, true)
+                        end
+                    end
                     top, new_tree = ps_build_mixed_tree(ctx, ps_decode, ps_layout, code, mixed_parts, tree, ps_pins, ps_locks, ps_focus)
                     if not top then
                         yield(cand)
@@ -1763,6 +2660,7 @@ local function func(input, env)
                         return
                     end
                     ctx:set_property("nova_ps_pick", "")
+                    ctx:set_property("nova_ps_orange_spans", "")
                 else
                     -- 半截英文词只给这一步看：下一键接着用上游这一步的树（nova_sentences 的 nova_tree_base），中文不跟着它变。
                     -- 选字不改输入串，所以每次都重存；末尾单键简拼（nova_qp_tail）存的是猜字之前的树，不覆盖。
@@ -1787,6 +2685,12 @@ local function func(input, env)
             if pure_en then
                 local alts = {}
                 if cand.text ~= pure_en then alts[1] = cand.text end
+                if is_ps then
+                    local core_en = pure_en:gsub("^%s+", "")
+                    if core_en ~= word and cand.text ~= word then
+                        alts[#alts + 1] = word
+                    end
+                end
                 local en_focused = false
                 if is_ps then
                     if ps_focus == 1 then
@@ -1795,6 +2699,7 @@ local function func(input, env)
                         ctx:set_property("nova_ps_focus", "")
                     end
                     ctx:set_property("nova_ps_pick", "")
+                    ctx:set_property("nova_ps_orange_spans", "")
                 end
                 ctx:set_property("nova_tree", english_tree(code, pure_en, alts, en_focused, is_ps))
                 ctx:set_property("nova_tree_input", ctx.input)
@@ -1849,14 +2754,12 @@ local function has(word)
     return words and words[word] == true or false
 end
 
--- 音形段只在「大写或其它」模式且开启中英混输时放行；「小写直输」与兼容默认态仍同步词库后跳过。
+-- 音形段只要开启中英混输就放行：explicit/quanpin 走完整 L1+L2，lower 走 L1 零冲突层，严守小写形码优先。
 local function tags_match(seg, env)
     if not seg:has_tag("nova_ps") then return true end
     local ctx = env.engine.context
     sync_plugin_en_dicts(ctx)
-    local explicit = ctx:get_property("nova_ps_sp") == "quanpin"
-        or ctx:get_property("nova_ps_aux_mode") == "explicit"
-    return explicit and ctx.get_option ~= nil and ctx:get_option("english")
+    return ctx.get_option ~= nil and ctx:get_option("english")
 end
 
-return { init = init, func = func, typed = typed, has = has, tags_match = tags_match }
+return { init = init, fini = fini, func = func, typed = typed, has = has, tags_match = tags_match }

@@ -2,10 +2,16 @@
 local decode = require("nova_ps_decode")
 local undo = require("nova_undo")
 local dicts = require("nova_dicts")
+local learned = require("nova_learned")
+local hotkeys = require("nova_hotkeys")
 local phrases_ok, phrases = pcall(require, "nova_phrases")
 if not phrases_ok then phrases = nil end
 local M = {}
 local SEP = string.char(31)
+local REC_SEP = string.char(30)
+local PAGE_SIZE = 8
+local MAX_SAME_LEN_ALTS = 64
+local MAX_FUSED_ALTS = 96
 local FILE = "nova_phonoshape_choices.tsv"
 local store = require("nova_store").new({
     name=FILE, check_seconds=3, max_entries=5000,
@@ -50,67 +56,335 @@ local function proof(layout,p)
     return table.concat(rows,"\n")
 end
 
+local function is_pure_han(text)
+    if type(text) ~= "string" or text == "" then return false end
+    local ok = pcall(function()
+        for _, cp in utf8.codes(text) do
+            local han = (cp >= 0x3400 and cp <= 0x4DBF)
+                or (cp >= 0x4E00 and cp <= 0x9FFF)
+                or (cp >= 0xF900 and cp <= 0xFAFF)
+                or (cp >= 0x20000 and cp <= 0x3FFFF)
+            if not han then error("non-han") end
+        end
+    end)
+    return ok
+end
+
+local function valid_learn_pair(z, text)
+    return type(z) == "string" and type(text) == "string"
+        and z:match("^[a-z]+$") ~= nil and #z >= 4 and #z <= 12 and #z % 2 == 0
+        and utf8.len(text) == #z / 2 and is_pure_han(text)
+end
+
+local function encode_block_meta(p, raw)
+    local words = decode.segment_words(p, raw)
+    local lines = {}
+    for _, w in ipairs(words) do
+        local cparts, zparts = {}, {}
+        local valid_z = true
+        for j = w.first, w.last do
+            local b = p.blocks[j]
+            local e = b and b.edge
+            if not e or e.span_pin or e.jp or not (e.z and e.z:match("^[a-z][a-z]$")) then
+                valid_z = false
+            else
+                local craw = raw:sub(e.from + 1, e.to)
+                cparts[#cparts + 1] = table.concat({ e.z, craw, b.text }, SEP)
+                zparts[#zparts + 1] = e.z
+            end
+        end
+        local wz = valid_z and table.concat(zparts) or ""
+        lines[#lines + 1] = table.concat({
+            tostring(w.from), tostring(w.to), wz, w.text,
+            w.pinned and "1" or "0", table.concat(cparts, REC_SEP),
+        }, "\t")
+    end
+    return table.concat(lines, "\n")
+end
+
+local function parse_block_meta(str)
+    local out = {}
+    for line in (str or ""):gmatch("[^\n]+") do
+        local parts = {}
+        for field in (line .. "\t"):gmatch("(.-)\t") do parts[#parts + 1] = field end
+        if #parts >= 5 then
+            local chars = {}
+            local cspec = parts[6] or ""
+            if cspec ~= "" then
+                for item in (cspec .. REC_SEP):gmatch("(.-)" .. REC_SEP) do
+                    local cz, craw, ctext = item:match("^([^\31]+)\31([^\31]*)\31(.+)$")
+                    if cz then chars[#chars + 1] = { z = cz, raw = craw, text = ctext } end
+                end
+            end
+            out[#out + 1] = {
+                from = tonumber(parts[1]) or 0,
+                to = tonumber(parts[2]) or 0,
+                z = parts[3] or "",
+                text = parts[4] or "",
+                picked = parts[5] == "1",
+                chars = chars,
+            }
+        end
+    end
+    return out
+end
+
+local function extract_learned_words(bmeta, has_targeted_picks)
+    local blks = parse_block_meta(bmeta)
+    if #blks == 0 then return {} end
+    local out, seen = {}, {}
+    local function push(z, text)
+        if not valid_learn_pair(z, text) then return end
+        local k = z .. "\t" .. text
+        if not seen[k] then
+            seen[k] = true
+            out[#out + 1] = { z = z, text = text }
+        end
+    end
+    if has_targeted_picks then
+        -- 整段 2–4 个单字块且至少 1 块被手动选过：合并整段学习（如 OOV 双字词仅固定其一）。
+        if #blks >= 2 and #blks <= 4 then
+            local all_single, any_picked = true, false
+            local zs, ts = {}, {}
+            for _, b in ipairs(blks) do
+                if #b.z ~= 2 or utf8.len(b.text) ~= 1 then all_single = false; break end
+                if b.picked then any_picked = true end
+                zs[#zs + 1] = b.z
+                ts[#ts + 1] = b.text
+            end
+            if all_single and any_picked then
+                push(table.concat(zs), table.concat(ts))
+                return out
+            end
+        end
+        local i = 1
+        while i <= #blks do
+            if blks[i].picked then
+                local j = i
+                local has_single = (#blks[i].z == 2)
+                while j < #blks and blks[j + 1].picked do
+                    j = j + 1
+                    if #blks[j].z == 2 then has_single = true end
+                end
+                if has_single then
+                    if j > i then
+                        local zs, ts = {}, {}
+                        local ok_run = true
+                        for k = i, j do
+                            if blks[k].z == "" then ok_run = false; break end
+                            zs[#zs + 1] = blks[k].z
+                            ts[#ts + 1] = blks[k].text
+                        end
+                        if ok_run then push(table.concat(zs), table.concat(ts)) end
+                    end
+                else
+                    for k = i, j do push(blks[k].z, blks[k].text) end
+                end
+                i = j + 1
+            else
+                i = i + 1
+            end
+        end
+        return out
+    end
+    -- 整句手动选词（pick / 候选列表选词）：单块 2–6 字或全单字 OOV 词合并学习，多块分别学习 2–6 字词块。
+    if #blks == 1 then
+        push(blks[1].z, blks[1].text)
+        return out
+    end
+    if #blks >= 2 and #blks <= 6 then
+        local all_single = true
+        local zs, ts = {}, {}
+        for _, b in ipairs(blks) do
+            if #b.z ~= 2 or utf8.len(b.text) ~= 1 then all_single = false; break end
+            zs[#zs + 1] = b.z
+            ts[#ts + 1] = b.text
+        end
+        if all_single then
+            push(table.concat(zs), table.concat(ts))
+            return out
+        end
+    end
+    local i = 1
+    while i <= #blks do
+        local b = blks[i]
+        if #b.z >= 4 then
+            push(b.z, b.text)
+            i = i + 1
+        elseif #b.z == 2 then
+            local j = i
+            while j < #blks and #blks[j + 1].z == 2 do j = j + 1 end
+            if j > i and (j - i + 1) <= 4 then
+                local zs, ts = {}, {}
+                for k = i, j do zs[#zs + 1] = blks[k].z; ts[#ts + 1] = blks[k].text end
+                push(table.concat(zs), table.concat(ts))
+            end
+            i = j + 1
+        else
+            i = i + 1
+        end
+    end
+    return out
+end
+
 function M.commit(ctx)
     if ctx:get_property("nova_learn_off")=="1" or ctx.input~=ctx:get_property("nova_tree_input") then return end
     local cur_tree=ctx:get_property("nova_tree") or ""
     if ("\n"..cur_tree):find("\n[01]e") then return end
-    local id=ctx:get_property("nova_ps_pick")
     local committed=ctx:get_commit_text()
-    if id=="" or committed:find("%a") or committed~=ctx:get_property("nova_ps_text_"..id) then return end
-    local records=ctx:get_property("nova_ps_proof_"..id)
-    if records=="" then return end
-    store:load(true)
-    undo.touch(FILE,store,reindex)
-    local keys={}
-    -- Explicit corrections count more; repeated passive confirmations saturate.
-    local manual=ctx:get_property("nova_ps_manual")=="1" or ctx:get_property("nova_ps_pins")~=""
-    local delta=manual and 3 or 1
-    for key in records:gmatch("[^\n]+") do keys[key]=delta end
-    for i=#store.entries,1,-1 do
-        local v=store.entries[i]
-        if keys[v.key] then
-            local cap=manual and 1000 or 8
-            keys[v.key]=math.max(v.n,math.min(v.n+delta,cap))
-            table.remove(store.entries,i)
+    local pending_prefix=ctx:get_property("nova_pending_prefix") or ""
+    if pending_prefix~="" and committed:sub(1,#pending_prefix)==pending_prefix then
+        committed=committed:sub(#pending_prefix+1)
+    end
+    if committed=="" or committed:find("%a") then return end
+    local id=ctx:get_property("nova_ps_pick")
+    if id=="" or committed~=ctx:get_property("nova_ps_text_"..id) then return end
+    local has_pins=ctx:get_property("nova_ps_pins")~=""
+    local manual_whole=ctx:get_property("nova_ps_manual")=="1"
+    local manual=manual_whole or has_pins
+    local has_orange=(ctx:get_property("nova_ps_orange_spans") or "")~=""
+    local bmeta=ctx:get_property("nova_ps_blocks_"..id) or ""
+    local blks=parse_block_meta(bmeta)
+    local is_qp=(ctx:get_property("nova_ps_sp") or "")=="quanpin"
+    local picked_tokens={}
+    for _,b in ipairs(blks) do
+        if b.picked and b.z~="" and b.text~="" then
+            picked_tokens[b.z.."\t"..b.text]=true
         end
     end
-    for key in records:gmatch("[^\n]+") do
-        if keys[key] then
-            store.entries[#store.entries+1]={key=key,n=keys[key]}
-            keys[key]=nil
+    local records=(not manual and has_orange) and "" or ctx:get_property("nova_ps_proof_"..id)
+    if records~="" then
+        local keys,caps={},{}
+        local has_any=false
+        for key in records:gmatch("[^\n]+") do
+            local _,tz,traw,ttext=key:match("^([^\t]+)\t([^\t]+)\t([^\t]+)\t(.+)$")
+            if tz and traw and ttext then
+                local clean_raw=traw:gsub("['/]","")
+                local has_aux=(traw:find("[/A-Z`]")~=nil)
+                    or (is_qp and traw:find("[;[]")~=nil)
+                    or (not is_qp and #clean_raw>#tz)
+                local token_manual=has_pins and (picked_tokens[tz.."\t"..ttext]==true or has_aux)
+                    or (not has_pins and manual_whole)
+                -- 多字句绝不写入无辅码普通单字（防止 bu/vi/wz/he/de/le 累积单字偏好反杀多字词）；
+                -- 仅单块手动选单字或带辅助码消歧的单字才记入 choices.tsv。
+                local skip=(#tz==2 and not has_aux) and not (token_manual and #blks<=1)
+                if not skip then
+                    keys[key]=token_manual and 3 or 1
+                    caps[key]=token_manual and 1000 or 8
+                    has_any=true
+                end
+            end
+        end
+        if has_any then
+            store:load(true)
+            undo.touch(FILE,store,reindex)
+            for i=#store.entries,1,-1 do
+                local v=store.entries[i]
+                if keys[v.key] then
+                    local cap=caps[v.key] or 8
+                    keys[v.key]=math.max(v.n,math.min(v.n+keys[v.key],cap))
+                    table.remove(store.entries,i)
+                end
+            end
+            for key in records:gmatch("[^\n]+") do
+                if keys[key] then
+                    store.entries[#store.entries+1]={key=key,n=keys[key]}
+                    keys[key]=nil
+                end
+            end
+            store:save()
+            reindex()
         end
     end
-    store:save()
-    reindex()
+    if manual then
+        local words_to_learn=extract_learned_words(bmeta, has_pins)
+        for _,w in ipairs(words_to_learn) do
+            learned.put(w.z, w.text)
+        end
+    end
 end
 
 local function clear(ctx)
     for i=1,9 do
-        for _,part in ipairs({"proof","text","score","tree","readings","pairs"}) do
+        for _,part in ipairs({"proof","text","score","tree","readings","pairs","blocks"}) do
             ctx:set_property("nova_ps_"..part.."_"..i,"")
         end
     end
-    for _,k in ipairs({"nova_ps_focus","nova_ps_pins","nova_ps_pick","nova_cursor","nova_tree_input",
+    for _,part in ipairs({"proof","text","tree","blocks"}) do
+        ctx:set_property("nova_ps_"..part.."_mem","")
+    end
+    for _,k in ipairs({"nova_ps_focus","nova_ps_focus_next","nova_ps_pins","nova_ps_soft_pins","nova_ps_pick",
+            "nova_cursor","nova_jump_before","nova_qp_click","nova_tree_input","nova_raw_str",
             "nova_tree","nova_ps_mode","nova_ps_focus_text","nova_ps_proposals","nova_ps_count",
-            "nova_ps_query","nova_ps_mask","nova_ps_prefill","nova_ps_manual","nova_ps_locks","nova_ps_tail_word","nova_alt_label_start"}) do
+            "nova_ps_query","nova_ps_mask","nova_ps_prefill","nova_ps_manual","nova_ps_locks",
+            "nova_ps_tail_word","nova_alt_label_start","nova_ps_page","nova_list",
+            "nova_ps_mem_settled","nova_ps_mem_bytes","nova_ps_mem_prefix","nova_ps_mem_readings",
+            "nova_ps_mem_tree","nova_ps_mem_blocks","nova_ps_mem_shadow","nova_ps_mem_aligned",
+            "nova_ps_orange_spans"}) do
         ctx:set_property(k,"")
     end
 end
 M.clear=clear
 
-local function pins(ctx)
+local function parse_pins_prop(ctx,prop,is_soft)
     local out={}
-    for a,b,ch in ctx:get_property("nova_ps_pins"):gmatch("(%d+):(%d+):([^\n]+)") do
-        out[tonumber(a)]={to=tonumber(b),text=ch}
+    for a,b,ch in (ctx:get_property(prop) or ""):gmatch("(%d+):(%d+):([^\n]+)") do
+        out[tonumber(a)]={to=tonumber(b),text=ch,soft=is_soft or false}
+    end
+    return out
+end
+
+local function save_pins_prop(ctx,prop,selected)
+    local lines={}
+    for a,v in pairs(selected) do lines[#lines+1]=a..":"..v.to..":"..v.text end
+    table.sort(lines)
+    ctx:set_property(prop,table.concat(lines,"\n"))
+end
+
+local function pins(ctx)
+    return parse_pins_prop(ctx,"nova_ps_pins",false)
+end
+
+local function soft_pins(ctx, raw)
+    if (ctx:get_property("nova_ps_pins") or "") == "" then return {} end
+    local out = {}
+    for a, b, keys, ch in (ctx:get_property("nova_ps_soft_pins") or ""):gmatch("(%d+):(%d+):([^:\n]*):([^\n]+)") do
+        local ia, ib = tonumber(a), tonumber(b)
+        if not raw or raw:sub(ia + 1, ib) == keys then
+            out[ia] = { to = ib, keys = keys, text = ch, soft = true }
+        end
     end
     return out
 end
 
 local function save(ctx,selected)
+    save_pins_prop(ctx,"nova_ps_pins",selected)
+end
+
+local function save_soft(ctx,selected,raw)
     local lines={}
-    for a,v in pairs(selected) do lines[#lines+1]=a..":"..v.to..":"..v.text end
+    for a,v in pairs(selected) do
+        local keys = v.keys or (raw and raw:sub(a + 1, v.to)) or ""
+        lines[#lines+1] = a..":"..v.to..":"..keys..":"..v.text
+    end
     table.sort(lines)
-    ctx:set_property("nova_ps_pins",table.concat(lines,"\n"))
+    ctx:set_property("nova_ps_soft_pins",table.concat(lines,"\n"))
+end
+
+local function merged_pins(ctx, raw)
+    local hard=pins(ctx)
+    if next(hard) == nil then return hard end
+    local soft=soft_pins(ctx, raw)
+    local out={}
+    for a,v in pairs(soft) do
+        local overlap=false
+        for ha,hv in pairs(hard) do
+            if a<hv.to and v.to>ha then overlap=true;break end
+        end
+        if not overlap then out[a]=v end
+    end
+    for a,v in pairs(hard) do out[a]=v end
+    return out
 end
 
 local COLUMN_ALTS = 4
@@ -124,16 +398,69 @@ local function span_z(path, first, last)
     return table.concat(parts)
 end
 
-local function tree(ctx,layout,raw,p,paths,focus)
+-- 三段融合候选列（去重排成一条连续列表，供词块展开与树内分页）：
+--   1. 第一段：模型上下文竞争词（软错键 / 强竞争词 / 竞争词）；
+--   2. 第二段：个人学词与词典同长真词（严格遵守辅码约束）；
+--   3. 第三段：多字词块的前缀短词（len-1..2）与首字单字（严格遵守前缀辅码约束，带精确局部坐标 from..to）。
+local function collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rivals)
+    local seen_same = { [w.text] = true }
+    local seen_span = { [w.text .. "\0" .. w.from .. "\0" .. w.to] = true }
+    local alt_items = {}
+    local function push_item(text, from_pos, to_pos)
+        local key = text .. "\0" .. from_pos .. "\0" .. to_pos
+        if seen_span[key] then return false end
+        seen_span[key] = true
+        if from_pos == w.from and to_pos == w.to then seen_same[text] = true end
+        alt_items[#alt_items + 1] = { text = text, from = from_pos, to = to_pos }
+        return true
+    end
+    -- 第一段：模型上下文竞争词（含软错键）
+    if soft_alts and soft_alts[k] then
+        for _, item in ipairs(soft_alts[k]) do
+            if #alt_items >= MAX_SAME_LEN_ALTS then break end
+            push_item(item.text, item.from, item.to)
+        end
+    end
+    for _, sub in ipairs(real_rivals[k] or {}) do
+        if #alt_items >= MAX_SAME_LEN_ALTS then break end
+        push_item(sub, w.from, w.to)
+    end
+    for _, sub in ipairs(rivals[k] or {}) do
+        if #alt_items >= MAX_SAME_LEN_ALTS then break end
+        push_item(sub, w.from, w.to)
+    end
+    -- 第二段：个人学词、主词典、人名与扩展词库同长真词（忽略 pin，严格保留辅码）
+    if #alt_items < MAX_SAME_LEN_ALTS then
+        for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen_same, MAX_SAME_LEN_ALTS - #alt_items, true)) do
+            push_item(sub, w.from, w.to)
+        end
+    end
+    -- 第三段：多字词块无缝衔接前缀短词（len-1..2）与首字单字
+    if w.last > w.first then
+        for sub_len = (w.last - w.first), 1, -1 do
+            if #alt_items >= MAX_FUSED_ALTS then break end
+            local sub_last = w.first + sub_len - 1
+            local sub_edge = p.blocks[sub_last] and p.blocks[sub_last].edge
+            if sub_edge then
+                local sub_to = sub_edge.to
+                local per_cap = (sub_len == 1) and 24 or 16
+                local rem = math.min(per_cap, MAX_FUSED_ALTS - #alt_items)
+                if rem > 0 then
+                    for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, sub_last, nil, rem, true)) do
+                        push_item(sub, w.from, sub_to)
+                    end
+                end
+            end
+        end
+    end
+    return alt_items
+end
+
+local function analyze_path(layout, raw, p, paths)
     local words = decode.segment_words(p, raw)
     local n_words = #words
-    local overview_mode = ctx and (ctx:get_property("nova_overview_mode") or "") or ""
-    local overview_allowed = overview_mode ~= "off" and overview_mode ~= "focus_only"
-    -- 收集各词块来自竞争整句（前 8 条，忽略第 9 条手选续写噪声）的局部替换词，并区分真词与低分噪声。
-    local rivals, real_rivals = {}, {}
-    local cross_len = {}
+    local rivals, real_rivals, cross_len = {}, {}, {}
     local n_chars = #p.blocks
-    local has_sep = raw:find("'", 1, true) ~= nil
     local own_freqs = {}
     for k, w in ipairs(words) do
         own_freqs[k] = decode.word_freq(w.z, w.text)
@@ -144,11 +471,9 @@ local function tree(ctx,layout,raw,p,paths,focus)
         if other ~= p then
             local gap = (p.score or 0) - (other.score or 0)
             if #other.blocks ~= n_chars or other.tail ~= p.tail then
-                -- 仅对单块短词保留有竞争力的异长候选，过滤极低分保底路径。
                 if n_words == 1 and gap <= 6.0 then
                     cross_len[#cross_len + 1] = other
                 elseif n_words >= 2 and other.tail == p.tail and gap <= 3.5 then
-                    -- 多词长句中的高分异长读法（如某 4 键词块解成 1 字双辅）：按字节区间挂到对应词块，绝不污染成整句列表。
                     for k, w in ipairs(words) do
                         local a, b
                         for j, ob in ipairs(other.blocks) do
@@ -217,9 +542,18 @@ local function tree(ctx,layout,raw,p,paths,focus)
             end
         end
     end
-
-    -- 双拼 explicit 弱软错键：孤立低频单字若经换序/邻键可与邻块成高频多字真词，仅挂橙块局部备选，不抢首选。
     local soft_alts = decode.soft_typo_alts(layout, raw, p, words)
+    return words, rivals, real_rivals, cross_len, soft_alts
+end
+
+local function tree(ctx,layout,raw,p,paths,focus)
+    local words, rivals, real_rivals, cross_len, soft_alts = analyze_path(layout, raw, p, paths)
+    local n_words = #words
+    local overview_mode = ctx and (ctx:get_property("nova_overview_mode") or "") or ""
+    local overview_allowed = overview_mode ~= "off" and overview_mode ~= "focus_only"
+    local n_chars = #p.blocks
+    local has_sep = raw:find("'", 1, true) ~= nil
+    local max_scan = math.min(8, #paths)
 
     -- 仅对多词长句中存在真实竞争词或弱软错键备选的未固定块标橙（u）；单块短词（如 你/你好/我更/其中）保持平静蓝块。
     local last_pinned = 0
@@ -385,37 +719,43 @@ local function tree(ctx,layout,raw,p,paths,focus)
                 end
                 if #alts > 0 then overview_idx, overview_alts = 1, alts end
             else
-                -- 多词长句：从最后一个已选词块右边起，挑最左 1 个真实分歧或弱软错键的橙块挂局部词备选（最多 COLUMN_ALTS 条）。
-                for k = last_pinned + 1, n_words do
-                    local has_rivals = real_rivals[k] and #real_rivals[k] > 0
-                    local has_soft = soft_alts and soft_alts[k] and #soft_alts[k] > 0
-                    if words[k].uncertain and (has_rivals or has_soft) then
-                        local w = words[k]
-                        local seen = { [w.text] = true }
-                        local alts = {}
-                        if has_soft then
-                            for _, item in ipairs(soft_alts[k]) do
-                                if not seen[item.text] and #alts < COLUMN_ALTS then
-                                    seen[item.text] = true
-                                    alts[#alts + 1] = item
+                -- 多词长句：优先从最后一个已选词块右边起挑最左 1 个橙块挂备选；若右侧均已固定而左侧仍有橙块，回退扫描左侧。
+                local function pick_overview(first_k, last_k)
+                    for k = first_k, last_k do
+                        local has_rivals = real_rivals[k] and #real_rivals[k] > 0
+                        local has_soft = soft_alts and soft_alts[k] and #soft_alts[k] > 0
+                        if words[k].uncertain and (has_rivals or has_soft) then
+                            local w = words[k]
+                            local seen = { [w.text] = true }
+                            local alts = {}
+                            if has_soft then
+                                for _, item in ipairs(soft_alts[k]) do
+                                    if not seen[item.text] and #alts < COLUMN_ALTS then
+                                        seen[item.text] = true
+                                        alts[#alts + 1] = item
+                                    end
                                 end
                             end
-                        end
-                        if has_rivals then
-                            for _, sub in ipairs(real_rivals[k]) do
-                                if not seen[sub] and #alts < COLUMN_ALTS then
-                                    seen[sub] = true
+                            if has_rivals then
+                                for _, sub in ipairs(real_rivals[k]) do
+                                    if not seen[sub] and #alts < COLUMN_ALTS then
+                                        seen[sub] = true
+                                        alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
+                                    end
+                                end
+                            end
+                            if #alts < COLUMN_ALTS then
+                                for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, COLUMN_ALTS - #alts)) do
                                     alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
                                 end
                             end
+                            if #alts > 0 then overview_idx, overview_alts = k, alts; return true end
                         end
-                        if #alts < COLUMN_ALTS then
-                            for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, COLUMN_ALTS - #alts)) do
-                                alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
-                            end
-                        end
-                        if #alts > 0 then overview_idx, overview_alts = k, alts; break end
                     end
+                    return false
+                end
+                if not pick_overview(last_pinned + 1, n_words) and last_pinned > 1 then
+                    pick_overview(1, last_pinned - 1)
                 end
             end
         end
@@ -441,35 +781,19 @@ local function tree(ctx,layout,raw,p,paths,focus)
             or (#code_parts[1] ~= 2 and (code_parts[1] .. " ") or code_parts[1])
         local row = { flag, w.from, w.to, code_col, w.text .. SEP }
         if selected then
-            -- 焦点词块：先列弱软错键纠错词与竞争词，再用词典同音词补齐（最多 8 条）。
-            local seen = { [w.text] = true }
-            local alt_items = {}
-            if soft_alts and soft_alts[k] then
-                for _, item in ipairs(soft_alts[k]) do
-                    if not seen[item.text] and #alt_items < 8 then
-                        seen[item.text] = true
-                        alt_items[#alt_items + 1] = item
-                    end
-                end
+            -- 焦点词块：三段融合候选列（模型竞争词 → 个人学词与词典同长词 → 前缀短词与首字单字），每页 8 条并标 p<页>/<总页>。
+            local all_alts = collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rivals)
+            local total_pages = math.max(1, math.ceil(#all_alts / PAGE_SIZE))
+            local p_idx, p_focus, p_raw = (ctx and ctx:get_property("nova_ps_page") or ""):match("^(%d+):(%d+):(.*)$")
+            local page = (tonumber(p_focus) == focus and p_raw == raw)
+                and math.min(tonumber(p_idx) or 0, total_pages - 1) or 0
+            if total_pages > 1 then
+                row[1] = row[1] .. "p" .. (page + 1) .. "/" .. total_pages
             end
-            for _, sub in ipairs(real_rivals[k] or {}) do
-                if not seen[sub] and #alt_items < 8 then
-                    seen[sub] = true
-                    alt_items[#alt_items + 1] = { text = sub, from = w.from, to = w.to }
-                end
-            end
-            for _, sub in ipairs(rivals[k] or {}) do
-                if not seen[sub] and #alt_items < 8 then
-                    seen[sub] = true
-                    alt_items[#alt_items + 1] = { text = sub, from = w.from, to = w.to }
-                end
-            end
-            if #alt_items < 8 then
-                for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, 8 - #alt_items)) do
-                    alt_items[#alt_items + 1] = { text = sub, from = w.from, to = w.to }
-                end
-            end
-            for _, item in ipairs(alt_items) do
+            local start_i = page * PAGE_SIZE + 1
+            local end_i = math.min(#all_alts, (page + 1) * PAGE_SIZE)
+            for j = start_i, end_i do
+                local item = all_alts[j]
                 row[#row + 1] = table.concat({ item.text, "", item.to, item.from }, SEP)
             end
         elseif overview and overview_alts then
@@ -859,19 +1183,23 @@ end
 
 -- 将简拼切分拆为完整音节段与简拼段，分段解码（支持 pins 与邻字整词吸收）后确定性合成为完整路径。
 local function compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, preference)
-    local runs = {}
+    local runs, raw_runs = {}, {}
     for _, u in ipairs(unit_ranges) do
         local last = runs[#runs]
         if last and last.is_abbr == u.is_abbr then
             last.units[#last.units + 1] = u
+            raw_runs[#raw_runs].units[#raw_runs[#raw_runs].units + 1] = u
         else
             runs[#runs + 1] = { is_abbr = u.is_abbr, units = { u } }
+            raw_runs[#raw_runs + 1] = { is_abbr = u.is_abbr, units = { u } }
         end
     end
     -- 简拼段向左右吸收相邻完整音节以组成词典整词：
     -- 1) 优先三向整词（如 wei + sh + me -> 为什么）；
     -- 2) 其次右向整词（如 zai + sh + me -> 在 + 什么，优于 在世/再说 + 么）；
     -- 3) 最后左向整词（如 zhong + gr -> 中国人）。
+    -- 若发生吸收，同时保留未吸收版本参与候选合并，避免生僻跨界词拆坏完整双字词（如 ztfengding -> 主体封顶）。
+    local did_absorb = false
     local i = 1
     while i <= #runs do
         local r = runs[i]
@@ -899,11 +1227,13 @@ local function compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, prefe
                 if #hits > 0 then absorbed_left = true end
             end
             if absorbed_right then
+                did_absorb = true
                 r.units[#r.units + 1] = right_u
                 table.remove(nxt.units, 1)
                 if #nxt.units == 0 then table.remove(runs, i + 1) end
             end
             if absorbed_left then
+                did_absorb = true
                 table.insert(r.units, 1, left_u)
                 prev.units[#prev.units] = nil
                 if #prev.units == 0 then
@@ -915,158 +1245,194 @@ local function compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, prefe
         i = i + 1
     end
 
-    -- 简拼段若内部有用户 pin，先按 pin 拆成固定子段与未固定子段。
-    local expanded_runs = {}
-    local function split_abbr_by_pins(run_units)
-        local seg_from = run_units[1].from
-        local seg_to = run_units[#run_units].to
-        local pin_list = {}
-        for a, v in pairs(cur_pins or {}) do
-            if a >= seg_from and v.to <= seg_to then
-                pin_list[#pin_list + 1] = { from = a, to = v.to, text = v.text }
-            end
-        end
-        if #pin_list == 0 then
-            expanded_runs[#expanded_runs + 1] = { is_abbr = true, units = run_units }
-            return
-        end
-        table.sort(pin_list, function(x, y) return x.from < y.from end)
-        local cur_slice = {}
-        local u_idx = 1
-        while u_idx <= #run_units do
-            local matched_pin, end_idx
-            for _, pn in ipairs(pin_list) do
-                if pn.from == run_units[u_idx].from then
-                    for k = u_idx, #run_units do
-                        if run_units[k].to == pn.to then matched_pin, end_idx = pn, k; break end
-                    end
-                    if matched_pin then break end
-                end
-            end
-            if matched_pin then
-                if #cur_slice > 0 then
-                    expanded_runs[#expanded_runs + 1] = { is_abbr = true, units = cur_slice }
-                    cur_slice = {}
-                end
-                local sub = {}
-                for k = u_idx, end_idx do sub[#sub + 1] = run_units[k] end
-                expanded_runs[#expanded_runs + 1] = { is_pin = true, pin = matched_pin, units = sub }
-                u_idx = end_idx + 1
-            else
-                cur_slice[#cur_slice + 1] = run_units[u_idx]
-                u_idx = u_idx + 1
-            end
-        end
-        if #cur_slice > 0 then
-            expanded_runs[#expanded_runs + 1] = { is_abbr = true, units = cur_slice }
-        end
-    end
-    for _, r in ipairs(runs) do
-        if r.is_abbr then split_abbr_by_pins(r.units)
-        else expanded_runs[#expanded_runs + 1] = r end
-    end
-
-    local gid_state = { next = 0 }
-    local seg_opts = {}
-    for _, r in ipairs(expanded_runs) do
-        local seg_from = r.units[1].from
-        local seg_to = r.units[#r.units].to
-        if r.is_pin then
-            local pn = r.pin
-            local ulen = utf8.len(pn.text) or 0
-            local blocks
-            if ulen == #r.units then
-                gid_state.next = gid_state.next + 1
-                local gids = {}
-                for k = 1, #r.units do gids[k] = gid_state.next end
-                blocks = make_jp_blocks(r.units, pn.text, gids, true)
-            else
-                blocks = { {
-                    edge = {
-                        from = pn.from, to = pn.to, py_len = pn.to - pn.from, z = "--",
-                        aux = "", force = true, slash = false, typo = false,
-                        pin = pn.text, span_pin = true, chars = { { pn.text, 1000000 } },
-                    },
-                    text = pn.text,
-                } }
-            end
-            seg_opts[#seg_opts + 1] = { { text = pn.text, blocks = blocks, score = 0 } }
-        elseif not r.is_abbr then
-            local sub_raw = raw:sub(seg_from + 1, seg_to)
-            local sub_pins = {}
+    local function eval_runs(run_list)
+        -- 简拼段若内部有用户 pin，先按 pin 拆成固定子段与未固定子段。
+        local expanded_runs = {}
+        local function split_abbr_by_pins(run_units)
+            local seg_from = run_units[1].from
+            local seg_to = run_units[#run_units].to
+            local pin_list = {}
             for a, v in pairs(cur_pins or {}) do
                 if a >= seg_from and v.to <= seg_to then
-                    sub_pins[a - seg_from] = { to = v.to - seg_from, text = v.text }
+                    pin_list[#pin_list + 1] = { from = a, to = v.to, text = v.text }
                 end
             end
-            local sub_paths, sub_cov = decode.decode(layout, sub_raw, sub_pins, preference, {})
-            if sub_cov ~= #sub_raw or not sub_paths or #sub_paths == 0 then return nil end
-            local opts = {}
-            for idx = 1, math.min(4, #sub_paths) do
-                local sp = sub_paths[idx]
-                local shifted = {}
-                for j, b in ipairs(sp.blocks) do
-                    local oe = b.edge
-                    local ne = {}
-                    for ek, ev in pairs(oe) do ne[ek] = ev end
-                    ne.from = oe.from + seg_from
-                    ne.to = oe.to + seg_from
-                    shifted[j] = { edge = ne, text = b.text }
+            if #pin_list == 0 then
+                expanded_runs[#expanded_runs + 1] = { is_abbr = true, units = run_units }
+                return
+            end
+            table.sort(pin_list, function(x, y) return x.from < y.from end)
+            local cur_slice = {}
+            local u_idx = 1
+            while u_idx <= #run_units do
+                local matched_pin, end_idx
+                for _, pn in ipairs(pin_list) do
+                    if pn.from == run_units[u_idx].from then
+                        for k = u_idx, #run_units do
+                            if run_units[k].to == pn.to then matched_pin, end_idx = pn, k; break end
+                        end
+                        if matched_pin then break end
+                    end
                 end
-                opts[#opts + 1] = {
-                    text = sp.text, blocks = shifted,
-                    score = sp.score - sub_paths[1].score,
-                }
+                if matched_pin then
+                    if #cur_slice > 0 then
+                        expanded_runs[#expanded_runs + 1] = { is_abbr = true, units = cur_slice }
+                        cur_slice = {}
+                    end
+                    local sub = {}
+                    for k = u_idx, end_idx do sub[#sub + 1] = run_units[k] end
+                    expanded_runs[#expanded_runs + 1] = { is_pin = true, pin = matched_pin, units = sub }
+                    u_idx = end_idx + 1
+                else
+                    cur_slice[#cur_slice + 1] = run_units[u_idx]
+                    u_idx = u_idx + 1
+                end
             end
-            seg_opts[#seg_opts + 1] = opts
-        else
-            local parts = {}
-            for _, u in ipairs(r.units) do parts[#parts + 1] = u.z end
-            local hits = jp_query(tr, table.concat(parts), #r.units, 8, false)
-            if #hits == 0 then return nil end
-            local opts = {}
-            for idx, h in ipairs(hits) do
-                local gids = assign_jp_groups(tr, r.units, h.text, gid_state)
-                opts[#opts + 1] = {
-                    text = h.text,
-                    blocks = make_jp_blocks(r.units, h.text, gids, false),
-                    score = -0.3 * (idx - 1),
-                }
+            if #cur_slice > 0 then
+                expanded_runs[#expanded_runs + 1] = { is_abbr = true, units = cur_slice }
             end
-            seg_opts[#seg_opts + 1] = opts
         end
+        for _, r in ipairs(run_list) do
+            if r.is_abbr then split_abbr_by_pins(r.units)
+            else expanded_runs[#expanded_runs + 1] = r end
+        end
+
+        local gid_state = { next = 0 }
+        local seg_opts = {}
+        for _, r in ipairs(expanded_runs) do
+            local seg_from = r.units[1].from
+            local seg_to = r.units[#r.units].to
+            if r.is_pin then
+                local pn = r.pin
+                local ulen = utf8.len(pn.text) or 0
+                local blocks
+                if ulen == #r.units then
+                    gid_state.next = gid_state.next + 1
+                    local gids = {}
+                    for k = 1, #r.units do gids[k] = gid_state.next end
+                    blocks = make_jp_blocks(r.units, pn.text, gids, true)
+                else
+                    blocks = { {
+                        edge = {
+                            from = pn.from, to = pn.to, py_len = pn.to - pn.from, z = "--",
+                            aux = "", force = true, slash = false, typo = false,
+                            pin = pn.text, span_pin = true, chars = { { pn.text, 1000000 } },
+                        },
+                        text = pn.text,
+                    } }
+                end
+                seg_opts[#seg_opts + 1] = { { text = pn.text, blocks = blocks, score = 0 } }
+            elseif not r.is_abbr then
+                local sub_raw = raw:sub(seg_from + 1, seg_to)
+                local sub_pins = {}
+                for a, v in pairs(cur_pins or {}) do
+                    if a >= seg_from and v.to <= seg_to then
+                        sub_pins[a - seg_from] = { to = v.to - seg_from, text = v.text }
+                    end
+                end
+                local sub_paths, sub_cov = decode.decode(layout, sub_raw, sub_pins, preference, {})
+                if sub_cov ~= #sub_raw or not sub_paths or #sub_paths == 0 then return nil end
+                local opts = {}
+                for idx = 1, math.min(4, #sub_paths) do
+                    local sp = sub_paths[idx]
+                    local shifted = {}
+                    for j, b in ipairs(sp.blocks) do
+                        local oe = b.edge
+                        local ne = {}
+                        for ek, ev in pairs(oe) do ne[ek] = ev end
+                        ne.from = oe.from + seg_from
+                        ne.to = oe.to + seg_from
+                        shifted[j] = { edge = ne, text = b.text }
+                    end
+                    opts[#opts + 1] = {
+                        text = sp.text, blocks = shifted,
+                        score = sp.score - sub_paths[1].score,
+                    }
+                end
+                seg_opts[#seg_opts + 1] = opts
+            else
+                local parts = {}
+                for _, u in ipairs(r.units) do parts[#parts + 1] = u.z end
+                local hits = jp_query(tr, table.concat(parts), #r.units, 8, false)
+                if #hits == 0 then return nil end
+                local opts = {}
+                for idx, h in ipairs(hits) do
+                    local gids = assign_jp_groups(tr, r.units, h.text, gid_state)
+                    opts[#opts + 1] = {
+                        text = h.text,
+                        blocks = make_jp_blocks(r.units, h.text, gids, false),
+                        score = -0.3 * (idx - 1),
+                    }
+                end
+                seg_opts[#seg_opts + 1] = opts
+            end
+        end
+
+        local b_list = { { text = "", blocks = {}, score = 0 } }
+        for _, opts in ipairs(seg_opts) do
+            local nxt = {}
+            for _, base in ipairs(b_list) do
+                for _, opt in ipairs(opts) do
+                    local blks = {}
+                    for _, b in ipairs(base.blocks) do blks[#blks + 1] = b end
+                    for _, b in ipairs(opt.blocks) do blks[#blks + 1] = b end
+                    nxt[#nxt + 1] = {
+                        text = base.text .. opt.text,
+                        blocks = blks,
+                        score = base.score + opt.score,
+                    }
+                end
+            end
+            table.sort(nxt, function(a, b)
+                if a.score ~= b.score then return a.score > b.score end
+                return a.text < b.text
+            end)
+            local pruned, seen = {}, {}
+            for _, item in ipairs(nxt) do
+                if not seen[item.text] then
+                    seen[item.text] = true
+                    pruned[#pruned + 1] = item
+                    if #pruned >= 8 then break end
+                end
+            end
+            b_list = pruned
+            if #b_list == 0 then return nil end
+        end
+        return b_list
     end
 
-    local beam = { { text = "", blocks = {}, score = 0 } }
-    for _, opts in ipairs(seg_opts) do
-        local nxt = {}
-        for _, base in ipairs(beam) do
-            for _, opt in ipairs(opts) do
-                local blks = {}
-                for _, b in ipairs(base.blocks) do blks[#blks + 1] = b end
-                for _, b in ipairs(opt.blocks) do blks[#blks + 1] = b end
-                nxt[#nxt + 1] = {
-                    text = base.text .. opt.text,
-                    blocks = blks,
-                    score = base.score + opt.score,
-                }
+    local beam = eval_runs(runs)
+    if did_absorb then
+        local raw_beam = eval_runs(raw_runs)
+        if raw_beam and #raw_beam > 0 then
+            local pruned, seen = {}, {}
+            local function take(list, quota, penalty)
+                local n = 0
+                for _, item in ipairs(list or {}) do
+                    if not seen[item.text] then
+                        seen[item.text] = true
+                        pruned[#pruned + 1] = penalty == 0 and item or {
+                            text = item.text,
+                            blocks = item.blocks,
+                            score = item.score - penalty,
+                        }
+                        n = n + 1
+                        if n >= quota or #pruned >= 8 then break end
+                    end
+                end
             end
+            take(beam, 4, 0)
+            take(raw_beam, 4, 0.05)
+            if #pruned < 8 then take(beam, 8, 0) end
+            if #pruned < 8 then take(raw_beam, 8, 0.05) end
+            table.sort(pruned, function(a, b)
+                if a.score ~= b.score then return a.score > b.score end
+                return a.text < b.text
+            end)
+            beam = pruned
         end
-        table.sort(nxt, function(a, b)
-            if a.score ~= b.score then return a.score > b.score end
-            return a.text < b.text
-        end)
-        local pruned, seen = {}, {}
-        for _, item in ipairs(nxt) do
-            if not seen[item.text] then
-                seen[item.text] = true
-                pruned[#pruned + 1] = item
-                if #pruned >= 8 then break end
-            end
-        end
-        beam = pruned
-        if #beam == 0 then return nil end
     end
+    if not beam or #beam == 0 then return nil end
 
     local out = {}
     for _, item in ipairs(beam) do
@@ -1212,6 +1578,213 @@ local function query_jianpin(env, ctx, layout, raw, paths, covered, cur_pins, pr
     return combined, #raw, true
 end
 
+local function cursor_to_word(words, cursor, before)
+    if #words == 0 then return 0 end
+    local pos = math.max(cursor - (before and 0 or 1), 0)
+    for k, w in ipairs(words) do
+        if pos >= w.from and pos < w.to then return k end
+    end
+    if cursor <= words[1].from then return 1 end
+    return #words
+end
+
+local function effective_mem_n(ctx)
+    local prop = ctx:get_property("nova_ps_mem_n") or ""
+    if prop ~= "" then return tonumber(prop) or 0 end
+    local style = ctx:get_property("nova_lm_input_style") or ""
+    if style == "pick_at_end" then return 0 end
+    local fix = tonumber(ctx:get_property("nova_lm_auto_fix")) or 0
+    if fix >= 1 and fix <= 8 then return fix end
+    return 2
+end
+
+local function splice_mem_path(prev_path, shadow_path, aligned, raw)
+    if not prev_path or not shadow_path or aligned <= 0
+        or aligned > #prev_path.blocks or aligned >= #shadow_path.blocks then
+        return nil
+    end
+    local blocks, texts = {}, {}
+    for j = 1, aligned do
+        blocks[j] = prev_path.blocks[j]
+        texts[j] = blocks[j].text
+    end
+    for j = aligned + 1, #shadow_path.blocks do
+        blocks[j] = shadow_path.blocks[j]
+        texts[j] = blocks[j].text
+    end
+    local full = table.concat(texts)
+    return {
+        blocks = blocks,
+        text = full,
+        tail = shadow_path.tail or "",
+        score = shadow_path.score or 0,
+        prev = {},
+        token = { text = full, z = "", raw = raw },
+        is_mem = true,
+    }
+end
+
+local function collect_long_token_spans(p)
+    local spans = {}
+    local cur = p
+    local at = #(p and p.blocks or {})
+    while cur and cur.token and cur.token.edges and at > 0 do
+        local n = #cur.token.edges
+        local first = at - n + 1
+        if first >= 1 and n > 4 then
+            spans[#spans + 1] = { first = first, last = at }
+        end
+        at = first - 1
+        cur = cur.prev
+    end
+    return spans
+end
+
+local function clear_mem_props(ctx)
+    for i = 1, 8 do ctx:set_property("nova_ps_mem_z_" .. i, "") end
+    for _, k in ipairs({
+        "nova_ps_mem_settled", "nova_ps_mem_bytes", "nova_ps_mem_prefix",
+        "nova_ps_mem_readings", "nova_ps_mem_tree", "nova_ps_mem_blocks",
+        "nova_ps_mem_shadow", "nova_ps_mem_aligned", "nova_ps_orange_spans",
+        "nova_ps_tree_mem", "nova_ps_text_mem", "nova_ps_blocks_mem", "nova_ps_proof_mem",
+    }) do
+        ctx:set_property(k, "")
+    end
+end
+
+local function block_readings_for_mem(p)
+    if not p or not p.blocks or #p.blocks == 0 then return "" end
+    local out = {}
+    for i, b in ipairs(p.blocks) do
+        local e = b.edge
+        out[i] = (e and not e.pin and not e.jp and e.z and e.z:match("^[a-z][a-z]$")) and e.z or "--"
+    end
+    return table.concat(out)
+end
+
+local function path_clean_for_mem(p)
+    if not p or p.tail ~= "" or p.is_jp or p.cross_suffix or not p.blocks or #p.blocks == 0 then
+        return false
+    end
+    for _, b in ipairs(p.blocks) do
+        local e = b.edge
+        if not e or e.typo or e.soft or e.jp then return false end
+    end
+    return true
+end
+
+local function prepare_display_memory(ctx, raw, prev_disp, base, mem_n)
+    if mem_n <= 0 or not prev_disp or not prev_disp.path or not base or base.tail ~= "" then return end
+    local prev_p = prev_disp.path
+    local pb, cb = prev_p.blocks, base.blocks
+    if not pb or not cb or #pb < 2 or #cb < 2 then return end
+    -- 同长度延长（如全拼展开音节）仍保住未触及的稳定前文，不归零（对齐 Stock std::min(last_top, n-1)）。
+    local raw_settled = math.min(#pb, #cb - 1)
+    local settled = raw_settled > mem_n and (raw_settled - mem_n) or 0
+    if settled <= 0 then return end
+    for i = 1, settled do
+        local pe, ce = pb[i].edge, cb[i].edge
+        if not pe or not ce or pe.from ~= ce.from or pe.to ~= ce.to
+            or pe.z ~= ce.z or (pe.aux or "") ~= (ce.aux or "") then
+            settled = i - 1
+            break
+        end
+    end
+    if settled <= 0 then return end
+    local prev_words = prev_disp.words or decode.segment_words(prev_p, prev_disp.raw)
+    local cur_words = decode.segment_words(base, raw)
+    local prev_long = collect_long_token_spans(prev_p)
+    local cur_long = collect_long_token_spans(base)
+    local function chars_equal(a, b)
+        for k = a, b do
+            if pb[k].text ~= cb[k].text then return false end
+        end
+        return true
+    end
+    while settled > 0 do
+        local nc = settled
+        for _, w in ipairs(prev_words) do
+            if w.first <= nc and nc < w.last then
+                if w.last > #cb or not chars_equal(nc + 1, w.last) then
+                    nc = math.min(nc, w.first - 1)
+                end
+            end
+        end
+        for _, w in ipairs(cur_words) do
+            if w.first <= nc and nc < w.last then
+                if not chars_equal(w.first, nc) then
+                    nc = math.min(nc, w.first - 1)
+                end
+            end
+        end
+        for _, sp in ipairs(prev_long) do
+            if sp.first <= nc and nc < sp.last then
+                if sp.last > #cb or not chars_equal(nc + 1, sp.last) then
+                    nc = math.min(nc, sp.first - 1)
+                end
+            end
+        end
+        for _, sp in ipairs(cur_long) do
+            if sp.first <= nc and nc < sp.last then
+                if not chars_equal(sp.first, nc) then
+                    nc = math.min(nc, sp.first - 1)
+                end
+            end
+        end
+        if nc == settled then break end
+        settled = nc
+    end
+    if settled <= 0 then return end
+    -- 严格对齐到 prev_words 整词词界，确保树行与 block_meta 可逐词无损拼接。
+    local cut_words = {}
+    local aligned = 0
+    for _, w in ipairs(prev_words) do
+        if w.last <= settled then
+            cut_words[#cut_words + 1] = w
+            aligned = w.last
+        else
+            break
+        end
+    end
+    if aligned <= 0 or #cut_words == 0 then return end
+    local prefix_texts, readings_parts, tree_lines, block_lines = {}, {}, {}, {}
+    for i = 1, aligned do
+        prefix_texts[i] = pb[i].text
+        local e = pb[i].edge
+        local rz = (e and not e.pin and not e.jp and e.z and e.z:match("^[a-z][a-z]$")) and e.z or "--"
+        readings_parts[i] = rz
+    end
+    for _, w in ipairs(cut_words) do
+        local code_parts, cparts, zparts = {}, {}, {}
+        local valid_z = true
+        for j = w.first, w.last do
+            local b = pb[j]
+            local e = b.edge
+            local craw = raw:sub(e.from + 1, e.to)
+            code_parts[#code_parts + 1] = craw
+            if not e or e.span_pin or e.jp or not (e.z and e.z:match("^[a-z][a-z]$")) then
+                valid_z = false
+            else
+                cparts[#cparts + 1] = table.concat({ e.z, craw, b.text }, SEP)
+                zparts[#zparts + 1] = e.z
+            end
+        end
+        local code_col = #code_parts > 1 and table.concat(code_parts, " ")
+            or (#code_parts[1] ~= 2 and (code_parts[1] .. " ") or code_parts[1])
+        tree_lines[#tree_lines + 1] = table.concat({ "0a0", w.from, w.to, code_col, w.text .. SEP }, "\t")
+        local wz = valid_z and table.concat(zparts) or ""
+        block_lines[#block_lines + 1] = table.concat({
+            tostring(w.from), tostring(w.to), wz, w.text, "0", table.concat(cparts, REC_SEP),
+        }, "\t")
+    end
+    ctx:set_property("nova_ps_mem_settled", tostring(aligned))
+    ctx:set_property("nova_ps_mem_bytes", tostring(pb[aligned].edge.to))
+    ctx:set_property("nova_ps_mem_prefix", table.concat(prefix_texts))
+    ctx:set_property("nova_ps_mem_readings", table.concat(readings_parts))
+    ctx:set_property("nova_ps_mem_tree", table.concat(tree_lines, "\n"))
+    ctx:set_property("nova_ps_mem_blocks", table.concat(block_lines, "\n"))
+end
+
 -- librime may stop consuming a translation before the last yield. Finish
 -- the entire graph-building frame first: a suspended coroutine should keep
 -- candidate strings, not every old beam, edge and history snapshot.
@@ -1220,37 +1793,78 @@ local function compose(raw,env)
     local layout=decode.layout(ctx)
     if not layout then return end
     if store:load(false) then reindex() end
+    learned.refresh()
     dicts.sync(ctx)
+    if (ctx:get_property("nova_list") or "") ~= "" then
+        ctx:set_property("nova_list", "")
+    end
     local function preference(z,keys,text)
         keys=keys:gsub("/","")
+        local clean_keys=keys:gsub("'","")
+        local has_aux
+        if layout.is_quanpin then
+            has_aux = keys:find("[A-Z`]") ~= nil
+                or (layout.lead and layout.lead ~= "" and keys:find(layout.lead, 1, true) ~= nil)
+        else
+            has_aux = #clean_keys > #z or keys:find("[A-Z`]") ~= nil
+        end
         local prefix=table.concat({layout.name,z,keys},"\t")
         local exact=freq[prefix.."\t"..text] or 0
-        local h=habits[layout.name]
-        local style=0
-        if h and #z==2 and #keys>=3 and #keys<=4 then
-            style=0.35*h[#keys-1]/(16+h[1]+h[2]+h[3])
+        if has_aux then
+            local h=habits[layout.name]
+            local style=0
+            if h and #z==2 and #keys>=3 and #keys<=4 then
+                style=0.35*h[#keys-1]/(16+h[1]+h[2]+h[3])
+            end
+            return 2*math.log(1+exact)+math.min(0.8,0.25*math.log(1+(cuts[prefix] or 0)))+style
         end
-        return 2*math.log(1+exact)+math.min(0.8,0.25*math.log(1+(cuts[prefix] or 0)))+style
+        -- 普通无辅单字绝不在多音节句子里叠加偏好分，避免拆碎词典多字词（如 不+只+为+和 压过 不知为何）。
+        if #z==2 then
+            if #raw<=#keys and exact>0 then
+                return math.min(2.5, math.log(1+exact))
+            end
+            return 0
+        end
+        -- 普通多字词给予有界偏好，保证同长偏好词胜出且绝不拆碎更长整词。
+        return exact>0 and math.min(3.5, 1.4*math.log(1+exact)) or 0
     end
     local stamp=table.concat({layout.name,layout.mode or "",layout.lead or "",
         ctx:get_property("nova_fuzzy") or "",
         ctx:get_property("nova_algebra_dirs") or "",
-        ctx:get_property("nova_ps_pins"),ctx:get_property("nova_plugins_gen") or "",
-        dicts.generation(),revision},"|")
+        ctx:get_property("nova_plugins_gen") or "",
+        dicts.generation(),learned.generation(),revision},"|")
     local old=ctx:get_property("nova_tree_input")
     if env.ps_stamp~=stamp or old=="" then
-        env.ps_history,env.ps_last,env.ps_edit,env.ps_anchor={},nil,nil,nil
+        env.ps_history,env.ps_last,env.ps_edit,env.ps_anchor,env.ps_disp={},nil,nil,nil,nil
         env.ps_stamp=stamp
     end
     local history=env.ps_history
     local prev=env.ps_last
-    if prev and prev.raw==old then
-        local winner=prev.paths[tonumber(ctx:get_property("nova_ps_pick")) or 1]
+    local nav_mem_path,nav_mem_shadow=nil,nil
+    local prev_tree=ctx:get_property("nova_tree") or ""
+    local prev_pick_str=ctx:get_property("nova_ps_pick") or ""
+    local en_replaced=(old~="") and (prev_pick_str=="" or ("\n"..prev_tree):find("\n[01]e")~=nil)
+    if en_replaced then
+        env.ps_disp=nil
+    end
+    if prev and prev.raw==old and not en_replaced then
+        local winner
+        if prev_pick_str=="mem" then
+            local sh_id=tonumber(ctx:get_property("nova_ps_mem_shadow")) or 1
+            local aligned=tonumber(ctx:get_property("nova_ps_mem_aligned")) or 0
+            local sh_path=prev.paths[sh_id]
+            winner=splice_mem_path(env.ps_disp and env.ps_disp.path, sh_path, aligned, old) or prev.paths[1]
+            if raw==old and winner and winner.is_mem then
+                nav_mem_path,nav_mem_shadow=winner,sh_path
+            end
+        else
+            winner=prev.paths[tonumber(prev_pick_str) or 1]
+        end
         if winner then
             -- Only the visible blocks are needed for pending initials. Do
             -- not retain old beam chains after a mid-sentence edit.
             local frame={raw=old,path={text=winner.text,tail=winner.tail,blocks=winner.blocks}}
-            if prev.ranked and #winner.blocks<=63 and decode.is_pure(winner) then
+            if not winner.is_mem and prev.ranked and #winner.blocks<=63 and decode.is_pure(winner) then
                 frame.options={}
                 for i,p in ipairs(prev.paths) do
                     if i>8 then break end
@@ -1258,9 +1872,22 @@ local function compose(raw,env)
                 end
             end
             history[#old]=frame
+            if #raw<#old or raw:sub(1,#old)~=old then
+                env.ps_disp=nil
+            elseif #raw>#old and raw:sub(1,#old)==old and path_clean_for_mem(winner) then
+                env.ps_disp={raw=old,path=winner,words=decode.segment_words(winner,old)}
+            end
         end
+    elseif #raw<#old or raw:sub(1,#old)~=old then
+        env.ps_disp=nil
     end
     local mask=ctx:get_property("nova_ps_locks")
+    if mask~="" or ctx:get_property("nova_ps_pins")~="" or ctx:get_property("nova_ps_soft_pins")~="" then
+        if raw~=old or ctx:get_property("nova_ps_pins")~="" then
+            env.ps_disp=nil
+        end
+    end
+    clear_mem_props(ctx)
     -- 在句中插入再删掉一个键，不应永久丢失该位置之后的前缀证据。
     -- 只保留一个编辑起点，不缓存候选或分数。原键和锁区间都恢复时，
     -- 用原历史重新解码；普通追加和末尾退格不额外复制历史。
@@ -1287,11 +1914,12 @@ local function compose(raw,env)
     end
     local prefix=history[#raw-1]
     local previous=prefix and prefix.raw==raw:sub(1,-2) and prefix.path
-    local cache_stamp=stamp.."|"..mask
+    local pins_sig=(ctx:get_property("nova_ps_pins") or "").."\0"..(ctx:get_property("nova_ps_soft_pins") or "")
+    local cache_stamp=stamp.."|"..mask.."|"..pins_sig
     if env.ps_cache_stamp~=cache_stamp then
         env.ps_cache,env.ps_cache_stamp={},cache_stamp
     end
-    local cur_pins = pins(ctx)
+    local cur_pins = merged_pins(ctx, raw)
     local paths,covered=decode.decode(layout,raw,cur_pins,preference,env.ps_cache,locks(ctx))
     if env.ps_anchor and ctx:get_property("nova_cursor")=="" and #raw>#old
         and raw:sub(1,#old)==old and raw:sub(-1)~="/" and #paths[1].blocks>#env.ps_anchor.blocks then
@@ -1305,7 +1933,10 @@ local function compose(raw,env)
     end
     -- Scores before model proposal/term bonuses, both from this graph.
     local preceding=env.ps_cache.beam[#raw-1]
-    local held=(cross_hit or jp_only) and false or pending(raw,previous,paths,preference,preceding and preceding[1],layout,history)
+    local held=false
+    if not cross_hit and not jp_only then
+        held=pending(raw,previous,paths,preference,preceding and preceding[1],layout,history)
+    end
     local frame
     if not cross_hit and not jp_only and held~=true and covered==#raw then
         frame=decode.expand(ctx,paths,raw,preference,layout,history,env.ps_anchor)
@@ -1328,35 +1959,101 @@ local function compose(raw,env)
     end
     env.ps_last={raw=raw,paths=paths,mask=mask}
     ctx:set_property("nova_ps_tail_word",(not cross_hit and not jp_only and paths[1].token) and paths[1].token.text or "")
+    local focus_next=ctx:get_property("nova_ps_focus_next") or ""
+    local next_at
+    if focus_next~="" then
+        ctx:set_property("nova_ps_focus_next","")
+        local at_s,typed=focus_next:match("^(%d+):(.*)$")
+        if typed==raw then next_at=tonumber(at_s) end
+    end
     local focus=tonumber(ctx:get_property("nova_ps_focus")) or 0
     local saved_focus=focus
-    if focus>0 then
+    local cursor_str=ctx:get_property("nova_cursor") or ""
+    local cursor_num=tonumber(cursor_str)
+    local same_raw=(raw==old)
+    if (focus>0 or (cursor_num and same_raw)) and not next_at then
         local current=ctx:get_property("nova_ps_focus_text")
-        for j,p in ipairs(paths) do
-            if p.text==current then paths[1],paths[j]=p,paths[1];break end
+        if current~="" then
+            local matched=false
+            for j,p in ipairs(paths) do
+                if p.text==current then paths[1],paths[j]=p,paths[1];matched=true;break end
+            end
+            -- 若当前处于显示记忆恢复句（pick == "mem"）并按下 Tab/方向键，把恢复句置顶并保留 shadow 供备选 #1。
+            if not matched and nav_mem_path and nav_mem_path.text==current then
+                table.insert(paths,1,nav_mem_path)
+                if nav_mem_shadow and nav_mem_shadow.text~=current then
+                    local seen_sh=false
+                    for j=2,#paths do
+                        if paths[j].text==nav_mem_shadow.text then
+                            paths[2],paths[j]=paths[j],paths[2]
+                            seen_sh=true; break
+                        end
+                    end
+                    if not seen_sh then table.insert(paths,2,nav_mem_shadow) end
+                end
+                paths[9]=nil
+            end
         end
-        local w_cnt=#decode.segment_words(paths[1], raw)
+    end
+    local words1=decode.segment_words(paths[1], raw)
+    local w_cnt=#words1
+    local derived_from_cursor=false
+    if next_at and w_cnt>0 then
+        local target=w_cnt
+        for k,w in ipairs(words1) do
+            if w.from==next_at then target=k;break end
+            if w.from<=next_at and next_at<w.to then target=k;break end
+        end
+        focus=target
+        saved_focus=target
+        cursor_num=words1[target].to
+        cursor_str=tostring(cursor_num)
+        ctx:set_property("nova_cursor",cursor_str)
+        ctx:set_property("nova_jump_before","")
+    elseif focus>0 then
         if focus>w_cnt then focus=0 end
+    elseif cursor_num and w_cnt>0 then
+        local before=(ctx:get_property("nova_jump_before") or "")==(raw.."|"..cursor_str)
+        focus=cursor_to_word(words1,cursor_num,before)
+        saved_focus=focus
+        derived_from_cursor=true
     end
     local keep_focus=focus>0 and focus
         or (saved_focus>0 and layout.mode=="explicit" and ctx:get_option("english") and saved_focus or 0)
-    -- 简拼合成路径允许进入 GPT-2 整句重排（rank=true），但不写回常规纯音历史帧（env.ps_last.ranked=false）。
-    local rank=held~=true and focus==0 and covered==#raw
-    env.ps_last.ranked=rank and not jp_only and mask=="" and not cross_hit and ctx:get_property("nova_ps_pins")==""
+    -- 导航中（raw 未变且处于聚焦）锁住当前句序不跳变；实际改字（raw ~= old）或无焦点时照常走 GPT-2 整句重排。
+    local navigating=same_raw and (focus>0 or keep_focus>0)
+    local rank=held~=true and not navigating and covered==#raw
+    env.ps_last.ranked=rank and not jp_only and mask=="" and not cross_hit
+        and ctx:get_property("nova_ps_pins")=="" and ctx:get_property("nova_ps_soft_pins")==""
     if env.ps_last.ranked then continuation(ctx,raw,paths,frame) end
+    if rank and not jp_only and not cross_hit and mask=="" and focus==0 and keep_focus==0
+        and cursor_str=="" and ctx:get_property("nova_ps_pins")==""
+        and ctx:get_property("nova_ps_soft_pins")=="" and env.ps_disp
+        and #raw>=#env.ps_disp.raw and raw:sub(1,#env.ps_disp.raw)==env.ps_disp.raw then
+        prepare_display_memory(ctx, raw, env.ps_disp, paths[1], effective_mem_n(ctx))
+    end
     ctx:set_property("nova_tree_input",raw)
     ctx:set_property("nova_ps_pick","1")
     ctx:set_property("nova_ps_mode",layout.name)
     ctx:set_property("nova_ps_count",tostring(#paths))
     ctx:set_property("nova_ps_focus",keep_focus>0 and tostring(keep_focus) or "")
-    ctx:set_property("nova_alt_label_start",require("nova_hotkeys").number_one_commits(ctx) and "2" or "")
+    ctx:set_property("nova_alt_label_start",hotkeys.number_one_commits(ctx) and "2" or "")
     local texts={}
+    local jump_before=cursor_num and (ctx:get_property("nova_jump_before") or "")==(raw.."|"..cursor_str) or false
+    local has_mem_settled = (ctx:get_property("nova_ps_mem_settled") or "") ~= ""
     for i,p in ipairs(paths) do
         texts[i]=p.text
-        local snapshot=tree(ctx,layout,raw,p,paths,focus)
+        local pf=focus
+        if derived_from_cursor and cursor_num and i>1 then
+            pf=cursor_to_word(decode.segment_words(p, raw), cursor_num, jump_before)
+        end
+        local snapshot=tree(ctx,layout,raw,p,paths,pf)
         ctx:set_property("nova_ps_tree_"..i,snapshot)
         ctx:set_property("nova_ps_text_"..i,p.text)
         ctx:set_property("nova_ps_readings_"..i,rank and i<=8 and not p.cross_suffix and decode.readings(p) or "")
+        if has_mem_settled and i<=8 then
+            ctx:set_property("nova_ps_mem_z_"..i, block_readings_for_mem(p))
+        end
         local delta,supported
         if rank and i>1 and i<=8 and not layout.is_quanpin and #raw==2*#p.blocks and #raw<=32 then
             delta,supported=decode.pair_delta(paths[1],p)
@@ -1364,6 +2061,7 @@ local function compose(raw,env)
         ctx:set_property("nova_ps_pairs_"..i,supported and tostring(delta) or "")
         ctx:set_property("nova_ps_score_"..i,tostring(p.score-paths[1].score))
         ctx:set_property("nova_ps_proof_"..i,(p.tail=="" and not p.no_proof) and proof(layout,p) or "")
+        ctx:set_property("nova_ps_blocks_"..i,p.tail=="" and encode_block_meta(p, raw) or "")
         if i==1 then ctx:set_property("nova_tree",snapshot) end
     end
     return texts,rank
@@ -1403,40 +2101,179 @@ end
 
 local function displayed(ctx)
     local list={}
-    for line in ctx:get_property("nova_tree"):gmatch("[^\n]+") do
+    for line in (ctx:get_property("nova_tree") or ""):gmatch("[^\n]+") do
         local flag,a,b,code,body=line:match("^([^\t]+)\t(%d+)\t(%d+)\t([^\t]+)\t(.+)$")
-        if flag and not flag:find("t") and (#code>=2 or flag:find("e")) then
+        local head=flag and (flag:match("^([^a]*)") or flag) or ""
+        if flag and not head:find("t",1,true) and (#code>=2 or head:find("e",1,true)) then
+            local main_text=body:match("^([^\31\t]+)") or ""
             local choices={}
             for entry in body:gmatch("\t([^\t]+)") do
-                local text,_,cto,cfrom=entry:match("^([^\31]+)\31([^\31]*)\31(%d+)\31(%d+)$")
+                local text,_,cto,cfrom=entry:match("^([^\31]+)\31([^\31]*)\31(%d+)\31?(%d*)")
                 if text then
-                    choices[#choices+1]={text=text,from=tonumber(cfrom),to=tonumber(cto)}
+                    choices[#choices+1]={
+                        text=text,
+                        from=(cfrom and cfrom~="") and tonumber(cfrom) or tonumber(a),
+                        to=tonumber(cto),
+                    }
                 else
                     local t=entry:match("^([^\31]+)\31")
                     if t then choices[#choices+1]={text=t,from=tonumber(a),to=tonumber(b)} end
                 end
             end
-            list[#list+1]={flag=flag,from=tonumber(a),to=tonumber(b),choices=choices}
+            list[#list+1]={flag=flag,head=head,from=tonumber(a),to=tonumber(b),text=main_text,choices=choices}
         end
     end
     return list
 end
 
--- 将选中的词块文本拆成逐字 pin 写入 nova_ps_pins；若跨错键或简拼无法按原读音逐字匹配，直接写入整段 span pin。
-local function apply_word_pin(ctx,layout,raw,from,to,word_text)
-    local p=pins(ctx)
-    -- 清掉与当前词块重叠的旧 pin。
-    for a,v in pairs(p) do
-        if a<to and v.to>from then p[a]=nil end
+local function focused_total_pages(ctx)
+    for line in (ctx:get_property("nova_tree") or ""):gmatch("[^\n]+") do
+        local flags = line:match("^([^\t]+)")
+        local head = flags and (flags:match("^([^a]*)") or flags) or ""
+        if head:find("f", 1, true) then
+            local total = flags:match("p%d+/(%d+)")
+            return tonumber(total) or 1
+        end
     end
+    return 1
+end
+
+-- 同步删除目标块在 nova_learned.txt 与 nova_phonoshape_choices.tsv 中的学词记录并即时刷新。
+local function delete_word(ctx)
+    local raw = ctx.input or ""
+    if raw == "" then return false end
+    local focus = tonumber(ctx:get_property("nova_ps_focus")) or 0
+    local blocks = displayed(ctx)
+    if #blocks == 0 then return false end
+    local target_idx = (focus > 0 and focus <= #blocks) and focus or #blocks
+    local target = blocks[target_idx]
+    if not target or target.head:find("e", 1, true) then return false end
+    local id = ctx:get_property("nova_ps_pick")
+    if id == "" then id = "1" end
+    local layout_name = ctx:get_property("nova_ps_mode") or ""
+    local meta_list = parse_block_meta(ctx:get_property("nova_ps_blocks_" .. id) or "")
+    local target_meta_idx
+    for i, m in ipairs(meta_list) do
+        if m.from == target.from and m.to == target.to then
+            target_meta_idx = i
+            break
+        end
+    end
+    if not target_meta_idx and target_idx <= #meta_list then
+        target_meta_idx = target_idx
+    end
+    local tm = target_meta_idx and meta_list[target_meta_idx] or nil
+    local target_z = tm and tm.z or ""
+    local target_text = (tm and tm.text ~= "" and tm.text) or target.text or ""
+    local removed_any = false
+    local span_pairs = {}
+
+    if target_meta_idx then
+        for a = math.max(1, target_meta_idx - 5), target_meta_idx do
+            for b = target_meta_idx, math.min(#meta_list, a + 5) do
+                local zs, ts = {}, {}
+                local ok_span = true
+                for k = a, b do
+                    local mk = meta_list[k]
+                    if not mk.z or not mk.z:match("^[a-z]+$") then ok_span = false; break end
+                    zs[#zs + 1] = mk.z
+                    ts[#ts + 1] = mk.text
+                end
+                if ok_span then
+                    local sz = table.concat(zs)
+                    local st = table.concat(ts)
+                    span_pairs[sz .. "\t" .. st] = true
+                    if valid_learn_pair(sz, st) then
+                        if learned.remove(sz, st) then removed_any = true end
+                    end
+                end
+            end
+        end
+    elseif target_z ~= "" and target_text ~= "" then
+        span_pairs[target_z .. "\t" .. target_text] = true
+        if valid_learn_pair(target_z, target_text) then
+            if learned.remove(target_z, target_text) then removed_any = true end
+        end
+    end
+
+    if layout_name ~= "" and target_text ~= "" then
+        store:load(true)
+        local char_pairs = {}
+        if tm and tm.chars then
+            for _, ch in ipairs(tm.chars) do
+                char_pairs[ch.z .. "\t" .. ch.text] = ch.raw:gsub("/", "")
+            end
+        end
+        local removed_store = false
+        for i = #store.entries, 1, -1 do
+            local v = store.entries[i]
+            local vn, vz, vr, vt = v.key:match("^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)$")
+            if vn == layout_name then
+                local match = false
+                if span_pairs[vz .. "\t" .. vt] then
+                    match = true
+                elseif char_pairs[vz .. "\t" .. vt] ~= nil then
+                    local clean_vr = vr:gsub("/", "")
+                    local want_raw = char_pairs[vz .. "\t" .. vt]
+                    if want_raw == "" or clean_vr == want_raw or clean_vr:sub(1, #want_raw) == want_raw then
+                        match = true
+                    end
+                end
+                if match then
+                    table.remove(store.entries, i)
+                    removed_store = true
+                end
+            end
+        end
+        if removed_store then
+            store:save()
+            reindex()
+            removed_any = true
+        end
+    end
+
+    local cur_pins = pins(ctx)
+    local pin_changed = false
+    for a, v in pairs(cur_pins) do
+        if a < target.to and v.to > target.from then
+            cur_pins[a] = nil
+            pin_changed = true
+        end
+    end
+    if pin_changed then
+        save(ctx, cur_pins)
+        removed_any = true
+    end
+    local cur_soft = soft_pins(ctx, raw)
+    local soft_changed = false
+    for a, v in pairs(cur_soft) do
+        if a < target.to and v.to > target.from then
+            cur_soft[a] = nil
+            soft_changed = true
+        end
+    end
+    if soft_changed then
+        save_soft(ctx, cur_soft, raw)
+        removed_any = true
+    end
+
+    ctx:set_property("nova_ps_focus_text", "")
+    ctx:set_property("nova_ps_page", "")
+    if removed_any then
+        ctx:refresh_non_confirmed_composition()
+    end
+    return removed_any
+end
+
+local function write_span_pin(target,layout,raw,from,to,word_text,cur_locks)
     local chars={}
     for _,cp in utf8.codes(word_text) do chars[#chars+1]=utf8.char(cp) end
     if #chars==1 then
-        p[from]={to=to,text=chars[1]}
+        target[from]={to=to,text=chars[1]}
     elseif layout then
         local span_raw=raw:sub(from+1,to)
         local sub_locks={}
-        for pos,start in pairs(locks(ctx)) do
+        for pos,start in pairs(cur_locks or {}) do
             if pos>from and pos<=to and start>=from then sub_locks[pos-from]=start-from end
         end
         local span_paths,cov=decode.decode(layout,span_raw,{},function() return 0 end,{},sub_locks)
@@ -1452,16 +2289,92 @@ local function apply_word_pin(ctx,layout,raw,from,to,word_text)
         end
         if can_split then
             for i,b in ipairs(best.blocks) do
-                p[from+b.edge.from]={to=from+b.edge.to,text=chars[i]}
+                target[from+b.edge.from]={to=from+b.edge.to,text=chars[i]}
             end
         else
             -- 跨错键软纠错多字词或简拼多字词：整段写入 span pin，由 edges() 直接覆盖该字节区间。
-            p[from]={to=to,text=word_text}
+            target[from]={to=to,text=word_text}
         end
     else
-        p[from]={to=to,text=word_text}
+        target[from]={to=to,text=word_text}
+    end
+end
+
+-- 将选中的词块文本拆成逐字硬 pin 写入 nova_ps_pins；
+-- 同时把选中词块左侧已稳定显示的未选词块软固定到 nova_ps_soft_pins（保持蓝块、不学词），防止选后文时前文被篡改。
+local function apply_word_pin(ctx,layout,raw,from,to,word_text,blocks)
+    local p=pins(ctx)
+    local sp=soft_pins(ctx,raw)
+    local cur_locks=locks(ctx)
+    -- 清掉与当前词块重叠的旧硬/软 pin。
+    for a,v in pairs(p) do
+        if a<to and v.to>from then p[a]=nil end
+    end
+    for a,v in pairs(sp) do
+        if a<to and v.to>from then sp[a]=nil end
+    end
+    write_span_pin(p,layout,raw,from,to,word_text,cur_locks)
+    if blocks then
+        for _,b in ipairs(blocks) do
+            if b.to<=from and b.from<b.to and b.text~="" and not b.head:find("[et]") then
+                local covered=false
+                for a,v in pairs(p) do
+                    if a<b.to and v.to>b.from then covered=true;break end
+                end
+                if not covered then
+                    for a,v in pairs(sp) do
+                        if a<b.to and v.to>b.from then covered=true;break end
+                    end
+                end
+                if not covered then
+                    write_span_pin(sp,layout,raw,b.from,b.to,b.text,cur_locks)
+                end
+            end
+        end
     end
     save(ctx,p)
+    save_soft(ctx,sp,raw)
+end
+
+local function syllable_boundaries(ctx, raw, blocks)
+    local set = { [0] = true, [#raw] = true }
+    local id = ctx:get_property("nova_ps_pick") or ""
+    if id == "" then id = "1" end
+    local meta = parse_block_meta(ctx:get_property("nova_ps_blocks_" .. id) or "")
+    for _, m in ipairs(meta) do
+        set[m.from] = true
+        set[m.to] = true
+        if m.chars and #m.chars > 1 then
+            local pos = m.from
+            for _, ch in ipairs(m.chars) do
+                pos = pos + #(ch.raw or "")
+                if pos > 0 and pos < #raw then set[pos] = true end
+            end
+        end
+    end
+    for _, b in ipairs(blocks or {}) do
+        set[b.from] = true
+        set[b.to] = true
+    end
+    local list = {}
+    for pos in pairs(set) do list[#list + 1] = pos end
+    table.sort(list)
+    return list
+end
+
+local function current_top_text(ctx)
+    local pid = ctx:get_property("nova_ps_pick") or ""
+    if pid == "" then pid = "1" end
+    return ctx:get_property("nova_ps_text_" .. pid) or ""
+end
+
+local function exit_focus(ctx)
+    ctx:set_property("nova_ps_focus", "")
+    ctx:set_property("nova_ps_focus_next", "")
+    ctx:set_property("nova_ps_focus_text", "")
+    ctx:set_property("nova_ps_page", "")
+    ctx:set_property("nova_cursor", "")
+    ctx:set_property("nova_jump_before", "")
 end
 
 local function pick(ctx,n)
@@ -1494,41 +2407,255 @@ local function pick(ctx,n)
 end
 
 function M.keys(key,ctx)
-    if key:release() or key:super() or key:alt() or key:ctrl() or ctx:get_option("ascii_mode") then return 2 end
+    if key:release() or key:super() or ctx:get_option("ascii_mode") then return 2 end
+    if (ctx:get_property("nova_raw_str") or "")~="" then return 2 end
     local k,raw=key.keycode,ctx.input
     if raw~="" and not raw:match("^[a-z][%a;'/`%[]*$") then return 2 end
-    if raw=="" and (k<97 or k>122 or key:shift()) then return 2 end
+    if raw=="" and (k<97 or k>122 or key:shift() or key:alt() or key:ctrl()) then return 2 end
     local seg=not ctx.composition:empty() and ctx.composition:back() or nil
     local in_ps_seg=not seg or seg:has_tag("nova_ps")
-    if raw~="" and not in_ps_seg and (k==32 or (k>=49 and k<=57) or k==0xff09 or k==0xfe20 or k==0xff1b) then
+    local hk_act, hk_step
+    if raw~="" then hk_act, hk_step = hotkeys.action(key, ctx) end
+    if raw~="" and not in_ps_seg and (k==32 or (k>=49 and k<=57) or k==0xff09 or k==0xfe20
+        or k==0xff1b or k==0xff55 or k==0xff56 or k==0x3d or k==0x2d or k==0xffff or hk_act~=nil) then
         return 2
     end
     local focus=tonumber(ctx:get_property("nova_ps_focus")) or 0
-    local cursor=math.min(#raw,tonumber(ctx:get_property("nova_cursor")) or #raw)
-    if k==0xff09 or k==0xfe20 or k==0xffd1 then
-        local blocks=displayed(ctx)
-        if #blocks==0 then return 1 end
-        if k==0xffd1 then
-            focus=0
-            for i,b in ipairs(blocks) do if cursor<=b.to then focus=i;break end end
-        elseif key:shift() or k==0xfe20 then focus=focus<=1 and #blocks or focus-1
-        else focus=focus%#blocks+1 end
-        ctx:set_property("nova_ps_focus_text",ctx:get_property("nova_ps_text_"..ctx:get_property("nova_ps_pick")))
-        ctx:set_property("nova_ps_focus",tostring(focus))
+    local cursor_str=ctx:get_property("nova_cursor") or ""
+    local has_cursor=cursor_str~=""
+    local cursor=math.min(#raw,tonumber(cursor_str) or #raw)
+
+    -- 1. 删学词（Shift+Delete / Ctrl+Delete / nova_hotkeys delete_word）
+    if raw~="" and (hk_act=="delete_word" or (k==0xffff and (key:shift() or key:ctrl()))) then
+        delete_word(ctx)
+        return 1
+    end
+
+    -- 2. 传统翻页键在词块树内直翻三段融合候选列（=/-、PageDown/PageUp 及 nova_hotkeys page）
+    if raw~="" then
+        local page_dir
+        if hk_act=="page" then
+            page_dir=(hk_step or 1)<0 and -1 or 1
+        elseif not key:alt() and not key:ctrl() and not key:shift() then
+            if k==0xff56 or k==0x3d then page_dir=1
+            elseif k==0xff55 or (k==0x2d and focus>0) then page_dir=-1 end
+        end
+        if page_dir then
+            if focus>0 then
+                local total=focused_total_pages(ctx)
+                local p_idx,p_focus,p_raw=(ctx:get_property("nova_ps_page") or ""):match("^(%d+):(%d+):(.*)$")
+                local cur_page=(tonumber(p_focus)==focus and p_raw==raw) and (tonumber(p_idx) or 0) or 0
+                if page_dir<0 and cur_page==0 then
+                    -- 第 1 页按 -/PageUp 收起回正常无焦点树视图。
+                    exit_focus(ctx)
+                    ctx:refresh_non_confirmed_composition()
+                    return 1
+                end
+                local next_page=math.min(math.max(0,cur_page+page_dir),math.max(0,total-1))
+                if next_page~=cur_page or p_raw~=raw or tonumber(p_focus)~=focus then
+                    ctx:set_property("nova_ps_page",next_page..":"..focus..":"..raw)
+                    ctx:refresh_non_confirmed_composition()
+                end
+                return 1
+            elseif page_dir>0 then
+                -- 无焦点按翻页下：锁定当前活跃块（总览/橙块 → 否则最后一块）进入树内满页 8 条融合分页，绝不跳旧平面列表 nova_list。
+                local blocks=displayed(ctx)
+                if #blocks==0 then return 2 end
+                local target
+                for i,b in ipairs(blocks) do
+                    if b.head:find("o",1,true) and not b.head:find("e",1,true) then target=i; break end
+                end
+                if not target then
+                    for i,b in ipairs(blocks) do
+                        if b.head:find("u",1,true) and not b.head:find("e",1,true) then target=i; break end
+                    end
+                end
+                if not target then
+                    for i=#blocks,1,-1 do
+                        if not blocks[i].head:find("e",1,true) then target=i; break end
+                    end
+                end
+                if not target then return 2 end
+                local prev_shown=#blocks[target].choices
+                local start_page=(prev_shown>=PAGE_SIZE) and 1 or 0
+                ctx:set_property("nova_ps_focus_text",current_top_text(ctx))
+                ctx:set_property("nova_ps_focus",tostring(target))
+                ctx:set_property("nova_cursor",tostring(blocks[target].to))
+                ctx:set_property("nova_jump_before","")
+                ctx:set_property("nova_ps_page",start_page..":"..target..":"..raw)
+                ctx:refresh_non_confirmed_composition()
+                return 1
+            else
+                return 2
+            end
+        end
+    end
+
+    -- 3. 统一导航与编辑热键（同步 nova_cursor 与 nova_ps_focus，兼容设置快捷键、keymap-emacs、点击词块/字母）
+    if raw~="" and hk_act=="commit" then
+        ctx:commit()
+        return 1
+    end
+    if raw~="" and (hk_act=="home" or k==0xff50) then
+        ctx:set_property("nova_ps_focus_text",current_top_text(ctx))
+        ctx:set_property("nova_cursor","0")
+        ctx:set_property("nova_ps_focus","")
+        ctx:set_property("nova_ps_focus_next","")
+        ctx:set_property("nova_ps_page","")
+        ctx:set_property("nova_jump_before","")
         ctx:refresh_non_confirmed_composition()
         return 1
     end
-    if k>=49 and k<=57 then
+    if raw~="" and (hk_act=="end" or k==0xff57) then
+        exit_focus(ctx)
+        ctx:refresh_non_confirmed_composition()
+        return 1
+    end
+    if raw~="" and hk_act=="cancel" then
+        if focus>0 or has_cursor then
+            exit_focus(ctx)
+            ctx:refresh_non_confirmed_composition()
+        else
+            ctx:clear()
+        end
+        return 1
+    end
+    if raw~="" and hk_act=="kill_line" then
+        if cursor<#raw then
+            local next_raw=raw:sub(1,cursor)
+            local updated={}
+            for a,v in pairs(pins(ctx)) do if v.to<=cursor then updated[a]=v end end
+            local updated_soft={}
+            for a,v in pairs(soft_pins(ctx,raw)) do if v.to<=cursor then updated_soft[a]=v end end
+            local shifted={}
+            for pos,start in pairs(locks(ctx)) do if pos<=cursor then shifted[pos]=start end end
+            save_locks(ctx,shifted)
+            save(ctx,updated)
+            save_soft(ctx,updated_soft,next_raw)
+            exit_focus(ctx)
+            if next_raw=="" then
+                if (ctx:get_property("nova_pending_prefix") or "")~="" then ctx.input="" else ctx:clear() end
+            else
+                ctx.caret_pos=#raw
+                ctx:pop_input(#raw-cursor)
+            end
+        end
+        return 1
+    end
+    if raw~="" and (hk_act=="focus" or hk_act=="focus_char" or k==0xff09 or k==0xfe20 or k==0xffd1) then
+        local blocks=displayed(ctx)
+        if #blocks==0 then return 1 end
+        if k==0xffd1 then
+            -- 鼠标点击字母（nova_qp_click）或词块（nova_cursor）：按光标同步聚焦对应词块。
+            local click=tonumber(ctx:get_property("nova_qp_click") or "")
+            ctx:set_property("nova_qp_click","")
+            local at=click and math.min(#raw,math.max(0,click)) or cursor
+            ctx:set_property("nova_cursor",tostring(at))
+            ctx:set_property("nova_ps_focus","")
+            ctx:set_property("nova_ps_focus_next","")
+            ctx:set_property("nova_ps_page","")
+            ctx:set_property("nova_jump_before","")
+            ctx:set_property("nova_ps_focus_text",current_top_text(ctx))
+            ctx:refresh_non_confirmed_composition()
+            return 1
+        end
+        local backward=(hk_act=="focus" and (hk_step or 1)<0)
+            or hk_act=="focus_char" or key:shift() or k==0xfe20
+        if backward then
+            focus=focus<=1 and #blocks or focus-1
+        else
+            focus=focus%#blocks+1
+        end
+        ctx:set_property("nova_ps_page","")
+        ctx:set_property("nova_ps_focus_next","")
+        ctx:set_property("nova_jump_before","")
+        ctx:set_property("nova_ps_focus_text",current_top_text(ctx))
+        ctx:set_property("nova_ps_focus",tostring(focus))
+        ctx:set_property("nova_cursor",tostring(blocks[focus].to))
+        ctx:refresh_non_confirmed_composition()
+        return 1
+    end
+    if raw~="" and hk_act=="syllable" then
+        local blocks=displayed(ctx)
+        local bounds=syllable_boundaries(ctx,raw,blocks)
+        local step=(hk_step or 1)<0 and -1 or 1
+        local focused_now=(focus>0 or has_cursor)
+        local inside=cursor<#raw
+        if step<0 then
+            local from_pos=focused_now and cursor or #raw
+            local target=0
+            for i=#bounds,1,-1 do if bounds[i]<from_pos then target=bounds[i];break end end
+            ctx:set_property("nova_ps_focus_text",current_top_text(ctx))
+            ctx:set_property("nova_cursor",tostring(target))
+            ctx:set_property("nova_ps_focus","")
+            ctx:set_property("nova_ps_focus_next","")
+            ctx:set_property("nova_ps_page","")
+            ctx:set_property("nova_jump_before","")
+        else
+            if not focused_now then return 1 end
+            local target
+            for _,b in ipairs(bounds) do if b>cursor then target=b;break end end
+            if not target or (target>=#raw and not inside) then
+                exit_focus(ctx)
+            else
+                ctx:set_property("nova_ps_focus_text",current_top_text(ctx))
+                ctx:set_property("nova_cursor",tostring(target))
+                ctx:set_property("nova_ps_focus","")
+                ctx:set_property("nova_ps_focus_next","")
+                ctx:set_property("nova_ps_page","")
+                ctx:set_property("nova_jump_before","")
+            end
+        end
+        ctx:refresh_non_confirmed_composition()
+        return 1
+    end
+    if raw~="" and (hk_act=="letter" or ((k==0xff51 or k==0xff53) and not key:alt() and not key:ctrl() and not key:shift())) then
+        local step=(hk_act=="letter") and ((hk_step or 1)<0 and -1 or 1) or (k==0xff51 and -1 or 1)
+        local focused_now=(focus>0 or has_cursor)
+        if step<0 then
+            local at=math.max(0,(focused_now and cursor or #raw)-1)
+            ctx:set_property("nova_ps_focus_text",current_top_text(ctx))
+            ctx:set_property("nova_cursor",tostring(at))
+            ctx:set_property("nova_ps_focus","")
+            ctx:set_property("nova_ps_focus_next","")
+            ctx:set_property("nova_ps_page","")
+            ctx:set_property("nova_jump_before","")
+            ctx:refresh_non_confirmed_composition()
+        elseif focused_now then
+            local at=cursor+1
+            if at>=#raw then
+                exit_focus(ctx)
+            else
+                ctx:set_property("nova_ps_focus_text",current_top_text(ctx))
+                ctx:set_property("nova_cursor",tostring(at))
+                ctx:set_property("nova_ps_focus","")
+                ctx:set_property("nova_ps_focus_next","")
+                ctx:set_property("nova_ps_page","")
+                ctx:set_property("nova_jump_before","")
+            end
+            ctx:refresh_non_confirmed_composition()
+        end
+        return 1
+    end
+
+    local custom_num=raw~="" and hk_act=="select_num" and hk_step and hk_step>=1 and hk_step<=9
+    local custom_edit=raw~="" and (hk_act=="backspace" or hk_act=="delete_char")
+    if (key:alt() or key:ctrl()) and not custom_num and not custom_edit then return 2 end
+
+    if (k>=49 and k<=57) or custom_num then
         local first=ctx:get_property("nova_alt_label_start")=="2" and 50 or 49
-        if k<first then ctx:commit();return 1 end
-        local n=k-first+1
+        if not custom_num and k<first then ctx:commit();return 1 end
+        local n=custom_num and hk_step or (k-first+1)
         local blocks=displayed(ctx)
         if focus>0 then
             local b=blocks[focus]
             local ch=b and b.choices[n]
             if ch then
-                if b.flag:find("e") and ch.from==0 and ch.to==#raw then
-                    ctx:set_property("nova_ps_focus","")
+                local _,p_focus,p_raw=(ctx:get_property("nova_ps_page") or ""):match("^(%d+):(%d+):(.*)$")
+                local paged=(tonumber(p_focus)==focus and p_raw==raw)
+                ctx:set_property("nova_ps_page","")
+                if b.head:find("e",1,true) and ch.from==0 and ch.to==#raw then
+                    exit_focus(ctx)
                     ctx:set_property("nova_ps_pick","")
                     local picked=false
                     if seg and seg.menu then
@@ -1539,9 +2666,25 @@ function M.keys(key,ctx)
                         end
                     end
                     if not picked then pick(ctx,n) end
+                elseif paged and #blocks==1 and ch.from==0 and ch.to==#raw then
+                    -- 树内翻页选中单块整串全覆盖词（含第 2/3 页不在前 8 菜单中的词）：锁定刷新并直接上屏，走标准 commit 记双表学词与 nova_undo。
+                    apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text,blocks)
+                    ctx:set_property("nova_ps_manual","1")
+                    exit_focus(ctx)
+                    ctx:refresh_non_confirmed_composition()
+                    ctx:commit()
                 else
-                    apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text)
-                    ctx:set_property("nova_ps_focus","")
+                    apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text,blocks)
+                    if ch.to<#raw then
+                        -- 聚焦选词后焦点自动右移到下一词块，顺着词块连续改词。
+                        ctx:set_property("nova_ps_focus","")
+                        ctx:set_property("nova_ps_focus_text","")
+                        ctx:set_property("nova_jump_before","")
+                        ctx:set_property("nova_ps_focus_next",ch.to..":"..raw)
+                        ctx:set_property("nova_cursor",tostring(ch.to))
+                    else
+                        exit_focus(ctx)
+                    end
                     ctx:refresh_non_confirmed_composition()
                 end
             end
@@ -1549,7 +2692,7 @@ function M.keys(key,ctx)
             -- 优先检查总览列（o）：局部词块备选或不在候选列表中的软纠错多字词走 pin 锁定，其余整句选词上屏。
             local ov
             for _,b in ipairs(blocks) do
-                if b.flag:find("o") then ov=b;break end
+                if b.head:find("o",1,true) then ov=b;break end
             end
             local ch=ov and ov.choices[n]
             local in_menu=false
@@ -1567,33 +2710,55 @@ function M.keys(key,ctx)
                 end
             end
             if ch and ((ch.from>0 or ch.to<#raw) or not in_menu) then
-                apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text)
+                ctx:set_property("nova_ps_page","")
+                apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text,blocks)
                 ctx:refresh_non_confirmed_composition()
+            elseif not ch and not custom_num and cursor==#raw and raw:match("^[A-Za-z]+$") then
+                local layout=decode.layout(ctx)
+                if layout and layout.mode=="explicit" and ctx:get_option("english") then
+                    local cn_chars=0
+                    for _,b in ipairs(blocks) do
+                        if not b.head:find("[et]") then
+                            cn_chars=cn_chars+(utf8.len(b.text) or 0)
+                        end
+                    end
+                    if cn_chars>=3 then
+                        -- 多字中文句后直接跟无编号数字（如 womingtian9dian、zhouliuxiawu3pm、zhegebugzaiWindows11）：先提交前文再放行数字。
+                        ctx:commit()
+                        ctx:set_property("nova_after_digit","1")
+                        return 2
+                    else
+                        -- 短用户名/英文后跟无编号数字（如 wangmin77@126.com、test123）：切入原样 ASCII 通道。
+                        require("nova_raw_keys").enter_raw(ctx, raw..string.char(k))
+                        return 1
+                    end
+                end
+                ctx:set_property("nova_ps_page","")
+                pick(ctx,n)
             else
+                ctx:set_property("nova_ps_page","")
                 pick(ctx,n)
             end
         end
         return 1
     end
     if k==0xff1b then
-        if focus>0 then ctx:set_property("nova_ps_focus","");ctx:refresh_non_confirmed_composition()
-        else ctx:clear() end
+        if focus>0 or has_cursor then
+            exit_focus(ctx)
+            ctx:refresh_non_confirmed_composition()
+        else
+            ctx:clear()
+        end
         return 1
     end
     if k==32 then ctx:commit();return 1 end
-    if k==0xff51 or k==0xff53 or k==0xff50 or k==0xff57 then
-        local at=k==0xff50 and 0 or k==0xff57 and #raw or cursor+(k==0xff51 and -1 or 1)
-        ctx:set_property("nova_cursor",at>=#raw and "" or tostring(math.max(at,0)))
-        ctx:set_property("nova_ps_focus","")
-        ctx:refresh_non_confirmed_composition()
-        return 1
-    end
     local ins=k>=32 and k<=126 and string.char(k) or ""
     if key:shift() then ins=ins:upper() end
     local remove,lock=0,nil
-    if k==0xff08 or k==0xffff then
-        if k==0xff08 then cursor=cursor-1 end
+    if k==0xff08 or k==0xffff or hk_act=="backspace" or hk_act=="delete_char" then
+        if k==0xff08 or hk_act=="backspace" then cursor=cursor-1 end
         if cursor<0 or cursor>=#raw then return 1 end
+        ins=""
         remove=1
     elseif ins=="/" then
         local layout=decode.layout(ctx)
@@ -1606,7 +2771,7 @@ function M.keys(key,ctx)
             local current=locks(ctx)
             local starts={}
             -- 后置 / 锁区间使用单音节真实边界（而非合并后的多字词块边界），避免把多字词误当单字双辅。
-            local pre_paths,pre_cov=decode.decode(layout,raw:sub(1,cursor),pins(ctx),function() return 0 end,{},current)
+            local pre_paths,pre_cov=decode.decode(layout,raw:sub(1,cursor),merged_pins(ctx,raw),function() return 0 end,{},current)
             local char_blocks=pre_cov==cursor and pre_paths[1] and pre_paths[1].blocks or {}
             for _,b in ipairs(char_blocks) do
                 local e=b.edge
@@ -1618,7 +2783,7 @@ function M.keys(key,ctx)
             if not current[cursor+1] and starts[cursor-3] and not starts[cursor-4] then
                 current[cursor+1]=cursor-3
             end
-            local _,n,chosen=decode.decode(layout,prefix,pins(ctx),function() return 0 end,{},current)
+            local _,n,chosen=decode.decode(layout,prefix,merged_pins(ctx,raw),function() return 0 end,{},current)
             lock=chosen[cursor+1]
             if n~=#prefix then
                 -- 不让未匹配的 / 被 speller 吞进编码区，交给原标点处理器。
@@ -1640,6 +2805,24 @@ function M.keys(key,ctx)
             if ins=="@" or raw=="www" or raw=="http" or raw=="https" or
                raw=="ftp" or raw=="file" or raw=="mailto" then return 2 end
         end
+        if cursor==#raw and raw:match("^%a+$") and ctx:get_option("english") then
+            if ins=="0" then
+                local layout=decode.layout(ctx)
+                if layout and layout.mode=="explicit" then
+                    local blocks=displayed(ctx)
+                    local has_cn_word=false
+                    for _,b in ipairs(blocks) do
+                        if not b.head:find("[et]") and (utf8.len(b.text) or 0)>=2 then
+                            has_cn_word=true; break
+                        end
+                    end
+                    if not has_cn_word then return 2 end
+                end
+            elseif ins=="_" or ins=="." then
+                local top=seg and seg.menu and seg.menu:prepare(1)>0 and seg.menu:get_candidate_at(0)
+                if top and top._end==#raw and top.text==raw then return 2 end
+            end
+        end
         if ins~="" then ctx:commit() end
         return 2
     end
@@ -1647,14 +2830,19 @@ function M.keys(key,ctx)
     -- 64 个双辅音节已用满 256 键。每个音节还可以有一个 /；
     -- 分隔标记不应挤掉下一音节，非标记键的预算保持不变。
     if #next_raw>320 or (#next_raw>256 and #next_raw:gsub("/","")>256) then return 1 end
-    local updated={}
-    for a,v in pairs(pins(ctx)) do
-        if v.to<=cursor then updated[a]=v
-        elseif a>=cursor+remove then
-            local d=#ins-remove
-            updated[a+d]={to=v.to+d,text=v.text}
+    local function shift_pin_map(src)
+        local out={}
+        for a,v in pairs(src) do
+            if v.to<=cursor then out[a]=v
+            elseif a>=cursor+remove then
+                local d=#ins-remove
+                out[a+d]={to=v.to+d,text=v.text}
+            end
         end
+        return out
     end
+    local updated=shift_pin_map(pins(ctx))
+    local updated_soft=shift_pin_map(soft_pins(ctx,raw))
     local shifted={}
     for pos,start in pairs(locks(ctx)) do
         if pos<=cursor then shifted[pos]=start
@@ -1666,10 +2854,20 @@ function M.keys(key,ctx)
     if lock then shifted[cursor+1]=lock end
     save_locks(ctx,shifted)
     save(ctx,updated)
+    save_soft(ctx,updated_soft,next_raw)
     ctx:set_property("nova_ps_focus","")
+    ctx:set_property("nova_ps_focus_next","")
+    ctx:set_property("nova_ps_focus_text","")
+    ctx:set_property("nova_ps_page","")
+    ctx:set_property("nova_jump_before","")
     local at=cursor+#ins
     ctx:set_property("nova_cursor",at>=#next_raw and "" or tostring(at))
-    if next_raw=="" then ctx:clear()
+    if next_raw=="" then
+        if (ctx:get_property("nova_pending_prefix") or "")~="" then
+            ctx.input=""
+        else
+            ctx:clear()
+        end
     elseif cursor==#raw and remove==0 then ctx:push_input(ins)
     else
         -- 始终保留原始按键；只在编辑位置插入或删除用户指定的一个键。
