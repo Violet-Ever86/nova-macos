@@ -19,6 +19,7 @@ enum NovaOptions {
   private static let chosenKey = "NovaLayoutChosen"
   private static let overviewModeKey = "NovaOverviewMode"
   private static let phrasesModeKey = "NovaPhrasesMode"
+  private static let candidateCountKey = "NovaCandidateCount"
   private static let addPhraseKeyCodeKey = "NovaAddPhraseKeyCode"
   private static let addPhraseModifiersKey = "NovaAddPhraseModifiers"
 
@@ -236,6 +237,23 @@ enum NovaOptions {
     }
   }
 
+  static let candidateCountRange = 3...9
+
+  /// 每页最大候选词数量（默认 8，允许 3–9），写给会话属性 nova_candidate_count。
+  static var candidateCount: Int {
+    get {
+      let ud = UserDefaults.standard
+      guard ud.object(forKey: candidateCountKey) != nil else { return 8 }
+      return min(max(ud.integer(forKey: candidateCountKey), candidateCountRange.lowerBound),
+                 candidateCountRange.upperBound)
+    }
+    set {
+      let clamped = min(max(newValue, candidateCountRange.lowerBound), candidateCountRange.upperBound)
+      UserDefaults.standard.set(clamped, forKey: candidateCountKey)
+      NotificationCenter.default.post(name: changed, object: nil)
+    }
+  }
+
   /// 自定义短语默认位置：top（默认置顶，适合快速输入）| alt（排在常用字后，挂树备选）。
   static var phrasesMode: String {
     get {
@@ -392,9 +410,9 @@ enum NovaOptions {
     let ps = tablePlugin == nil && isPhonoshapeEngine
     let layoutType = tablePlugin != nil ? "table" : (ps ? "phonoshape" : "")
     let dictDirs = store.usable("dict").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
-    // 智能音形下仅放行声明 candidate_annotation 的只读候选注释钩子，其余改候选钩子保持隔离。
+    // 2.0 与 1.0 统一由 nova_hooks.lua 隔离冲突旧钩子，宿主下发全部已启用钩子目录。
     let hookDirs = store.usable("hook").filter {
-      store.isEnabled($0) && (!ps || $0.hasCandidateAnnotation)
+      store.isEnabled($0)
     }.map { $0.url.path + "/" }.joined(separator: "\n")
     let psSpID = ps ? current : ""
     let psAuxID = ps ? NovaAux.scheme : ""
@@ -444,6 +462,7 @@ enum NovaOptions {
             ("nova_lm_reranker", lmReranker),
             ("nova_lm_reranker_weight", lmRerankerWeight),
             ("nova_overview_mode", overviewMode),
+            ("nova_candidate_count", String(candidateCount)),
             ("nova_phrases_mode", phrasesMode),
             ("nova_lm_input_style", inputStyle),
             ("nova_lm_auto_fix", String(autoFixChars)),
@@ -738,6 +757,7 @@ private final class NovaOptionsPane: NovaSettingsPane {
   private var pluginObserver: NSObjectProtocol?
   private let frontend = NovaFrontendSection()
   private let inputStyle = NovaInputStyleSection()
+  private let candidateCountPopup = NSPopUpButton(frame: .zero, pullsDown: false)
   private let voiceEnableBox = NovaUI.checkbox("启用离线语音输入") { NovaOptions.voiceEnabled = $0 }
   private let voiceLearnedBox = NovaUI.checkbox("自动接入个人学词库（动态检索 3–8 词）") { NovaOptions.voiceUseLearned = $0 }
   private let voicePolishBox = NovaUI.checkbox("断句、数字格式化与口误整理") { NovaOptions.voicePolish = $0 }
@@ -761,6 +781,20 @@ private final class NovaOptionsPane: NovaSettingsPane {
     inputStyle.onResize = { [weak self] in self?.refit() }
     stack.addFullWidth(NovaUI.separator())
     stack.addFullWidth(frontend)
+    for count in NovaOptions.candidateCountRange {
+      candidateCountPopup.addItem(withTitle: count == 8 ? "8（默认）" : "\(count)")
+      candidateCountPopup.lastItem?.representedObject = count
+    }
+    candidateCountPopup.onAction { control in
+      if let count = (control as? NSPopUpButton)?.selectedItem?.representedObject as? Int {
+        NovaOptions.candidateCount = count
+      }
+    }
+    stack.addArrangedSubview(NovaUI.hstack([
+      NovaUI.label("每页候选词数量："),
+      candidateCountPopup,
+      NovaUI.label("（默认 8，支持 3–9）", color: .secondaryLabelColor)
+    ], spacing: 8, alignment: .centerY))
     stack.addArrangedSubview(NovaUI.label("中英切换：单按 Shift。", color: .secondaryLabelColor))
     stack.addFullWidth(NovaUI.separator())
     stack.addArrangedSubview(NovaUI.headline("离线语音输入"))
@@ -872,6 +906,9 @@ private final class NovaOptionsPane: NovaSettingsPane {
       ? "语音模型已就绪（离线双引擎）"
       : "未安装语音模型包（约 407 MB）"
     frontend.refresh()
+    if let idx = candidateCountPopup.itemArray.firstIndex(where: { ($0.representedObject as? Int) == NovaOptions.candidateCount }) {
+      candidateCountPopup.selectItem(at: idx)
+    }
     inputStyle.refresh()
   }
 }
@@ -890,7 +927,7 @@ private final class NovaHelpPane: NovaSettingsPane {
       ("邮箱、网址", "照常打 abc@qq.com、www.x.cn，整段原样上屏。")
     ]),
     ("改错", [
-      ("橙色、紫色的词", "紫色是 Nova 结合上下文改过的词；橙色是没把握的词，多是打错了键，或在「一边输一边选」下模型对已显示的字有了不同看法。备选在下面，带虚线框，按数字改；; 等于 1。"),
+      ("橙色、紫色的词", "紫色是 Nova 结合上下文改过的词；橙色是没把握的词，多是打错了键，或在「一边输一边选」下模型对已显示的字有了不同看法。备选在下面展开，按数字改；; 等于 1。"),
       ("最后一个词的备选", "插件中心装「最后一个词常显备选」后，正在打的最后一个词下面一直列出同音词，按数字键直接换，不用先按 Tab。"),
       ("移到某个词", "←/→ 逐个字母，⌥←/⌥→ 按音节跳，Tab 选下一个词，到最后一个再按绕回第一个。焦点词是黄底。这些键可以在「选项」里换。"),
       ("只改一个字", "Shift+Tab 在焦点词里逐个选字，还没选词时先选最后一个词；光标移到某个字的字母上或后面也行。选中的字反色，按数字换，换完自动选下一个字。"),

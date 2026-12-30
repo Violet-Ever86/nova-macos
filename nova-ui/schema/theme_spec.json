@@ -338,10 +338,10 @@
       "aliases": ["shape/preview_alt"],
       "group": "样式",
       "label": "预测候选列",
-      "note": "自动挂出的预测列样式：dashed 虚线框 / solid 无虚线",
+      "note": "自动挂出的候选列样式：solid 实底（默认） / dashed 虚线框",
       "kind": "choice",
-      "choices": ["dashed", "solid"],
-      "default": "dashed",
+      "choices": ["solid", "dashed"],
+      "default": "solid",
       "since": "1.0.6.3",
       "status": "active"
     },

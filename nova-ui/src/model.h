@@ -38,7 +38,7 @@ struct ResolvedThemeStyle {
   double chip_height = 1.6;
   double preedit_gap = 6;
   NovaUISelectedCharStyle selected_char_style = NOVA_SELECTED_CHAR_UNDERLINE;
-  NovaUIPreviewAltStyle preview_alt_style = NOVA_PREVIEW_ALT_DASHED;
+  NovaUIPreviewAltStyle preview_alt_style = NOVA_PREVIEW_ALT_SOLID;
   NovaUILayoutMode mode = NOVA_LAYOUT_SEGMENTED;
   NovaUIBackdrop backdrop = NOVA_BACKDROP_AUTO;
   NovaUIPreeditPosition preedit_position = NOVA_PREEDIT_AUTO;

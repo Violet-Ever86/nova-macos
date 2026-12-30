@@ -114,7 +114,7 @@ Style MakeStyle(const NovaUIStyle& in) {
   const auto selected_char =
       in.selected_char_style == NOVA_SELECTED_CHAR_UNDERLINE ? NOVA_SELECTED_CHAR_UNDERLINE : NOVA_SELECTED_CHAR_INVERT;
   const auto preview_alt =
-      in.preview_alt_style == NOVA_PREVIEW_ALT_SOLID ? NOVA_PREVIEW_ALT_SOLID : NOVA_PREVIEW_ALT_DASHED;
+      in.preview_alt_style == NOVA_PREVIEW_ALT_DASHED ? NOVA_PREVIEW_ALT_DASHED : NOVA_PREVIEW_ALT_SOLID;
   Style s{};
   s.size = in.font_size;
   s.preedit_size = 0;
@@ -795,7 +795,7 @@ class Layout {
       // ↓/↑ 换上的那一项铺蓝色，和普通列表的高亮一样。
       AddBox(boxes_, rect, 5,
              column.block->has_current && column.block->current == static_cast<int>(row) + 1 ? NOVA_COLOR_BLUE : NOVA_COLOR_ALT_FILL);
-      // 没有焦点时自动挂出来的列（预测）：默认在格子里加一圈词块色虚线，可由主题 style/preview_alt 关掉。
+      // 没有焦点时自动挂出来的列：默认与焦点列同为实底，仅当主题显式设为 style/preview_alt: dashed 时画虚线。
       if (!column.block->focused && s_.preview_alt_style == NOVA_PREVIEW_ALT_DASHED)
         AddDashes(rect, nova_ui_block_color(column.block));
       AddHit(rect, NOVA_ACTION_PIN, column.first_label + static_cast<int>(row));

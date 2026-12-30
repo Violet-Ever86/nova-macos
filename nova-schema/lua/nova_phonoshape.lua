@@ -9,9 +9,20 @@ if not phrases_ok then phrases = nil end
 local M = {}
 local SEP = string.char(31)
 local REC_SEP = string.char(30)
-local PAGE_SIZE = 8
+local DEFAULT_PAGE_SIZE = 8
 local MAX_SAME_LEN_ALTS = 64
 local MAX_FUSED_ALTS = 96
+
+local function effective_page_size(ctx)
+    local raw = ctx and ctx:get_property("nova_candidate_count") or ""
+    local n = math.floor(tonumber(raw) or DEFAULT_PAGE_SIZE)
+    if n < 3 then n = 3 elseif n > 9 then n = 9 end
+    local label_start = ctx and ctx:get_property("nova_alt_label_start") or ""
+    if (label_start == "2" or (ctx and hotkeys.number_one_commits and hotkeys.number_one_commits(ctx))) and n > 8 then
+        n = 8
+    end
+    return n
+end
 local FILE = "nova_phonoshape_choices.tsv"
 local store = require("nova_store").new({
     name=FILE, check_seconds=3, max_entries=5000,
@@ -387,8 +398,6 @@ local function merged_pins(ctx, raw)
     return out
 end
 
-local COLUMN_ALTS = 4
-
 local function span_z(path, first, last)
     local parts = {}
     for j = first, last do
@@ -398,11 +407,11 @@ local function span_z(path, first, last)
     return table.concat(parts)
 end
 
--- 三段融合候选列（去重排成一条连续列表，供词块展开与树内分页）：
---   1. 第一段：模型上下文竞争词（软错键 / 强竞争词 / 竞争词）；
+-- 三段融合候选列（去重排成一条连续列表，供未聚焦展开列与焦点列共用）：
+--   1. 第一段：模型上下文竞争词（软错键 / 强竞争词 / 异长竞争 / 竞争词）；
 --   2. 第二段：个人学词与词典同长真词（严格遵守辅码约束）；
 --   3. 第三段：多字词块的前缀短词（len-1..2）与首字单字（严格遵守前缀辅码约束，带精确局部坐标 from..to）。
-local function collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rivals)
+local function collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rivals, cross_len)
     local seen_same = { [w.text] = true }
     local seen_span = { [w.text .. "\0" .. w.from .. "\0" .. w.to] = true }
     local alt_items = {}
@@ -414,7 +423,7 @@ local function collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rival
         alt_items[#alt_items + 1] = { text = text, from = from_pos, to = to_pos }
         return true
     end
-    -- 第一段：模型上下文竞争词（含软错键）
+    -- 第一段：模型上下文竞争词（含软错键与单块异长竞争）
     if soft_alts and soft_alts[k] then
         for _, item in ipairs(soft_alts[k]) do
             if #alt_items >= MAX_SAME_LEN_ALTS then break end
@@ -424,6 +433,14 @@ local function collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rival
     for _, sub in ipairs(real_rivals[k] or {}) do
         if #alt_items >= MAX_SAME_LEN_ALTS then break end
         push_item(sub, w.from, w.to)
+    end
+    if cross_len and #cross_len > 0 and p.tail == "" then
+        for _, other in ipairs(cross_len) do
+            if #alt_items >= MAX_SAME_LEN_ALTS then break end
+            if other.tail == "" and other.text ~= w.text then
+                push_item(other.text, w.from, w.to)
+            end
+        end
     end
     for _, sub in ipairs(rivals[k] or {}) do
         if #alt_items >= MAX_SAME_LEN_ALTS then break end
@@ -570,62 +587,30 @@ local function tree(ctx,layout,raw,p,paths,focus)
         end
     end
 
+    local page_size = effective_page_size(ctx)
     local whole_overview = n_chars == 1 or n_words == 1 or (n_chars == 2 and has_sep)
-    -- 预计算总览列的实际条目，无实质备选时不标 o，避免空挂或堆满低频散字。
-    local overview_idx, overview_alts = 0, nil
+    -- 预计算未聚焦自动展开列的统一融合候选（与焦点列共用 collect_focus_alts），无实质备选时不标 o。
+    local overview_idx, overview_all = 0, nil
     if focus == 0 then
         if aux_idx > 0 and #cross_len == 0 then
-            local w = words[aux_idx]
-            local seen = { [w.text] = true }
-            local alts = {}
-            if n_chars <= 2 then
-                seen[p.text] = true
-                for idx = 1, max_scan do
-                    local other = paths[idx]
-                    if other ~= p and #other.blocks == n_chars and not seen[other.text] then
-                        seen[other.text] = true
-                        alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
-                    end
-                end
-            else
-                for _, sub in ipairs(rivals[aux_idx] or {}) do
-                    if not seen[sub] and #alts < 7 then
-                        seen[sub] = true
-                        alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
-                    end
-                end
-                if #alts < 7 then
-                    for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, 7 - #alts)) do
-                        alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
-                    end
-                end
-            end
-            if #alts > 0 then overview_idx, overview_alts = aux_idx, alts end
+            local alts = collect_focus_alts(layout, p, words[aux_idx], aux_idx, soft_alts, real_rivals, rivals)
+            if #alts > 0 then overview_idx, overview_all = aux_idx, alts end
         elseif overview_allowed then
             if whole_overview then
-                local seen = { [p.text] = true }
-                local alts = {}
-                if n_chars == 1 then
-                    -- 纯单音节（#raw <= 2）保留最多 7 个同音字（满足数字键 1–7 直选）；
-                    -- 已进入第 3/4 键或待定尾字母时最多 COLUMN_ALTS 条，并过滤低频生僻扩展区鬼字与带尾字母的半截项。
-                    local lim = (#raw <= 2 and p.tail == "") and 7 or COLUMN_ALTS
+                if n_chars == 1 and p.tail ~= "" then
+                    -- 正在敲下一音节声母（如 wog / wom / nih）：绝不挂带尾字母的项（我g），
+                    -- 且仅保留真正高频的常用单字（如 uiy -> 式/诗/试/识），屏蔽 㦱/𢦴/𣂽 等生僻字。
+                    local seen = { [p.text] = true }
+                    local alts = {}
                     for idx = 1, max_scan do
                         local other = paths[idx]
-                        if other ~= p and not seen[other.text] and #alts < lim then
+                        if other ~= p and not seen[other.text] and #alts < page_size then
                             local keep = true
-                            if p.tail ~= "" then
-                                -- 正在敲下一音节声母（如 wog / wom / nih）：绝不挂带尾字母的项（我g），
-                                -- 且仅保留真正高频的常用单字（如 uiy -> 式/诗/试/识），屏蔽 㦱/𢦴/𣂽 等生僻字。
-                                if other.tail ~= "" then
-                                    keep = false
-                                elseif #other.blocks == 1 then
-                                    local f = decode.word_freq(other.blocks[1].edge.z, other.blocks[1].text)
-                                    keep = f >= 500
-                                end
-                            elseif #raw > 2 and #other.blocks == 1 then
-                                local gap = (p.score or 0) - (other.score or 0)
+                            if other.tail ~= "" then
+                                keep = false
+                            elseif #other.blocks == 1 then
                                 local f = decode.word_freq(other.blocks[1].edge.z, other.blocks[1].text)
-                                keep = f >= 500 or (f >= 50 and gap <= 4.0)
+                                keep = f >= 500
                             end
                             if keep then
                                 seen[other.text] = true
@@ -633,123 +618,23 @@ local function tree(ctx,layout,raw,p,paths,focus)
                             end
                         end
                     end
-                elseif #cross_len > 0 then
-                    -- 单块短词异长竞争（如小写混输中 使用 vs 诗）：优先列有竞争力的异长候选，再用真词及软纠错原合法读法补齐至多 COLUMN_ALTS 条。
-                    local w = words[1]
-                    for idx = 1, max_scan do
-                        local other = paths[idx]
-                        if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
-                            local other_z = span_z(other, 1, n_chars)
-                            if other_z ~= w.z and decode.is_pure(other) and decode.word_freq(other_z, other.text) > 0 then
-                                seen[other.text] = true
-                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
-                            end
-                        end
-                    end
-                    for _, other in ipairs(cross_len) do
-                        if not seen[other.text] and #alts < COLUMN_ALTS then
-                            seen[other.text] = true
-                            alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
-                        end
-                    end
-                    for idx = 1, max_scan do
-                        local other = paths[idx]
-                        if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
-                            local gap = (p.score or 0) - (other.score or 0)
-                            local other_z = span_z(other, 1, n_chars)
-                            local exact_alt = other_z ~= w.z and decode.is_pure(other) and gap <= 5.5
-                            if decode.word_freq(w.z, other.text) > 0 or gap <= 1.5 or exact_alt then
-                                seen[other.text] = true
-                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
-                            end
-                        end
-                    end
-                    if #alts < COLUMN_ALTS then
-                        for _, sub in ipairs(decode.word_alts(layout, p.blocks, 1, n_chars, seen, COLUMN_ALTS - #alts)) do
-                            alts[#alts + 1] = { text = sub, from = 0, to = #raw }
-                        end
-                    end
-                elseif n_words == 1 then
-                    -- 单块多字词（如 你好/其中/我更）：只列真词或极接近的同音词，最多 COLUMN_ALTS 条；无真词则零弹窗。
-                    -- 若首选经软纠错得到，同时保留原合法读法真词（如 乳沟/彭宇）以便一键切回。
-                    local w = words[1]
-                    local exact_word_alts = {}
-                    for idx = 1, max_scan do
-                        local other = paths[idx]
-                        if other ~= p and #other.blocks == n_chars and not seen[other.text] then
-                            local other_z = span_z(other, 1, n_chars)
-                            if other_z ~= w.z and decode.is_pure(other) and decode.word_freq(other_z, other.text) > 0 then
-                                seen[other.text] = true
-                                exact_word_alts[#exact_word_alts + 1] = { text = other.text, from = 0, to = #raw }
-                            end
-                        end
-                    end
-                    for _, item in ipairs(exact_word_alts) do
-                        if #alts < COLUMN_ALTS then alts[#alts + 1] = item end
-                    end
-                    for idx = 1, max_scan do
-                        local other = paths[idx]
-                        if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
-                            local gap = (p.score or 0) - (other.score or 0)
-                            local other_z = span_z(other, 1, n_chars)
-                            local exact_alt = other_z ~= w.z and decode.is_pure(other) and gap <= 5.5
-                            if decode.word_freq(w.z, other.text) > 0 or gap <= 1.5 or exact_alt then
-                                seen[other.text] = true
-                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
-                            end
-                        end
-                    end
-                    if #alts < COLUMN_ALTS then
-                        for _, sub in ipairs(decode.word_alts(layout, p.blocks, 1, n_chars, seen, COLUMN_ALTS - #alts)) do
-                            alts[#alts + 1] = { text = sub, from = 0, to = #raw }
-                        end
-                    end
-                else
-                    -- 带显式隔音符的 2 字输入（如 ye'ui）：仅列相近 2 字备选，不跨越分隔符，最多 COLUMN_ALTS 条。
-                    for idx = 1, max_scan do
-                        local other = paths[idx]
-                        if other ~= p and #other.blocks == n_chars and not seen[other.text] and #alts < COLUMN_ALTS then
-                            local gap = (p.score or 0) - (other.score or 0)
-                            if gap <= 2.5 then
-                                seen[other.text] = true
-                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
-                            end
-                        end
-                    end
+                    if #alts > 0 then overview_idx, overview_all = 1, alts end
+                elseif words[1] and not words[1].pinned then
+                    local alts = collect_focus_alts(
+                        layout, p, words[1], 1, soft_alts, real_rivals, rivals,
+                        (n_words == 1) and cross_len or nil
+                    )
+                    if #alts > 0 then overview_idx, overview_all = 1, alts end
                 end
-                if #alts > 0 then overview_idx, overview_alts = 1, alts end
             else
-                -- 多词长句：优先从最后一个已选词块右边起挑最左 1 个橙块挂备选；若右侧均已固定而左侧仍有橙块，回退扫描左侧。
+                -- 多词长句：优先从最后一个已选词块右边起挑最左 1 个橙块挂统一融合列；若右侧均已固定而左侧仍有橙块，回退扫描左侧。
                 local function pick_overview(first_k, last_k)
                     for k = first_k, last_k do
                         local has_rivals = real_rivals[k] and #real_rivals[k] > 0
                         local has_soft = soft_alts and soft_alts[k] and #soft_alts[k] > 0
                         if words[k].uncertain and (has_rivals or has_soft) then
-                            local w = words[k]
-                            local seen = { [w.text] = true }
-                            local alts = {}
-                            if has_soft then
-                                for _, item in ipairs(soft_alts[k]) do
-                                    if not seen[item.text] and #alts < COLUMN_ALTS then
-                                        seen[item.text] = true
-                                        alts[#alts + 1] = item
-                                    end
-                                end
-                            end
-                            if has_rivals then
-                                for _, sub in ipairs(real_rivals[k]) do
-                                    if not seen[sub] and #alts < COLUMN_ALTS then
-                                        seen[sub] = true
-                                        alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
-                                    end
-                                end
-                            end
-                            if #alts < COLUMN_ALTS then
-                                for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen, COLUMN_ALTS - #alts)) do
-                                    alts[#alts + 1] = { text = sub, from = w.from, to = w.to }
-                                end
-                            end
-                            if #alts > 0 then overview_idx, overview_alts = k, alts; return true end
+                            local alts = collect_focus_alts(layout, p, words[k], k, soft_alts, real_rivals, rivals)
+                            if #alts > 0 then overview_idx, overview_all = k, alts; return true end
                         end
                     end
                     return false
@@ -781,23 +666,32 @@ local function tree(ctx,layout,raw,p,paths,focus)
             or (#code_parts[1] ~= 2 and (code_parts[1] .. " ") or code_parts[1])
         local row = { flag, w.from, w.to, code_col, w.text .. SEP }
         if selected then
-            -- 焦点词块：三段融合候选列（模型竞争词 → 个人学词与词典同长词 → 前缀短词与首字单字），每页 8 条并标 p<页>/<总页>。
-            local all_alts = collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rivals)
-            local total_pages = math.max(1, math.ceil(#all_alts / PAGE_SIZE))
+            -- 焦点词块：三段融合候选列，每页 page_size 条并标 p<页>/<总页>。
+            local all_alts = collect_focus_alts(
+                layout, p, w, k, soft_alts, real_rivals, rivals,
+                (n_words == 1) and cross_len or nil
+            )
+            local total_pages = math.max(1, math.ceil(#all_alts / page_size))
             local p_idx, p_focus, p_raw = (ctx and ctx:get_property("nova_ps_page") or ""):match("^(%d+):(%d+):(.*)$")
             local page = (tonumber(p_focus) == focus and p_raw == raw)
                 and math.min(tonumber(p_idx) or 0, total_pages - 1) or 0
             if total_pages > 1 then
                 row[1] = row[1] .. "p" .. (page + 1) .. "/" .. total_pages
             end
-            local start_i = page * PAGE_SIZE + 1
-            local end_i = math.min(#all_alts, (page + 1) * PAGE_SIZE)
+            local start_i = page * page_size + 1
+            local end_i = math.min(#all_alts, (page + 1) * page_size)
             for j = start_i, end_i do
                 local item = all_alts[j]
                 row[#row + 1] = table.concat({ item.text, "", item.to, item.from }, SEP)
             end
-        elseif overview and overview_alts then
-            for _, item in ipairs(overview_alts) do
+        elseif overview and overview_all then
+            local total_pages = math.max(1, math.ceil(#overview_all / page_size))
+            if total_pages > 1 then
+                row[1] = row[1] .. "p1/" .. total_pages
+            end
+            local end_i = math.min(#overview_all, page_size)
+            for j = 1, end_i do
+                local item = overview_all[j]
                 row[#row + 1] = table.concat({ item.text, "", item.to, item.from }, SEP)
             end
         end
@@ -2476,8 +2370,10 @@ function M.keys(key,ctx)
                     end
                 end
                 if not target then return 2 end
-                local prev_shown=#blocks[target].choices
-                local start_page=(prev_shown>=PAGE_SIZE) and 1 or 0
+                local page_size = effective_page_size(ctx)
+                local ov_total = tonumber(blocks[target].flag:match("p%d+/(%d+)")) or 1
+                local prev_shown = #blocks[target].choices
+                local start_page = (prev_shown >= page_size and ov_total > 1) and 1 or 0
                 ctx:set_property("nova_ps_focus_text",current_top_text(ctx))
                 ctx:set_property("nova_ps_focus",tostring(target))
                 ctx:set_property("nova_cursor",tostring(blocks[target].to))
@@ -2695,21 +2591,30 @@ function M.keys(key,ctx)
                 if b.head:find("o",1,true) then ov=b;break end
             end
             local ch=ov and ov.choices[n]
-            local in_menu=false
-            if ch and ch.from==0 and ch.to==#raw then
-                local total=tonumber(ctx:get_property("nova_ps_count")) or 0
-                for i=1,total do
-                    if ctx:get_property("nova_ps_text_"..i)==ch.text then in_menu=true;break end
-                end
-                if not in_menu and seg and seg.menu then
-                    local avail=seg.menu:prepare(10)
-                    for idx=0,avail-1 do
-                        local c=seg.menu:get_candidate_at(idx)
-                        if c and c.text==ch.text then in_menu=true;break end
-                    end
+            local menu_idx=nil
+            if ch and ch.from==0 and ch.to==#raw and seg and seg.menu then
+                local avail=seg.menu:prepare(10)
+                for idx=0,avail-1 do
+                    local c=seg.menu:get_candidate_at(idx)
+                    if c and c.text==ch.text then menu_idx=idx;break end
                 end
             end
-            if ch and ((ch.from>0 or ch.to<#raw) or not in_menu) then
+            if ch and (ch.from>0 or ch.to<#raw) then
+                ctx:set_property("nova_ps_page","")
+                apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text,blocks)
+                ctx:refresh_non_confirmed_composition()
+            elseif ch and menu_idx then
+                ctx:set_property("nova_ps_page","")
+                pick(ctx,menu_idx)
+            elseif ch and #blocks==1 and ch.from==0 and ch.to==#raw then
+                -- 单块整串全覆盖词不在前 8 候选菜单中（如第 8/9 槽位）：锁定刷新并直接上屏。
+                ctx:set_property("nova_ps_page","")
+                apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text,blocks)
+                ctx:set_property("nova_ps_manual","1")
+                ctx:refresh_non_confirmed_composition()
+                ctx:commit()
+            elseif ch then
+                -- 多块软错键等整串备选（不在菜单中）：写入 span pin 锁定并刷新，不提前上屏。
                 ctx:set_property("nova_ps_page","")
                 apply_word_pin(ctx,decode.layout(ctx),raw,ch.from,ch.to,ch.text,blocks)
                 ctx:refresh_non_confirmed_composition()

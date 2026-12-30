@@ -778,8 +778,8 @@ do
             local c_nihj = run_translate(env_st, ctx_st, "nihj")
             assert(c_nihj[1].text == "你含", "soft-typo must NOT steal paths[1]: got " .. tostring(c_nihj[1] and c_nihj[1].text))
             local t_nihj = ctx_st:get_property("nova_tree")
-            assert(t_nihj:find("0oua0\t2\t4\thj\t含\031\t你好\031\0314\0310", 1, true),
-                "nihj must hang orange local alt 你好[0..4] on block 2: " .. t_nihj)
+            assert(t_nihj:find("0oua0p1/", 1, true) and t_nihj:find("\t2\t4\thj\t含\031\t你好\031\0314\0310", 1, true),
+                "nihj must hang orange unified fused alt 你好[0..4] on block 2 with p1/N: " .. t_nihj)
 
             -- 按数字键 1 采纳软错键多字词「你好」，写入 span pin 0:4:你好并干净刷新。
             assert(ps_mod.keys(make_key(49), ctx_st) == 1)
@@ -798,8 +798,9 @@ do
             ctx_st:set_property("nova_ps_focus", "")
             local c_mid = run_translate(env_st, ctx_st, "womfnihj")
             assert(c_mid[1].text == "我们你含", "womfnihj top must remain 我们你含")
-            assert(ctx_st:get_property("nova_tree"):find("0oua0\t6\t8\thj\t含\031\t你好\031\0318\0314", 1, true),
-                "womfnihj must hang 你好[4..8] on block 3: " .. ctx_st:get_property("nova_tree"))
+            assert(ctx_st:get_property("nova_tree"):find("0oua0p1/", 1, true)
+                and ctx_st:get_property("nova_tree"):find("\t6\t8\thj\t含\031\t你好\031\0318\0314", 1, true),
+                "womfnihj must hang unified fused 你好[4..8] on block 3 with p1/N: " .. ctx_st:get_property("nova_tree"))
             assert(ps_mod.keys(make_key(49), ctx_st) == 1)
             assert(ctx_st:get_property("nova_ps_pins") == "4:8:你好")
             local c_mid2 = run_translate(env_st, ctx_st, "womfnihj")
@@ -1199,22 +1200,25 @@ do
                         nova_ps_aux_mode = "explicit", nova_plugins_gen = "m2-fused",
                     }, { english = false })
 
-                    -- 3 字词 jisrji（计算机）：翻遍融合列，验证「同长 3 字词 → 前缀 2 字短词（0..4 如 计算）→ 首字单字（0..2 如 计/机）」
+                    -- 3 字词 jisrji（计算机）：未聚焦自动展开即给满 8 条 p1/N，翻遍融合列验证三段顺序
                     local c3 = run_translate(env, ctx, "jisrji")
                     assert(c3[1].text == "计算机", "expected 计算机, got " .. c3[1].text)
-                    -- 无焦点按 = 在词块树内展开满页 8 条融合列，不写 nova_list
-                    assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1)
-                    assert(ctx:get_property("nova_list") == "", "unfocused = must NOT write nova_list")
-                    assert(ctx:get_property("nova_ps_focus") == "1")
-                    local all_items = {}
                     local first_r = parse_tree_rows(ctx:get_property("nova_tree"))[1]
-                    local _, tot_p = first_r.flag:match("p(%d+)/(%d+)")
+                    local cur_p0, tot_p = first_r.flag:match("p(%d+)/(%d+)")
                     tot_p = tonumber(tot_p) or 1
-                    assert(tot_p >= 2 and #first_r.alts == 8, "jisrji fused list must span >= 2 pages of 8")
+                    assert(cur_p0 == "1" and tot_p >= 2 and #first_r.alts == 8,
+                        "jisrji unfocused overview must immediately expand p1/N (8 items), got " .. first_r.flag .. " #" .. #first_r.alts)
+                    local all_items = {}
                     for pg = 1, tot_p do
                         local r = parse_tree_rows(ctx:get_property("nova_tree"))[1]
+                        assert(r.flag:find("p" .. pg .. "/" .. tot_p, 1, true),
+                            "expected p" .. pg .. "/" .. tot_p .. ", got " .. r.flag)
                         for _, a in ipairs(r.alts) do all_items[#all_items + 1] = a end
-                        if pg < tot_p then assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1) end
+                        if pg < tot_p then
+                            assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1)
+                            assert(ctx:get_property("nova_list") == "", "unfocused/focused = must NOT write nova_list")
+                            assert(ctx:get_property("nova_ps_focus") == "1")
+                        end
                     end
                     -- 核验三段单调递增：先 3 字（to=6），再 2 字前缀（to=4），再 1 字首字（to=2），且去重
                     local stage = 1
@@ -1241,11 +1245,14 @@ do
                     end
                     assert(saw_prefix2 and saw_prefix1, "jisrji fused list must include both 2-char prefix words and 1-char prefix chars")
 
-                    -- 翻到 prefix2_page 并按数字键选中 2 字前缀短词（to=4 < 6）：锁定前半段、不提前上屏、余下 ji 继续实时解码！
+                    -- 聚焦并翻到 prefix2_page 按数字键选中 2 字前缀短词（to=4 < 6）：锁定前半段、不提前上屏、余下 ji 继续实时解码！
                     ps_mod.clear(ctx)
                     run_translate(env, ctx, "jisrji")
-                    assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1)
-                    for _ = 1, prefix2_page do assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1) end
+                    if prefix2_page == 0 then
+                        assert(ps_mod.keys(make_mod_key(0xff09), ctx) == 1) -- Tab focus page 1
+                    else
+                        for _ = 1, prefix2_page do assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1) end
+                    end
                     ctx._committed = nil
                     assert(ps_mod.keys(make_mod_key(48 + prefix2_slot), ctx) == 1)
                     assert(ctx._committed == nil, "picking prefix short word must NOT commit early")
@@ -1259,7 +1266,6 @@ do
 
                     -- 2 字词 nihk（你好）：选第 3 段首字单字（to=2 < 4）锁定首字、余下 hk 继续解码
                     run_translate(env, ctx, "nihk")
-                    assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1)
                     local char_slot, char_text
                     for pg = 0, 5 do
                         local r = parse_tree_rows(ctx:get_property("nova_tree"))[1]
@@ -1278,10 +1284,9 @@ do
                         "after pinning " .. char_text .. ", hk must decode 好, got " .. ctx:get_property("nova_ps_text_1"))
                     ps_mod.clear(ctx)
 
-                    -- 显式辅码约束：niRhk（首字限定辅码 r），第 3 段单字全部必须满足辅码 r（绝不出 泥[db]）
+                    -- 显式辅码约束：niRhk（首字限定辅码 r），未聚焦展开即带第 3 段单字且全部必须满足辅码 r（绝不出 泥[db]）
                     local l_zrm = assert(decode.layout(ctx))
                     run_translate(env, ctx, "niRhk")
-                    assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1)
                     local r_aux = parse_tree_rows(ctx:get_property("nova_tree"))[1]
                     local checked_aux_single = 0
                     for _, a in ipairs(r_aux.alts) do
@@ -1302,7 +1307,6 @@ do
                     }, { english = false })
                     local c_qp3 = run_translate(env_qp, ctx_qp, "jisuanji")
                     assert(c_qp3[1].text == "计算机")
-                    assert(ps_mod.keys(make_mod_key(0x3d), ctx_qp) == 1)
                     local saw_qp_p2, saw_qp_p1 = false, false
                     for _ = 1, 6 do
                         local rq = parse_tree_rows(ctx_qp:get_property("nova_tree"))[1]
@@ -1317,7 +1321,7 @@ do
                     print("phonoshape: M2 3-stage fused list, aux constraints & prefix-pin continuation passed")
                 end
 
-                -- (3) & (4) 传统翻页键树内直翻（无焦点活跃块/橙块/末块、p1/N→p2/N、首页 -/Esc 收起、hotkeys）+ 去 ↓/↑ 与 nova_list
+                -- (3) & (4) 传统翻页键树内直翻（统一满页展开、无焦点 = 直翻 p2/N、无展开块 = 展开 p1/N、-/Esc 收起、hotkeys）+ 去 ↓/↑ 与 nova_list
                 do
                     local km_dir = tmp_user .. "/km_page"
                     assert(os.execute("mkdir -p '" .. km_dir .. "'"))
@@ -1332,33 +1336,29 @@ do
                         nova_keymap_dirs = km_dir .. "/",
                     }, { english = false })
 
-                    -- (3a) 无焦点首页简洁预览：单音节 2 键保 7 条，多字词 ≤ 4 条；↓/↑ 直接放行 return 2 且不写 nova_list / h<idx>
+                    -- (3a) 无焦点单块一展开即给满 8 条（p1/N）；↓/↑ 直接放行 return 2 且不写 nova_list / h<idx>
                     run_translate(env, ctx, "ui")
                     local r_ui0 = parse_tree_rows(ctx:get_property("nova_tree"))[1]
-                    assert(#r_ui0.alts == 7, "unfocused 2-key ui must preserve 7 preview alts, got " .. #r_ui0.alts)
+                    local cur0, tot1 = r_ui0.flag:match("p(%d+)/(%d+)")
+                    assert(cur0 == "1" and tonumber(tot1) >= 2 and #r_ui0.alts == 8,
+                        "unfocused 2-key ui must expand unified full page p1/N (8 items), got " .. r_ui0.flag .. " #" .. #r_ui0.alts)
                     assert(ps_mod.keys(make_mod_key(0xff54), ctx) == 2, "Down must pass through (return 2)")
                     assert(ps_mod.keys(make_mod_key(0xff52), ctx) == 2, "Up must pass through (return 2)")
                     assert(ctx:get_property("nova_list") == "" and not ctx:get_property("nova_tree"):find("h1", 1, true))
 
-                    -- 无焦点按 = 留在树内展开满页 8 条（p1/N，立出第 8 条新候选），再按 = 翻 p2/N，按 - 回 p1/N，再按 - 收起回无焦点树！
+                    -- 无焦点已展示满页且 N>1 时按 = 直接聚焦并翻到 p2/N；按 - 回 p1/N；再按 - 收起回无焦点树！
                     assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1)
                     assert(ctx:get_property("nova_list") == "" and ctx:get_property("nova_ps_focus") == "1")
-                    local r_ui1 = parse_tree_rows(ctx:get_property("nova_tree"))[1]
-                    local cur1, tot1 = r_ui1.flag:match("p(%d+)/(%d+)")
-                    assert(cur1 == "1" and tonumber(tot1) >= 2 and #r_ui1.alts == 8,
-                        "unfocused = on ui must expand p1/N (8 items), got " .. r_ui1.flag .. " #" .. #r_ui1.alts)
-                    assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1)
                     local r_ui2 = parse_tree_rows(ctx:get_property("nova_tree"))[1]
-                    assert(r_ui2.flag:find("p2/" .. tot1, 1, true) and r_ui2.alts[1].text ~= r_ui1.alts[1].text)
+                    assert(r_ui2.flag:find("p2/" .. tot1, 1, true) and #r_ui2.alts == 8 and r_ui2.alts[1].text ~= r_ui0.alts[1].text,
+                        "unfocused = on full-page overview must jump directly to p2/N, got " .. r_ui2.flag)
                     assert(ps_mod.keys(make_mod_key(0x2d), ctx) == 1) -- p2 -> p1
                     assert(parse_tree_rows(ctx:get_property("nova_tree"))[1].flag:find("p1/" .. tot1, 1, true))
                     assert(ps_mod.keys(make_mod_key(0x2d), ctx) == 1) -- p1 按 - 收起回无焦点树
                     assert(ctx:get_property("nova_ps_focus") == "" and ctx:get_property("nova_ps_page") == ""
                         and ctx._committed == nil, "- on p1 must collapse to unfocused tree without committing")
 
-                    -- nova_hotkeys 自定义翻页键 Ctrl+N / Ctrl+P + Esc 收起
-                    assert(ps_mod.keys(make_mod_key(string.byte("n"), { ctrl = true }), ctx) == 1)
-                    assert(parse_tree_rows(ctx:get_property("nova_tree"))[1].flag:find("p1/" .. tot1, 1, true))
+                    -- nova_hotkeys 自定义翻页键 Ctrl+N（直翻 p2/N） / Ctrl+P（回 p1/N） + Esc 收起
                     assert(ps_mod.keys(make_mod_key(string.byte("n"), { ctrl = true }), ctx) == 1)
                     assert(parse_tree_rows(ctx:get_property("nova_tree"))[1].flag:find("p2/" .. tot1, 1, true))
                     assert(ps_mod.keys(make_mod_key(string.byte("p"), { ctrl = true }), ctx) == 1)
@@ -1376,7 +1376,7 @@ do
                         "Tab + 1 without paging must pin, not commit early")
                     ps_mod.clear(ctx)
 
-                    -- (3b) 多词无橙块句 womfnihk（我们 | 你好）：无焦点按 PageDown 自动锁定最后一块（块 2）展开 8 条融合列
+                    -- (3b) 多词无橙块句 womfnihk（我们 | 你好）：无焦点按 PageDown 自动锁定最后一块（块 2）展开 8 条融合列 p1/N
                     run_translate(env, ctx, "womfnihk")
                     local r_wm0 = parse_tree_rows(ctx:get_property("nova_tree"))
                     assert(#r_wm0 == 2 and #r_wm0[2].alts == 0)
@@ -1389,15 +1389,18 @@ do
                     assert(ctx:get_property("nova_ps_focus") == "" and ctx:get_property("nova_ps_page") == "")
                     ps_mod.clear(ctx)
 
-                    -- (3c) 多词有橙块句 womfnihj（我们 | 你 | 含[橙]）：无焦点按 = 自动锁定橙块（块 3）展开融合列
+                    -- (3c) 多词有橙块句 womfnihj（我们 | 你 | 含[橙]）：无焦点已展开满页 8 条（含软错键 你好）+ p1/N，按 = 直接翻 p2/N
                     run_translate(env, ctx, "womfnihj")
+                    local r_or0 = parse_tree_rows(ctx:get_property("nova_tree"))
+                    assert(r_or0[3].alts[1].text == "你好" and #r_or0[3].alts == 8 and r_or0[3].flag:find("p1/", 1, true),
+                        "unfocused orange block must immediately expand unified 8-alt p1/N starting with 你好")
                     assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1)
                     assert(ctx:get_property("nova_ps_focus") == "3" and ctx:get_property("nova_list") == "")
                     local r_or = parse_tree_rows(ctx:get_property("nova_tree"))
-                    assert(r_or[3].alts[1].text == "你好" and #r_or[3].alts == 8,
-                        "unfocused = on orange block must expand block 3 starting with soft-typo 你好")
+                    assert(r_or[3].flag:find("p2/", 1, true) and #r_or[3].alts == 8,
+                        "unfocused = on full-page orange block must jump directly to p2/N, got " .. r_or[3].flag)
                     ps_mod.clear(ctx)
-                    print("phonoshape: M2 in-tree pagination (active/orange/last block, p1/N->p2/N, -/Esc collapse, no Down/Up/nova_list) passed")
+                    print("phonoshape: M2 in-tree pagination (unified full-page, p1/N->p2/N, -/Esc collapse, no Down/Up/nova_list) passed")
                 end
 
                 -- (5) & (6) 翻页选单块整词直上屏 + 双向写 nova_learned.txt + nova_undo 撤销 + Shift+Delete / Ctrl+Delete / hotkeys 删学词 + 守卫 + 钩子协作
@@ -1435,8 +1438,7 @@ do
                     local c_uu = run_translate(env, ctx, "jiui")
                     local menu_set = {}
                     for _, c in ipairs(c_uu) do menu_set[c.text] = true end
-                    assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1) -- expand p1/N
-                    assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1) -- turn to p2/N
+                    assert(ps_mod.keys(make_mod_key(0x3d), ctx) == 1) -- unfocused full-page p1/N -> straight to p2/N
                     local r_uu2 = parse_tree_rows(ctx:get_property("nova_tree"))[1]
                     assert(r_uu2.flag:find("p2/", 1, true), "jiui must have page 2, got " .. r_uu2.flag)
                     local p2_slot, p2_word
@@ -1845,6 +1847,89 @@ do
                     assert(has_cf, "word_counterfactual must inject 返乡代理 into spare slot when GPT-2 beam proposes 返乡戴笠")
 
                     print("phonoshape: M2 stability (no single-char poison, soft-pinned prefix, pinned GPT-2 mask) + block-following nav + OmniBench guards + Phase 1-3 passed")
+                end
+
+                -- (8) 统一实底候选列 + 自定义每页候选数（nova_candidate_count 3..9、钳制、1 键上屏封顶 8、p.tail 过滤、按自定义页大小直翻第 2 页）
+                do
+                    local km_one = tmp_user .. "/km_one_commit"
+                    assert(os.execute("mkdir -p '" .. km_one .. "'"))
+                    local kf = assert(io.open(km_one .. "/keys.yaml", "w"))
+                    kf:write("number_one_commits: true\n")
+                    kf:close()
+
+                    local env_cc, ctx_cc = make_live_env({
+                        nova_layout_type = "phonoshape",
+                        nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                        nova_ps_aux_mode = "explicit", nova_plugins_gen = "m3-cand-count",
+                    }, { english = false })
+
+                    for _, tc in ipairs({
+                        { prop = "", want = 8 },
+                        { prop = "abc", want = 8 },
+                        { prop = "1", want = 3 },
+                        { prop = "3", want = 3 },
+                        { prop = "5", want = 5 },
+                        { prop = "9", want = 9 },
+                        { prop = "15", want = 9 },
+                    }) do
+                        ps_mod.clear(ctx_cc)
+                        ctx_cc:set_property("nova_candidate_count", tc.prop)
+                        run_translate(env_cc, ctx_cc, "ui")
+                        local r_ov = parse_tree_rows(ctx_cc:get_property("nova_tree"))[1]
+                        assert(#r_ov.alts == tc.want and r_ov.flag:find("p1/", 1, true),
+                            string.format("ps overview count prop=%q expected %d alts with p1/N, got #%d (%s)",
+                                tc.prop, tc.want, #r_ov.alts, r_ov.flag))
+                        -- 无焦点已满页且 N>1 时按 = 直翻第 2 页，同样给满 want 条
+                        assert(ps_mod.keys(make_mod_key(0x3d), ctx_cc) == 1)
+                        local r_p2 = parse_tree_rows(ctx_cc:get_property("nova_tree"))[1]
+                        assert(#r_p2.alts == tc.want and r_p2.flag:find("p2/", 1, true),
+                            string.format("ps page 2 prop=%q expected %d alts with p2/N, got #%d (%s)",
+                                tc.prop, tc.want, #r_p2.alts, r_p2.flag))
+                    end
+
+                    -- number_one_commits (nova_alt_label_start == "2") 时，nova_candidate_count=9 自动封顶为 8
+                    local env_one, ctx_one = make_live_env({
+                        nova_layout_type = "phonoshape",
+                        nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                        nova_ps_aux_mode = "explicit", nova_plugins_gen = "m3-one-commit",
+                        nova_keymap_dirs = km_one .. "/",
+                        nova_candidate_count = "9",
+                    }, { english = false })
+                    run_translate(env_one, ctx_one, "ui")
+                    assert(ctx_one:get_property("nova_alt_label_start") == "2")
+                    local r_one = parse_tree_rows(ctx_one:get_property("nova_tree"))[1]
+                    assert(#r_one.alts == 8 and r_one.flag:find("p1/", 1, true),
+                        "number_one_commits must cap page_size 9 -> 8, got #" .. #r_one.alts)
+                    ps_mod.clear(ctx_one)
+
+                    -- p.tail ~= "" 保留低频生僻字与带尾字母过滤：lower 下先打 wo 再打 wog，不挂带尾字母的「我g」或生僻鬼字
+                    local env_tail, ctx_tail = make_live_env({
+                        nova_layout_type = "phonoshape",
+                        nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
+                        nova_ps_aux_mode = "explicit", nova_plugins_gen = "m3-tail-guard",
+                    }, { english = false })
+                    run_translate(env_tail, ctx_tail, "wo")
+                    run_translate(env_tail, ctx_tail, "wog")
+                    local rows_tail = parse_tree_rows(ctx_tail:get_property("nova_tree"))
+                    for _, row in ipairs(rows_tail) do
+                        for _, a in ipairs(row.alts) do
+                            assert(not a.text:find("g", 1, true),
+                                "p.tail ~= '' overview must never include trailing-letter alt: " .. a.text)
+                        end
+                    end
+
+                    -- 未聚焦单块第 8 槽位（不在前 8 paths 菜单中的词典同音项）按数字键 8 直接上屏
+                    ps_mod.clear(ctx_cc)
+                    ctx_cc:set_property("nova_candidate_count", "8")
+                    run_translate(env_cc, ctx_cc, "jiui")
+                    local r_j8 = parse_tree_rows(ctx_cc:get_property("nova_tree"))[1]
+                    assert(#r_j8.alts == 8)
+                    local want8 = r_j8.alts[8].text
+                    ctx_cc._committed = nil
+                    assert(ps_mod.keys(make_mod_key(48 + 8), ctx_cc) == 1)
+                    assert(ctx_cc._committed == want8 or ctx_cc._selected ~= nil,
+                        "unfocused single-block digit 8 must commit/select slot 8: " .. want8)
+                    print("phonoshape: M3 unified column + custom nova_candidate_count (3..9, clamp, label_start=2, p.tail guard) passed")
                 end
             end)
             _G.rime_api.get_user_data_dir = orig_user_dir

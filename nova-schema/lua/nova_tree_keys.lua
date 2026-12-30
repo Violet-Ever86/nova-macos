@@ -36,6 +36,17 @@ local undo = require("nova_undo")
 local navigation_sessions = require("nova_navigation_session")
 local function navigation_env(ctx) return navigation_sessions.lookup(ctx, "tree") end
 
+local function effective_page_size(ctx)
+    local raw = ctx and ctx:get_property("nova_candidate_count") or ""
+    local n = math.floor(tonumber(raw) or 8)
+    if n < 3 then n = 3 elseif n > 9 then n = 9 end
+    local label_start = ctx and ctx:get_property("nova_alt_label_start") or ""
+    if (label_start == "2" or (ctx and hotkeys.number_one_commits and hotkeys.number_one_commits(ctx))) and n > 8 then
+        n = 8
+    end
+    return n
+end
+
 -- 全拼简拼的音节是「声母键 + 通配符」两个字符（nVhV），见 nova.schema.yaml 的 abbrev 规则和 nova_quanpin。
 local syllable = require("nova_syllables")
 
@@ -313,6 +324,7 @@ local function parse_tree(tree)
                         english = head_flags:find("e", 1, true) ~= nil,
                         overview = fields[1]:find("o", 1, true) ~= nil,
                         highlight = tonumber(fields[1]:match("h(%d+)")),
+                        total_pages = tonumber(fields[1]:match("p%d+/(%d+)")),
                         from = tonumber(fields[2]), to = tonumber(fields[3]), key = fields[4],
                         text = before_separator(fields[5]), alts = {} }
         for i = 6, #fields do
@@ -1121,13 +1133,20 @@ local function turn_page(ctx, step)
     ctx:refresh_non_confirmed_composition()
 end
 
--- 没有焦点、挂着候选列（标记 o）时往后翻页翻的是这一列：聚焦这块，显示它的第 1 页。候选列只列
--- COLUMN_ALTS 个，焦点块每页 MAX_ALTS 个（见 nova_sentences），第 1 页已经比列里多。
--- 没有候选列时返回 false，照旧打开整句列表或交给 Rime。
+-- 没有焦点、挂着候选列（标记 o）时往后翻页翻的是这一列：
+-- 若当前列已展开满页（#block.alts >= page_size）且总页数 > 1，聚焦这块并直接翻到第 2 页；
+-- 否则聚焦这块停在第 1 页。没有候选列时返回 false，照旧打开整句列表或交给 Rime。
 local function page_column(ctx)
+    local seg = ctx.composition and ctx.composition.back and ctx.composition:back() or nil
+    local base = seg and seg._start or 0
+    local page_size = effective_page_size(ctx)
     for _, block in ipairs((parse_tree(ctx:get_property("nova_tree") or ""))) do
         if block.overview then
-            set_cursor(ctx, block.to, true)
+            set_cursor(ctx, base + block.to, true)
+            if #block.alts >= page_size and (block.total_pages or 1) > 1 then
+                local cursor = cursor_of(ctx)
+                ctx:set_property("nova_alt_page", "1:" .. cursor .. ":" .. ctx.input)
+            end
             ctx:refresh_non_confirmed_composition()
             return true
         end

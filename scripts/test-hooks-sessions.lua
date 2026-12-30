@@ -282,5 +282,47 @@ destroy_session(s_norm)
 destroy_session(s_ps_lo)
 destroy_session(s_ps_ex)
 
+-- 6. 多会话共用同一插件时，nova.candidates.page_size / current / add 按各自会话属性独立生效
+local cand_dir = tmp_root .. "/cand_session/"
+mkdir(cand_dir)
+write_file(cand_dir .. "manifest.yaml", "id: cand_session\ntype: hook\ncapabilities: [candidate_column]\n")
+write_file(cand_dir .. "hook.lua", [[
+    return {
+        on_filter = function(cands, c)
+            local ps = nova.candidates.page_size(c)
+            local cur = nova.candidates.current(c)
+            nova.candidates.add(c, { "A", "B", "C", "D", "E", "F", "G", "H", "I", "J" })
+            local cur2 = nova.candidates.current(c)
+            nova.storage.set(c:get_property("nova_layout"), tostring(ps) .. ":" .. tostring(cur and cur.label_start or 0) .. ":" .. tostring(cur2 and #cur2.items or 0))
+            return nil
+        end,
+    }
+]])
+local s_c1 = make_session("C1", { cand_dir }, "cand_sess_1")
+s_c1.engine.context.input = "nihk"
+s_c1.engine.context:set_property("nova_layout", "s1")
+s_c1.engine.context:set_property("nova_candidate_count", "4")
+s_c1.engine.context:set_property("nova_alt_label_start", "")
+s_c1.engine.context:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31")
+
+local s_c2 = make_session("C2", { cand_dir }, "cand_sess_1")
+s_c2.engine.context.input = "nihk"
+s_c2.engine.context:set_property("nova_layout", "s2")
+s_c2.engine.context:set_property("nova_candidate_count", "9")
+s_c2.engine.context:set_property("nova_alt_label_start", "2")
+s_c2.engine.context:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31")
+
+filter_all(s_c1)
+filter_all(s_c2)
+
+local cf = assert(io.open(tmp_root .. "/user_data/plugin_data/cand_session.tsv", "rb"))
+local ctxt = cf:read("a") or ""
+cf:close()
+check(ctxt:find("s1\t4:1:4", 1, true) ~= nil, "session C1 clamped nova.candidates to page_size=4, label_start=1")
+check(ctxt:find("s2\t8:2:8", 1, true) ~= nil, "session C2 clamped nova.candidates to page_size=8 when label_start=2")
+
+destroy_session(s_c1)
+destroy_session(s_c2)
+
 os.execute('rm -rf "' .. tmp_root .. '"')
 print(string.format("PASS %d nova_hooks session checks", passed))

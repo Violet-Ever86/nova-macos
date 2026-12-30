@@ -371,6 +371,206 @@ do
         "nova_tree_input records segment bounds, got: " .. tostring(props.nova_tree_input))
 end
 
+-- 11. Unified column + custom nova_candidate_count across Engine 1.0 (nova_sentences + nova_tree_keys) & nova_table
+do
+    local function parse_tree_first_row(tree_str)
+        local line = (tree_str or ""):match("^([^\n]+)")
+        if not line then return nil end
+        local fields = {}
+        for part in (line .. "\t"):gmatch("(.-)\t") do fields[#fields + 1] = part end
+        local alts = {}
+        for i = 6, #fields do
+            if fields[i] ~= "" then alts[#alts + 1] = fields[i] end
+        end
+        return { flags = fields[1] or "", alts = alts }
+    end
+
+    -- 11a. Engine 1.0 nova_sentences: overview & focus share all_alternatives with nova_candidate_count (3..9, clamp, label_start=2)
+    local words_12 = { "测试", "侧室", "册式", "策士", "测视", "侧视", "策室", "测式", "厕室", "测事", "策事", "侧事" }
+    local function run_s10(extra_props)
+        local props = {}
+        for k, v in pairs(extra_props or {}) do props[k] = v end
+        local seg = { _start = 0, _end = 4, selected_index = 0, has_tag = function(_, tag) return tag == "abc" end }
+        local ctx = {
+            input = "ceui",
+            composition = { back = function() return seg end, empty = function() return false end },
+            get_property = function(_, k) return props[k] or "" end,
+            set_property = function(_, k, v) props[k] = v end,
+            get_option = function(_, k) return k == "zrm" end,
+        }
+        local env = {
+            tree_enabled = true, tree_debug = false, lm_enabled = false, lm_orange = false,
+            word_penalty = 0.0, valid = {}, fixes = {},
+            cache = {}, cache_size = 0, weights = {}, decoded = {},
+            raw = {}, raw_size = 0, deep_chars = {}, deep_chars_size = 0,
+            orig = {}, aux_chars = {}, learned_gen = 0, alt = {}, alt_prop = "", fuzzy_sig = "",
+            translator = {
+                query = function(_, code)
+                    local dict = {
+                        ceui = words_12,
+                        ce = { "测", "策", "侧", "册", "厕" },
+                        ui = { "试", "是", "时", "事" },
+                    }
+                    local list = dict[code] or {}
+                    local i = 0
+                    return {
+                        iter = function()
+                            return function()
+                                i = i + 1
+                                if list[i] then
+                                    return { text = list[i], _start = 0, _end = #code, quality = 20 - i }
+                                end
+                            end
+                        end,
+                    }
+                end,
+            },
+            engine = {
+                context = ctx,
+                schema = {
+                    config = {
+                        get_bool = function(_, k) return k == "nova_tree/enabled" end,
+                        get_int = function() return nil end,
+                        get_string = function() return nil end,
+                    },
+                },
+            },
+        }
+        local orig_yield = yield
+        yield = function(_) end
+        local cands = { Candidate("sentence", 0, 4, "测试", "") }
+        local iter = { iter = function() local i = 0; return function() i = i + 1; return cands[i] end end }
+        sentences.func(iter, env)
+        yield = orig_yield
+        return parse_tree_first_row(props.nova_tree), props
+    end
+
+    for _, tc in ipairs({
+        { count = "", want = 8 },
+        { count = "bad", want = 8 },
+        { count = "1", want = 3 },
+        { count = "3", want = 3 },
+        { count = "5", want = 5 },
+        { count = "9", want = 9 },
+        { count = "20", want = 9 },
+    }) do
+        local row_ov = run_s10({ nova_candidate_count = tc.count })
+        check(row_ov and row_ov.flags:find("o", 1, true) and row_ov.flags:find("p1/", 1, true) and #row_ov.alts == tc.want,
+            string.format("1.0 overview count=%q expected %d alts with o+p1/N, got flags=%s #%d",
+                tc.count, tc.want, tostring(row_ov and row_ov.flags), row_ov and #row_ov.alts or -1))
+        local row_f = run_s10({ nova_candidate_count = tc.count, nova_cursor = "4" })
+        check(row_f and row_f.flags:find("f", 1, true) and row_f.flags:find("p1/", 1, true) and #row_f.alts == tc.want,
+            string.format("1.0 focus count=%q expected %d alts with f+p1/N, got flags=%s #%d",
+                tc.count, tc.want, tostring(row_f and row_f.flags), row_f and #row_f.alts or -1))
+    end
+
+    -- 1.0 number_one_commits (via keymap) caps nova_candidate_count=9 to 8
+    local km_dir = tmp_root .. "/km_one/"
+    assert(os.execute('mkdir -p "' .. km_dir .. '"'))
+    local kf = assert(io.open(km_dir .. "keys.yaml", "w"))
+    kf:write("number_one_commits: true\n")
+    kf:close()
+    local row_cap, props_cap = run_s10({ nova_candidate_count = "9", nova_keymap_dirs = km_dir, nova_plugins_gen = "ls-one" })
+    check(props_cap.nova_alt_label_start == "2" and #row_cap.alts == 8 and row_cap.flags:find("p1/", 1, true),
+        string.format("1.0 number_one_commits caps 9->8, got label_start=%s #%d (%s)",
+            tostring(props_cap.nova_alt_label_start), #row_cap.alts, row_cap.flags))
+
+    -- 11b. nova_tree_keys page_column: full-page overview + total>1 jumps straight to page 2; partial/1-page stays page 1
+    local function make_ov_tree(n_alts, page_flag)
+        local parts = { "0oa0" .. (page_flag or ""), "0", "4", "ceui", "测试\031" }
+        for i = 1, n_alts do parts[#parts + 1] = "词" .. i .. "\031\0314" end
+        return table.concat(parts, "\t")
+    end
+    do
+        local env, ctx, _, props = make_env({
+            input = "ceui",
+            cands = { { text = "测试", _start = 0, _end = 4 } },
+            props = { nova_tree = make_ov_tree(8, "p1/3") },
+        })
+        local rc = tree_keys.func(make_key(0xff56), env) -- PageDown
+        check(rc == 1 and ctx:get_property("nova_cursor") == "4"
+            and props.nova_alt_page == "1:4:ceui" and (props.nova_list or "") == "",
+            "1.0 PageDown on full 8-alt p1/3 overview must focus and jump straight to page 2, got cursor="
+                .. tostring(props.nova_cursor) .. " page=" .. tostring(props.nova_alt_page))
+    end
+    do
+        local env, ctx, _, props = make_env({
+            input = "ceui",
+            cands = { { text = "测试", _start = 0, _end = 4 } },
+            props = { nova_tree = make_ov_tree(5, "p1/2"), nova_candidate_count = "5" },
+        })
+        local rc = tree_keys.func(make_key(0xff56), env)
+        check(rc == 1 and props.nova_alt_page == "1:4:ceui",
+            "1.0 PageDown with custom count=5 on 5-alt p1/2 must jump straight to page 2, got " .. tostring(props.nova_alt_page))
+    end
+    do
+        local env, _, _, props = make_env({
+            input = "ceui",
+            cands = { { text = "测试", _start = 0, _end = 4 } },
+            props = { nova_tree = make_ov_tree(5, ""), nova_candidate_count = "5" },
+        })
+        local rc = tree_keys.func(make_key(0xff56), env)
+        check(rc == 1 and props.nova_cursor == "4" and (props.nova_alt_page or "") == "",
+            "1.0 PageDown on 1-page overview must focus on page 1, got page=" .. tostring(props.nova_alt_page))
+    end
+
+    -- 11c. Pure shape-code nova_table: single-block overview & focused block honor nova_candidate_count (3..9, clamp, label_start=2)
+    local tbl_dir = tmp_root .. "/tbl/"
+    assert(os.execute('mkdir -p "' .. tbl_dir .. '"'))
+    local mf = assert(io.open(tbl_dir .. "manifest.yaml", "w"))
+    mf:write("id: test-tbl\ntype: table\nname: 测试形码\nmax_code_len: 4\nalphabet: abcdefghijklmnopqrstuvwxy\ndelimiter: ';'\n")
+    mf:close()
+    local tf = assert(io.open(tbl_dir .. "table.tsv", "w"))
+    for i = 1, 12 do tf:write("aaaa\t字" .. i .. "\n") end
+    tf:close()
+
+    local nova_table = require("nova_table")
+    local function run_table(extra_props)
+        local props = {
+            nova_layout_type = "table",
+            nova_layout = "test-tbl",
+            nova_layout_dir = tbl_dir,
+            nova_plugins_gen = "tbl-cc",
+        }
+        for k, v in pairs(extra_props or {}) do props[k] = v end
+        local seg = { _start = 0, _end = 4, has_tag = function(_, t) return t == "nova_table" end }
+        local ctx = {
+            input = "aaaa", caret_pos = 4,
+            composition = { back = function() return seg end, empty = function() return false end },
+            get_property = function(_, k) return props[k] or "" end,
+            set_property = function(_, k, v) props[k] = v end,
+            get_option = function() return false end,
+            is_composing = function() return true end,
+            commit = function() end, clear = function() end,
+            refresh_non_confirmed_composition = function() end,
+        }
+        local env = { engine = { context = ctx, commit_text = function() end } }
+        local orig_yield = yield
+        yield = function(_) end
+        nova_table.func("aaaa", seg, env)
+        yield = orig_yield
+        return parse_tree_first_row(props.nova_tree), props
+    end
+
+    for _, tc in ipairs({
+        { count = "", want = 8 },
+        { count = "2", want = 3 },
+        { count = "4", want = 4 },
+        { count = "9", want = 9 },
+        { count = "99", want = 9 },
+    }) do
+        local r_ov = run_table({ nova_candidate_count = tc.count })
+        check(r_ov and r_ov.flags:find("o", 1, true) and #r_ov.alts == tc.want,
+            string.format("nova_table overview count=%q expected %d alts, got #%d", tc.count, tc.want, r_ov and #r_ov.alts or -1))
+        local r_f = run_table({ nova_candidate_count = tc.count, nova_table_focus = "1" })
+        check(r_f and r_f.flags:find("f", 1, true) and #r_f.alts == tc.want,
+            string.format("nova_table focus count=%q expected %d alts, got #%d", tc.count, tc.want, r_f and #r_f.alts or -1))
+    end
+    local r_tcap = run_table({ nova_candidate_count = "9", nova_keymap_dirs = km_dir, nova_plugins_gen = "tbl-one" })
+    check(r_tcap and #r_tcap.alts == 8,
+        "nova_table number_one_commits must cap 9->8, got #" .. tostring(r_tcap and #r_tcap.alts))
+end
+
 os.execute('rm -rf "' .. tmp_root .. '"')
 check(#errors == 0, "no log errors: " .. table.concat(errors, "; "))
 print(string.format("PASS %d list-selection / segment-transition checks (nova-windows#50)", checks))

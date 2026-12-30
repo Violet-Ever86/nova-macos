@@ -105,8 +105,8 @@ const Field kFields[] = {
     {{"style/selected_char", "样式", "单字选中", "invert 反色（焦点底字对调） / underline 下划线", NOVA_THEME_CHOICE, 0,
       0, 0, "invert,underline"},
      NOVA_COLOR_COUNT, "shape/selected_char", false, false, 0},
-    {{"style/preview_alt", "样式", "预测候选列", "自动挂出的预测列样式：dashed 虚线框 / solid 无虚线",
-      NOVA_THEME_CHOICE, 0, 0, 0, "dashed,solid"},
+    {{"style/preview_alt", "样式", "预测候选列", "自动挂出的候选列样式：solid 实底（默认） / dashed 虚线框",
+      NOVA_THEME_CHOICE, 0, 0, 0, "solid,dashed"},
      NOVA_COLOR_COUNT, "shape/preview_alt", false, false, 0},
     {{"style/candidate_container", "样式", "候选列容器", "v1.5 预留：pills 独立胶囊 / card 连续卡片", NOVA_THEME_CHOICE,
       0, 0, 0, "pills,card"},
@@ -317,7 +317,7 @@ struct NovaUITheme {
     text["style/divider"] = "none";
     text["style/syllable_separator"] = "space";
     text["style/selected_char"] = "underline";
-    text["style/preview_alt"] = "dashed";
+    text["style/preview_alt"] = "solid";
     text["style/candidate_container"] = "pills";
     text["style/highlight"] = "fill";
     text["style/label_format"] = "plain";
@@ -553,7 +553,7 @@ void nova_ui_theme_style(const NovaUITheme* theme, NovaUIStyle* style) {
   style->selected_char_style =
       theme->text.at("style/selected_char") == "underline" ? NOVA_SELECTED_CHAR_UNDERLINE : NOVA_SELECTED_CHAR_INVERT;
   style->preview_alt_style =
-      theme->text.at("style/preview_alt") == "solid" ? NOVA_PREVIEW_ALT_SOLID : NOVA_PREVIEW_ALT_DASHED;
+      theme->text.at("style/preview_alt") == "dashed" ? NOVA_PREVIEW_ALT_DASHED : NOVA_PREVIEW_ALT_SOLID;
   // 0 表示默认值，主题里写 0 的圆角要真的是 0。
   if (style->card_radius == 0) style->card_radius = 1e-9;
   if (style->chip_radius == 0) style->chip_radius = 1e-9;
@@ -624,7 +624,7 @@ void FillResolvedThemeStyle(const NovaUITheme* theme, ResolvedThemeStyle* out) {
   out->selected_char_style =
       t.at("style/selected_char") == "underline" ? NOVA_SELECTED_CHAR_UNDERLINE : NOVA_SELECTED_CHAR_INVERT;
   out->preview_alt_style =
-      t.at("style/preview_alt") == "solid" ? NOVA_PREVIEW_ALT_SOLID : NOVA_PREVIEW_ALT_DASHED;
+      t.at("style/preview_alt") == "dashed" ? NOVA_PREVIEW_ALT_DASHED : NOVA_PREVIEW_ALT_SOLID;
   out->mode = t.at("layout/mode") == "classic" ? NOVA_LAYOUT_CLASSIC : NOVA_LAYOUT_SEGMENTED;
   const std::string& backdrop = t.at("layout/backdrop");
   if (backdrop == "panel") out->backdrop = NOVA_BACKDROP_PANEL;

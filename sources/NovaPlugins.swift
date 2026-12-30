@@ -293,7 +293,7 @@ struct NovaPluginCheck {
     "voice": [],
     "engine": [],
   ]
-  static let allowedCapabilities: Set<String> = ["candidate_annotation", "clear_composition", "override_empty_tree", "navigation", "capture_keys", "toggle_mode", "transform_text"]
+  static let allowedCapabilities: Set<String> = ["candidate_annotation", "candidate_column", "clear_composition", "override_empty_tree", "navigation", "capture_keys", "toggle_mode", "transform_text"]
   static let allowedHookPoints: Set<String> = [
     "key", "translate", "filter", "commit", "idle",
     "on_key", "on_translate", "on_filter", "on_commit", "on_idle",
@@ -2133,6 +2133,9 @@ enum NovaPlugins {
     var problems = readErrors + check.errors
     let id = check.manifest["id"] ?? ""
     let type = check.manifest["type"] ?? ""
+    if type == "engine" {
+      problems.append("当前版本暂不支持导入外部输入引擎插件")
+    }
     if let old = builtins.first(where: { $0.builtin && $0.id == id }), old.type != type {
       problems.append("和内置的「\(old.name)」同 id，类型却不同")
     }

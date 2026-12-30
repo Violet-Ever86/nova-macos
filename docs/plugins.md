@@ -54,7 +54,7 @@ files:                  # 插件里的每个文件和它的 SHA-256。不在列�
   - `dict`：`lang`（`zh` | `en`，默认 `zh`）
   - `theme`：`appearance`（`light` | `dark`）。校验会查这个值，但运行时不读，深浅以 `theme.yaml` 为准
   - `keymap`：`bindings`。白名单允许写，但运行时不读。按键绑定只从 `keys.yaml` 读
-  - `hook`：`priority`（`-1000..1000`）、`hook_point`、`capabilities`（`clear_composition`、`override_empty_tree`）
+  - `hook`：`priority`（`-1000..1000`）、`hook_point`、`capabilities`（完整清单见 `scripts/plugin_schema.json`，含 `clear_composition`、`override_empty_tree`、`toggle_mode`、`transform_text`、`navigation`、`capture_keys`、`candidate_annotation`、`candidate_column`）
   - `algebra`：`mode`（`append` | `replace`，默认 `append`）
   - `model`：`arch`、`role`、`tokenizer`、`context`、`tau`、`repick_tau`、`reranker_weight`、`eval`、`charmap`、`rare`（哪些真正生效见「模型插件」）
   - `phrase`、`punct`：无额外顶层字段。
@@ -358,11 +358,11 @@ aaaa	工
   - `ipairs`、`pairs`、`next`、`tonumber`、`tostring`、`type`、`select`
   - `pcall`、`xpcall`（吞不掉超限错误）、`error`、`assert`
   - 只读的 `nova` 表。
-- **`nova` 表：** `id`、`dir`、`read_file`、`settings`、`get_setting`、`storage`、`lookup`、`lookup_pinyin`、`layout`、`sp_to_zrm`、`sp_initial`、`sp_keys`、`commit_text`、`clear_composition`、`request_idle`、`is_idle`、`set_alt_gate`、`alt_gate_allow`、`services`、`tree`、`now_ms`、`random`。
+- **`nova` 表：** `id`、`dir`、`read_file`、`settings`、`get_setting`、`storage`、`lookup`、`lookup_pinyin`、`layout`、`sp_to_zrm`、`sp_initial`、`sp_keys`、`commit_text`、`clear_composition`、`request_idle`、`is_idle`、`set_alt_gate`、`alt_gate_allow`、`services`、`tree`、`candidates`、`now_ms`、`random`。
 - **`ctx` 代理：** 只读。可以读：
   - `input`、`caret_pos`
   - `is_composing()`、`get_commit_text()`、`get_option(k)`
-  - `get_property(k)`，只限白名单里的 `nova_tree`、`nova_qp_raw`、`nova_layout`、`nova_layout_type`、`nova_cursor`、`nova_idle_state`、`nova_idle_ms`、`nova_plugins_gen`。
+  - `get_property(k)`，只限白名单里的 `nova_tree`、`nova_qp_raw`、`nova_layout`、`nova_layout_type`、`nova_cursor`、`nova_idle_state`、`nova_idle_ms`、`nova_plugins_gen`、`nova_candidate_count`。
 
   往 `ctx` 写任何字段都会报错。
 - **候选代理：** `on_filter` 拿到的候选是只读代理，可以读 `text`、`comment`、`type`、`start`、`_start`、`_end`、`quality`、`preedit`，写会报错。
@@ -383,6 +383,20 @@ aaaa	工
   - `alts`：每个备选是 `{text, to, from, code}`。
 - **`nova.tree.add_alts(ctx, block_idx, alts, opts)`：** 给一个词块追加备选，见下面「强制规则」。`opts.max_alts` 是这个块的备选总数上限，会被夹到 1–9，默认 9。`opts.open_overview ~= false` 时，如果当前没有焦点块、也没有别的块在显示备选列，就给目标块加 `o` 标记，让它的备选直接带数字显示。
 - **`nova.tree.clear(ctx)`：** 要声明 `override_empty_tree`，而且只能清空**空**词块树。
+- **`nova.candidates`（当前候选列读写 API，1.0 / 2.0 引擎双通）：**
+  - **只读接口（无需额外能力）：**
+    - `nova.candidates.page_size(ctx)`：返回当前有效每页候选数（读取 `nova_candidate_count`，默认 `8`，钳制 `3..9`；当 1 键上屏 `nova_alt_label_start == "2"` 时自动上限钳制为 `8`）。
+    - `nova.candidates.current(ctx)`：返回当前活跃候选列的深拷贝快照（优先取焦点块 `f`，否则取展开块 `o`；无活跃候选列返回 `nil`），字段为 `{ block_index, focused, page, total_pages, page_size, label_start, block = { index, from, to, key, text, pinned, uncertain, corrected, aux, typo }, items = { { index, label, text, from, to, code, share }, ... } }`。修改返回表不会影响宿主状态。
+  - **写入接口（仅限 `on_filter`，严禁篡改 `cands[1]` 与主词块 `block.text`，遇辅助码或任一词块带 `x`/`t` 标记一律返回 `false`，所有条目自动清洗控制字符、校验 `from`/`to` 区间并按 `page_size` 截断）：**
+    - `nova.candidates.add(ctx, items, opts)`：向候选列插入备选。`opts` 支持 `position = "back" | "front" | N`（默认 `"back"`）、`block_idx`（默认当前活跃列，无列时取末块）、`max_items`（上限钳制到 `page_size`）、`open`（默认 `true`，仅在无其他活跃列时加 `o`）。默认末尾追加免新能力；`position = "front"` 或数字位置需在 `manifest.yaml` 声明 `capabilities: candidate_column`。
+    - `nova.candidates.set(ctx, items, opts)`（需 `candidate_column`）：重排、过滤或替换候选列备选（与主词 `block.text` 去重、按 `page_size` 截断；未聚焦块置空时收起 `o` 标记，不改动焦点 `f` 标记）。
+    - `nova.candidates.remove(ctx, targets, opts)`（需 `candidate_column`）：按 1-based 序号列表或精确文本列表移除备选；未聚焦块删空时自动收起 `o` 标记。
+    - `nova.candidates.open(ctx, block_idx)` / `nova.candidates.close(ctx)`（需 `candidate_column`）：未聚焦时展开指定块（保持面板单列）或收起当前展开列；当前存在活跃焦点块 `f` 时一律返回 `false`，不覆写用户焦点。
+  - `candidate_column` 当前尚无已发布正式宿主，市场校验（`plugin_compat.py`）暂拦直接上架，本地开发与离线测试可直接使用。
+- **候选注释（`capabilities: candidate_annotation`、`on_annotate(items)`）：**
+  - 注释插件在沙盒中隔离运行，仅暴露 `nova.get_setting(key, fallback)` 与 `nova.aux_code(id)`。
+  - `on_annotate(items)` 接收当前可见候选列的全部条目（含单字、多字词与英文词，最多 `page_size` 条），每项为 `{ id, text, index, label, block_index, from, to, focused }`。
+  - `nova.aux_code(id)` 仅对单字查辅助码，对多字词、英文词或未知 `id` 直接安全返回 `nil`，保持 `aux-code-hint` 向后兼容。
 - **`nova.now_ms()`：** 单调时钟的毫秒数，只能用来算时间间隔，不能当墙钟时间戳存进 `nova.storage`。宿主提供单调时钟；没有时，从第一次调用起按秒级精度相对计数。
 
 ### 共享光标导航（开发预览，未发布）
@@ -410,15 +424,15 @@ macOS 和 Windows 使用同一份 `SharedSupport/lua`。宿主把按键交给引
 
 以下几条由 `nova_hooks.lua` 和宿主强制执行，插件绕不过去：
 
-1. **不能直接改输入串和会话状态。** `ctx` 是只读代理，写 `ctx.input`、调 `set_property`、`clear` 都做不到。插件只能通过 `nova` 的接口间接改：`tree.add_alts`、`tree.clear` 写词块树，`request_idle` / `set_alt_gate` 设停顿计时，`clear_composition`（要声明能力）清空输入，`commit_text` 上屏。
+1. **不能直接改输入串和会话状态。** `ctx` 是只读代理，写 `ctx.input`、调 `set_property`、`clear` 都做不到。插件只能通过 `nova` 的接口间接改：`tree.add_alts`、`tree.clear` 与 `candidates.{add,set,remove,open,close}` 写词块树备选列，`request_idle` / `set_alt_gate` 设停顿计时，`clear_composition`（要声明能力）清空输入，`commit_text` 上屏。
 2. **不能换首选。** 这条只在 `on_filter` 里检查：
    - 存在词块树时，插件返回列表的第一项必须和原来的 `cands[1]` 是同一个对象（`rawequal`），同文本的伪造对象也不行，否则这个插件这次的返回整个作废，并记日志。
    - 没有词块树时也一样，除非插件声明了 `override_empty_tree`。
    - `on_translate` 产出的候选不受这条约束，见下文「约定」。
-3. **辅助码和错键尾块优先，`add_alts` 一律拒绝。** 以下两种情况，`nova.tree.add_alts` 直接返回 `false`，什么都不挂：
+3. **辅助码和错键尾块优先，`add_alts` 与 `nova.candidates` 写操作一律拒绝。** 以下两种情况，`nova.tree.add_alts` 及 `nova.candidates.{add,set,remove,open,close}` 直接返回 `false`，不做任何修改（`nova.candidates` 写操作同时严格限制在 `on_filter` 回调内）：
    - `ctx.input` 去掉全拼简拼占位符 `V` 后仍有大写字母（即辅助码），或含反引号（与 AGENTS.md 一.1.3 的判断一致）。
    - 任一词块的标记头带 `x`（辅助码筛字）或 `t`（打错键尾块）。
-4. **`add_alts` 的字段会被清洗。**
+4. **`add_alts` 与 `nova.candidates` 的字段会被清洗。**
    - 备选文字和 `code` 里的控制字符（`\t`、`\n`、`\31` 等）都会被删掉。
    - 插件自己给的 `to`/`from` 必须是 `0..#input` 内的整数，而且 `from < to`，否则这一条备选丢掉。不给时用词块自己的位置。
    - 和主文字或已有备选重复的不挂。
@@ -432,7 +446,7 @@ macOS 和 Windows 使用同一份 `SharedSupport/lua`。宿主把按键交给引
    - `string.rep` / `:rep()` 单次输出不超过 65,536 字节。
 
    超过指令、宿主调用或内存上限，或者回调本身报错，插件都会被**禁用**，记日志，一直到插件列表重新加载（`nova_plugins_gen` 变化）为止。`pcall`/`xpcall` 吞不掉超限错误。
-8. **能力要先声明。** 没声明就调 `clear_composition`、`tree.clear` 会报错；插件没有自己 `pcall` 住这个错误时，会因此被禁用。
+8. **能力要先声明。** 没声明就调 `clear_composition`、`tree.clear`、`candidates.{set,remove,open,close}`（或非末尾 `candidates.add`）会报错；插件没有自己 `pcall` 住这个错误时，会因此被禁用。
 9. **静态扫描。** 导入时拦截危险全局符号，见上文。
 
 ### 约定（沙盒不拦，靠作者遵守、靠评审和对拍）

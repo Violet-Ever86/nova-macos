@@ -219,6 +219,38 @@ static vector<string> split(const string &s, char sep) {
   return out;
 }
 
+static size_t effective_page_size(rime::Context *ctx) {
+  int n = 8;
+  if (ctx) {
+    const string raw = ctx->get_property("nova_candidate_count");
+    const size_t a = raw.find_first_not_of(" \t\r\n");
+    if (a != string::npos) {
+      const size_t b = raw.find_last_not_of(" \t\r\n");
+      const string trimmed = raw.substr(a, b - a + 1);
+      char *end = nullptr;
+      const double v = std::strtod(trimmed.c_str(), &end);
+      if (end != trimmed.c_str() && *end == '\0' && std::isfinite(v)) {
+        n = static_cast<int>(std::clamp(std::floor(v), 3.0, 9.0));
+      }
+    }
+  }
+  n = std::clamp(n, 3, 9);
+  if (ctx && ctx->get_property("nova_alt_label_start") == "2" && n > 8) n = 8;
+  return static_cast<size_t>(n);
+}
+
+static string strip_page_flag(const string &tail) {
+  const size_t p = tail.find('p');
+  if (p == string::npos) return tail;
+  size_t j = p + 1;
+  while (j < tail.size() && tail[j] >= '0' && tail[j] <= '9') ++j;
+  if (j == p + 1 || j >= tail.size() || tail[j] != '/') return tail;
+  size_t k = j + 1;
+  while (k < tail.size() && tail[k] >= '0' && tail[k] <= '9') ++k;
+  if (k == j + 1) return tail;
+  return tail.substr(0, p) + tail.substr(k);
+}
+
 // Wildcard of an abbreviated syllable in full-pinyin mode (nova_quanpin.lua): the initial's key and
 // this letter, `nVhV` for 你好 typed nh. It is two characters like a full syllable and takes no aux
 // letters. No character, rare reading or 的/地/得 key is spelled so: `allowed` has no such code and
@@ -2025,7 +2057,7 @@ class NovaLmFilter : public rime::Filter {
                     if (hd.find('x') == string::npos && hd.find('o') != string::npos) {
                       string nhd;
                       for (char c : hd) if (c != 'o') nhd.push_back(c);
-                      fl = nhd + tl;
+                      fl = nhd + strip_page_flag(tl);
                       if (srows[k].f.size() > 5) srows[k].f.resize(5);
                     }
                   }
@@ -5715,6 +5747,7 @@ class NovaLmFilter : public rime::Filter {
     rime::Context *rctx = engine_->context();
     const string alts_prop = rctx ? rctx->get_property("nova_qp_alt") : "";
     const string overview_prop = rctx ? rctx->get_property("nova_overview_mode") : "";
+    const size_t page_size = effective_page_size(rctx);
     const string cur_inp = rctx ? rctx->input() : "";
     const bool is_idle_now = rctx && !cur_inp.empty() && rctx->get_property("nova_idle_state") == cur_inp;
     const bool rr_sync_now = reranker_sync_ || reranker_idle_ms_ <= 0;
@@ -5724,7 +5757,8 @@ class NovaLmFilter : public rime::Filter {
     // every block is frozen and syllable keys/context/mode are unchanged, so the previous rewritten tree is exact.
     if (!is_idle_now && !rr_sync_now && !repick_frozen_ && typo_lines.empty() && !last_out_tree_.empty() &&
         keys == last_out_keys_ && top == last_out_top_ && blocks.size() == last_out_blocks_ &&
-        alts_prop == last_out_alts_ && overview_prop == last_out_overview_ && history_ == last_out_history_) {
+        alts_prop == last_out_alts_ && overview_prop == last_out_overview_ && page_size == last_out_page_size_ &&
+        history_ == last_out_history_) {
       bool all_plain_frozen = true;
       for (const auto &blk : blocks) {
         if (!blk.frozen || blk.focus || blk.aux || blk.chosen || blk.abbr) {
@@ -6358,7 +6392,6 @@ class NovaLmFilter : public rime::Filter {
     // quanpin whole-input split comes first. While the model is on nova_sentences lists alternatives for every
     // block, so whichever block is picked here has them. Blocks narrowed by an aux code keep
     // nova_sentences' list and all the labels: the user is choosing there right now.
-    const size_t kColumnAlts = 4;  // COLUMN_ALTS in nova_sentences: the panel stays short
     auto *ctx = engine_->context();
     const string overview_mode = ctx ? ctx->get_property("nova_overview_mode") : "";
     const bool overview_off = overview_mode == "off";
@@ -6392,11 +6425,11 @@ class NovaLmFilter : public rime::Filter {
     const bool single_block = blocks.size() == 1 && typo_lines.empty();
     // The column's entries for block i: suspicious blocks get the model's alternative (if orange) and
     // then nova_sentences' list; the fallback block keeps what nova_sentences gave it.
-    auto column_alts = [&](int i, bool suspicious) {
+    auto column_alts = [&](int i, bool suspicious, bool *overflow) {
       const Block &blk = blocks[i];
       vector<string> alts;
       const string own = split(blk.fields[4], '\x1f')[0];
-      const size_t max_alts = kColumnAlts;
+      const size_t max_alts = page_size;
       const bool single_block_lm_alt = single_block && (blk.swapped || m.lexicon.empty() || m.lexicon.count(blk.alt) > 0);
       const bool lm_alt_added = (orange(blk) || single_block_lm_alt) && !blk.alt.empty() && encode(blk.alt) != own;
       if (lm_alt_added) alts.push_back(encode(blk.alt) + "\x1f\x1f" + blk.fields[2]);
@@ -6409,13 +6442,17 @@ class NovaLmFilter : public rime::Filter {
         }
         return alts;
       }
-      for (size_t k = 5; k < blk.fields.size() && alts.size() < max_alts; k++) {
+      for (size_t k = 5; k < blk.fields.size(); k++) {
         string alt = split(blk.fields[k], '\x1f')[0];
-        if (alt != own && !(lm_alt_added && alt == encode(blk.alt))) alts.push_back(blk.fields[k]);
+        if (alt != own && !(lm_alt_added && alt == encode(blk.alt))) {
+          if (alts.size() < max_alts) alts.push_back(blk.fields[k]);
+          else if (overflow) *overflow = true;
+        }
       }
       return alts;
     };
     int column = -1;
+    bool column_overflow = false;
     vector<string> column_list;
     if (!overview_off && !overview_focus_only && !any_aux && !any_focus) {
       // A quanpin input nova_sentences could read as one whole word (xinxianquan -> 信息安全) keeps that
@@ -6427,7 +6464,7 @@ class NovaLmFilter : public rime::Filter {
           whole = parts.size() >= 3 && parts[2] == blocks.back().fields[2];
         }
         if (whole) {
-          column_list = column_alts(0, false);
+          column_list = column_alts(0, false, &column_overflow);
           column = 0;
         }
       }
@@ -6438,8 +6475,12 @@ class NovaLmFilter : public rime::Filter {
         if (blocks[i].chosen) last_chosen = i;
       for (int i = last_chosen + 1; i < (int)blocks.size() && column < 0; i++)
         if (orange(blocks[i]) || purple(blocks[i])) {
-          column_list = column_alts(i, true);
-          if (!column_list.empty()) column = i;
+          bool ovf = false;
+          column_list = column_alts(i, true, &ovf);
+          if (!column_list.empty()) {
+            column = i;
+            column_overflow = ovf;
+          }
         }
       // The fallback is only where nova_sentences hung the column for its own reasons (tail, single block):
       // a purple block it picked that GPT-2 re-picked or turned orange was already judged above.
@@ -6449,8 +6490,12 @@ class NovaLmFilter : public rime::Filter {
         if (!blocks[i].chosen && head_has(blocks[i], 'o') &&
             (!head_has(blocks[i], 'c') ||
              (blocks.size() == 1 && keys.size() == 1 && !alts.empty() && blocks[i].swapped))) {
-          column_list = column_alts(i, false);
-          if (!column_list.empty()) column = i;
+          bool ovf = false;
+          column_list = column_alts(i, false, &ovf);
+          if (!column_list.empty()) {
+            column = i;
+            column_overflow = ovf;
+          }
         }
     }
 
@@ -6464,7 +6509,7 @@ class NovaLmFilter : public rime::Filter {
       for (char c : head)
         if (c != 'o' && c != 'u' && c != 'r' && !(c == 'c' && (orange(blk) || blk.swapped))) kept += c;
       if (blk.aux) {
-        flags = kept + (had_overview ? "o" : "") + tail;
+        flags = kept + (had_overview ? "o" : "") + (had_overview ? tail : strip_page_flag(tail));
         continue;
       }
       if (blk.focus) {  // the focused block's paged list stays as nova_sentences made it
@@ -6500,13 +6545,22 @@ class NovaLmFilter : public rime::Filter {
           if (!listed)
             blk.fields.insert(blk.fields.begin() + 5, alt + "\x1f\x1f" + blk.fields[2] + "\x1f" + blk.fields[1]);
         }
+        if (blk.fields.size() > 5 + page_size) {
+          blk.fields.resize(5 + page_size);
+          if (tail.find('p') == string::npos) flags += "p1/2";
+        }
         continue;
       }
       if (i == column) kept += 'o';
       if (orange(blk)) kept += 'u';
       if (blk.refined) kept += 'r';
       if (blk.mark) kept += blk.mark;
-      flags = kept + tail;
+      if (i == column) {
+        if (column_overflow && tail.find('p') == string::npos) tail += "p1/2";
+        flags = kept + tail;
+      } else {
+        flags = kept + strip_page_flag(tail);
+      }
       blk.fields.resize(5);
       if (i == column) blk.fields.insert(blk.fields.end(), column_list.begin(), column_list.end());
     }
@@ -6562,6 +6616,7 @@ class NovaLmFilter : public rime::Filter {
       last_out_blocks_ = blocks.size();
       last_out_alts_ = alts_prop;
       last_out_overview_ = overview_prop;
+      last_out_page_size_ = page_size;
       last_out_history_ = history_;
     } else {
       last_out_tree_.clear();
@@ -6727,6 +6782,7 @@ class NovaLmFilter : public rime::Filter {
   vector<string> beam_keys_;
   int last_beam_width_ = 0;
   string last_out_tree_, last_out_alts_, last_out_overview_;
+  size_t last_out_page_size_ = 0;
   vector<string> last_out_keys_;
   u32string last_out_top_, last_out_history_;
   vector<std::pair<size_t, size_t>> last_out_orange_;

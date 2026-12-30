@@ -26,6 +26,7 @@
 --   nova.set_alt_gate({ auto_show = bool, idle_ms = number }), nova.alt_gate_allow(ctx)（多插件保守合并）
 --   nova.services.{ register(name, val), unregister(name), get(name) }（通用插件间服务注册表）
 --   nova.tree.{ blocks(ctx), add_alts(ctx, block_idx, alts, opts), clear(ctx) }
+--   nova.candidates.{ page_size(ctx), current(ctx), add(ctx, items, opts), set(ctx, items, opts), remove(ctx, targets, opts), open(ctx, block_idx), close(ctx) }
 --   nova.now_ms()（跨平台墙钟单调毫秒）, nova.random(m, n)
 --
 -- 沙盒与红线强制：
@@ -223,6 +224,7 @@ local READABLE_PROPS = {
     nova_idle_state = true,
     nova_idle_ms = true,
     nova_plugins_gen = true,
+    nova_candidate_count = true,
 }
 
 local function unwrap_ctx(c)
@@ -869,6 +871,468 @@ local function tree_add_alts(ctx, block_idx, new_alts, opts)
     return true
 end
 
+-- 当前候选列读写 API（nova.candidates）：统一 1.0 / 2.0 引擎，严守主解码隔离与辅码优先红线。
+local function candidate_label_start(c)
+    if c and c.get_property and (c:get_property("nova_alt_label_start") or "") == "2" then
+        return 2
+    end
+    return 1
+end
+
+local function candidate_page_size(ctx)
+    local c = unwrap_ctx(ctx)
+    local raw = c and c.get_property and (c:get_property("nova_candidate_count") or "") or ""
+    local n = tonumber(raw)
+    if not n or n ~= n then
+        n = 8
+    else
+        n = math.floor(n)
+    end
+    if n < 3 then n = 3 end
+    if n > 9 then n = 9 end
+    local label_start = candidate_label_start(c)
+    if label_start == 2 and n > 8 then n = 8 end
+    return n, label_start
+end
+
+local function split_tree_lines(raw)
+    if not raw or raw == "" or raw == "\n" then return nil end
+    local lines = {}
+    for _, ln in ipairs(split_str(raw, "\n")) do
+        if ln ~= "" then lines[#lines + 1] = ln end
+    end
+    return #lines > 0 and lines or nil
+end
+
+local function flag_parts(flags)
+    local at = flags:find("a", 1, true)
+    local head = at and flags:sub(1, at - 1) or flags
+    local tail = at and flags:sub(at) or ""
+    return head, tail
+end
+
+local function find_active_column(lines)
+    local focus_idx, overview_idx = nil, nil
+    for i, ln in ipairs(lines) do
+        local fl = ln:match("^([^\t]*)") or ""
+        local fh = flag_parts(fl)
+        if not focus_idx and fh:find("f", 1, true) then
+            focus_idx = i
+        elseif not overview_idx and fh:find("o", 1, true) then
+            overview_idx = i
+        end
+    end
+    if focus_idx then return focus_idx, true end
+    if overview_idx then return overview_idx, false end
+    return nil, false
+end
+
+local function parse_page_info(flags)
+    local p, tp = flags:match("p(%d+)/(%d+)")
+    return tonumber(p) or 1, tonumber(tp) or 1
+end
+
+local function candidates_current(ctx)
+    local c = unwrap_ctx(ctx)
+    if not c or not c.get_property then return nil end
+    local lines = split_tree_lines(c:get_property("nova_tree") or "")
+    if not lines then return nil end
+    local idx, focused = find_active_column(lines)
+    if not idx then return nil end
+    local fields = split_str(lines[idx], "\t")
+    if #fields < 5 then return nil end
+
+    local flags = fields[1]
+    local head = flag_parts(flags)
+    local b_from = tonumber(fields[2]) or 0
+    local b_to = tonumber(fields[3]) or 0
+    local main_parts = split_str(fields[5], "\31")
+    local page, total_pages = parse_page_info(flags)
+    local psize, label_start = candidate_page_size(c)
+
+    local items = {}
+    local limit = math.min(#fields - 5, psize)
+    for k = 1, limit do
+        local ap = split_str(fields[5 + k], "\31")
+        local a_share = tonumber(ap[2] or "")
+        local a_to = tonumber(ap[3] or "") or b_to
+        local a_from = tonumber(ap[4] or "") or b_from
+        local a_code = (ap[5] and ap[5] ~= "") and ap[5] or nil
+        items[k] = {
+            index = k,
+            label = tostring(label_start + k - 1),
+            text = ap[1] or "",
+            from = a_from,
+            to = a_to,
+            code = a_code,
+            share = a_share,
+        }
+    end
+
+    return {
+        block_index = idx,
+        focused = focused,
+        page = page,
+        total_pages = total_pages,
+        page_size = psize,
+        label_start = label_start,
+        block = {
+            index = idx,
+            from = b_from,
+            to = b_to,
+            key = fields[4] or "",
+            text = main_parts[1] or "",
+            pinned = head:sub(1, 1) == "1",
+            uncertain = head:find("u", 1, true) ~= nil,
+            corrected = head:find("c", 1, true) ~= nil,
+            aux = head:find("x", 1, true) ~= nil,
+            typo = head:find("t", 1, true) ~= nil,
+        },
+        items = items,
+    }
+end
+
+local function prepare_candidate_write(ctx)
+    if active_hook_name ~= "on_filter" then return nil end
+    local c = unwrap_ctx(ctx)
+    if not c or not c.get_property or not c.set_property then return nil end
+    local lines = split_tree_lines(c:get_property("nova_tree") or "")
+    if not lines then return nil end
+    local input = c.input or ""
+    if input:gsub("V", ""):find("%u") or input:find("`", 1, true) then return nil end
+    for _, ln in ipairs(lines) do
+        local fl = ln:match("^([^\t]*)") or ""
+        local fh = flag_parts(fl)
+        if fh:find("[xt]") then return nil end
+    end
+    return c, lines, input
+end
+
+local function clean_ctrl(v)
+    return (v:gsub("[\0-\31\127]", ""))
+end
+
+local function encode_candidate_item(c, item, b_from, b_to, input_len, seen, existing_by_text)
+    local text, a_to, a_from, a_code, a_share
+    if type(item) == "string" then
+        text = clean_ctrl(item)
+        if text == "" or seen[text] then return nil end
+        seen[text] = true
+        if existing_by_text and existing_by_text[text] then
+            return existing_by_text[text]
+        end
+        return text .. "\31\31" .. tostring(b_to)
+    elseif type(item) == "table" and type(item.text) == "string" then
+        text = clean_ctrl(item.text)
+        if text == "" or seen[text] then return nil end
+        local function span_ok(v) return v == math.floor(v) and v >= 0 and v <= input_len end
+        a_to = b_to
+        if item.to ~= nil then
+            local t = tonumber(item.to)
+            if not (t and span_ok(t)) then return nil end
+            a_to = t
+        end
+        if item.from ~= nil then
+            local f = tonumber(item.from)
+            if not (f and span_ok(f) and f < a_to) then return nil end
+            a_from = f
+        elseif item.to ~= nil then
+            if not (b_from < a_to) then return nil end
+        end
+        if type(item.code) == "string" and item.code ~= "" then
+            a_code = clean_ctrl(item.code)
+            if a_code == "" then a_code = nil end
+        end
+        if item.share ~= nil then
+            local sh = tonumber(item.share)
+            if sh and sh == math.floor(sh) and sh >= 0 and sh <= 100 then
+                a_share = sh
+            end
+        end
+        seen[text] = true
+        local share_str = a_share and tostring(a_share) or ""
+        local encoded = text .. "\31" .. share_str .. "\31" .. tostring(a_to)
+        if a_code then
+            encoded = encoded .. "\31" .. tostring(a_from or b_from) .. "\31" .. a_code
+        elseif a_from then
+            encoded = encoded .. "\31" .. tostring(a_from)
+        end
+        if lookup_paths and not a_code and (a_from or b_from) == 0 and a_to == input_len then
+            bind_lookup(c, item, text)
+        end
+        return encoded
+    end
+    return nil
+end
+
+local function maybe_open_overview(lines, idx, fields, want_open)
+    if not want_open then return end
+    local head, tail = flag_parts(fields[1])
+    if head:find("f", 1, true) or head:find("o", 1, true) then return end
+    local taken = false
+    for _, ln in ipairs(lines) do
+        local fl = ln:match("^([^\t]*)") or ""
+        local fh = flag_parts(fl)
+        if fh:find("[fo]") then taken = true; break end
+    end
+    if not taken then
+        fields[1] = head .. "o" .. tail
+    end
+end
+
+local function strip_overview_if_unfocused(fields)
+    local head, tail = flag_parts(fields[1])
+    if head:find("f", 1, true) then return end
+    if head:find("o", 1, true) then
+        fields[1] = head:gsub("o", "") .. tail
+    end
+end
+
+local function resolve_block_idx(lines, opts, fallback_last)
+    if opts and opts.block_idx ~= nil then
+        local idx = tonumber(opts.block_idx)
+        if not idx or idx ~= math.floor(idx) or idx < 1 or idx > #lines then return nil end
+        return idx
+    end
+    local active_idx = find_active_column(lines)
+    if active_idx then return active_idx end
+    return fallback_last and #lines or nil
+end
+
+local function candidates_add(plugin, ctx, items, opts)
+    if opts ~= nil and type(opts) ~= "table" then return false end
+    local pos = opts and opts.position
+    if pos ~= nil and pos ~= "back" then
+        if not (plugin.capabilities and plugin.capabilities.candidate_column) then
+            error("capability 'candidate_column' required in manifest.yaml", 2)
+        end
+    end
+    local c, lines, input = prepare_candidate_write(ctx)
+    if not c or type(items) ~= "table" or #items == 0 then return false end
+    local idx = resolve_block_idx(lines, opts, true)
+    if not idx then return false end
+    local fields = split_str(lines[idx], "\t")
+    if #fields < 5 then return false end
+
+    local psize = candidate_page_size(c)
+    local max_items = (opts and tonumber(opts.max_items)) or psize
+    if max_items ~= max_items then max_items = psize end
+    max_items = math.max(1, math.min(psize, math.floor(max_items)))
+
+    local existing = {}
+    for i = 6, #fields do existing[#existing + 1] = fields[i] end
+
+    local insert_at
+    if pos == nil or pos == "back" then
+        insert_at = #existing + 1
+    elseif pos == "front" then
+        insert_at = 1
+    elseif type(pos) == "number" and pos == math.floor(pos) and pos >= 1 then
+        insert_at = math.min(pos, #existing + 1)
+    else
+        return false
+    end
+    if insert_at > max_items then return false end
+
+    local b_from = tonumber(fields[2]) or 0
+    local b_to = tonumber(fields[3]) or 0
+    local main_text = fields[5]:match("^[^\31]*") or ""
+    local seen = { [main_text] = true }
+    for _, raw_alt in ipairs(existing) do
+        local t = raw_alt:match("^[^\31]*") or ""
+        if t ~= "" then seen[t] = true end
+    end
+
+    local to_insert = {}
+    local budget = max_items - insert_at + 1
+    for _, item in ipairs(items) do
+        if #to_insert >= budget then break end
+        local enc = encode_candidate_item(c, item, b_from, b_to, #input, seen, nil)
+        if enc then
+            to_insert[#to_insert + 1] = enc
+        end
+    end
+    if #to_insert == 0 then return false end
+
+    local combined = {}
+    for i = 1, insert_at - 1 do
+        combined[#combined + 1] = existing[i]
+    end
+    for _, enc in ipairs(to_insert) do
+        combined[#combined + 1] = enc
+    end
+    for i = insert_at, #existing do
+        if #combined >= max_items then break end
+        combined[#combined + 1] = existing[i]
+    end
+
+    local out_fields = { fields[1], fields[2], fields[3], fields[4], fields[5] }
+    for i = 1, math.min(#combined, max_items) do
+        out_fields[#out_fields + 1] = combined[i]
+    end
+    maybe_open_overview(lines, idx, out_fields, opts == nil or opts.open ~= false)
+    lines[idx] = table.concat(out_fields, "\t")
+    c:set_property("nova_tree", table.concat(lines, "\n"))
+    return true
+end
+
+local function candidates_set(plugin, ctx, items, opts)
+    if not (plugin.capabilities and plugin.capabilities.candidate_column) then
+        error("capability 'candidate_column' required in manifest.yaml", 2)
+    end
+    if opts ~= nil and type(opts) ~= "table" then return false end
+    local c, lines, input = prepare_candidate_write(ctx)
+    if not c or type(items) ~= "table" then return false end
+    local idx = resolve_block_idx(lines, opts, false)
+    if not idx then return false end
+    local fields = split_str(lines[idx], "\t")
+    if #fields < 5 then return false end
+
+    local psize = candidate_page_size(c)
+    local max_items = (opts and tonumber(opts.max_items)) or psize
+    if max_items ~= max_items then max_items = psize end
+    max_items = math.max(1, math.min(psize, math.floor(max_items)))
+
+    local b_from = tonumber(fields[2]) or 0
+    local b_to = tonumber(fields[3]) or 0
+    local main_text = fields[5]:match("^[^\31]*") or ""
+    local seen = { [main_text] = true }
+    local existing_by_text = {}
+    for i = 6, #fields do
+        local t = fields[i]:match("^[^\31]*") or ""
+        if t ~= "" and not existing_by_text[t] then
+            existing_by_text[t] = fields[i]
+        end
+    end
+
+    local out_fields = { fields[1], fields[2], fields[3], fields[4], fields[5] }
+    local kept = 0
+    for _, item in ipairs(items) do
+        if kept >= max_items then break end
+        local enc = encode_candidate_item(c, item, b_from, b_to, #input, seen, existing_by_text)
+        if enc then
+            out_fields[#out_fields + 1] = enc
+            kept = kept + 1
+        end
+    end
+    if kept == 0 then
+        strip_overview_if_unfocused(out_fields)
+    else
+        maybe_open_overview(lines, idx, out_fields, opts == nil or opts.open ~= false)
+    end
+    lines[idx] = table.concat(out_fields, "\t")
+    c:set_property("nova_tree", table.concat(lines, "\n"))
+    return true
+end
+
+local function candidates_remove(plugin, ctx, targets, opts)
+    if not (plugin.capabilities and plugin.capabilities.candidate_column) then
+        error("capability 'candidate_column' required in manifest.yaml", 2)
+    end
+    if opts ~= nil and type(opts) ~= "table" then return false end
+    local c, lines = prepare_candidate_write(ctx)
+    if not c or type(targets) ~= "table" or #targets == 0 then return false end
+    local idx = resolve_block_idx(lines, opts, false)
+    if not idx then return false end
+    local fields = split_str(lines[idx], "\t")
+    if #fields < 6 then return false end
+
+    local drop_idx, drop_text, has_target = {}, {}, false
+    for _, t in ipairs(targets) do
+        if type(t) == "number" and t == math.floor(t) and t >= 1 then
+            drop_idx[t] = true
+            has_target = true
+        elseif type(t) == "string" and t ~= "" then
+            drop_text[t] = true
+            has_target = true
+        end
+    end
+    if not has_target then return false end
+
+    local out_fields = { fields[1], fields[2], fields[3], fields[4], fields[5] }
+    local removed, kept = 0, 0
+    for i = 6, #fields do
+        local k = i - 5
+        local text = fields[i]:match("^[^\31]*") or ""
+        if drop_idx[k] or drop_text[text] then
+            removed = removed + 1
+        else
+            out_fields[#out_fields + 1] = fields[i]
+            kept = kept + 1
+        end
+    end
+    if removed == 0 then return false end
+    if kept == 0 then
+        strip_overview_if_unfocused(out_fields)
+    end
+    lines[idx] = table.concat(out_fields, "\t")
+    c:set_property("nova_tree", table.concat(lines, "\n"))
+    return true
+end
+
+local function candidates_open(plugin, ctx, block_idx)
+    if not (plugin.capabilities and plugin.capabilities.candidate_column) then
+        error("capability 'candidate_column' required in manifest.yaml", 2)
+    end
+    local c, lines = prepare_candidate_write(ctx)
+    if not c then return false end
+    local _, focused = find_active_column(lines)
+    if focused then return false end
+
+    local idx
+    if block_idx == nil then
+        idx = #lines
+    else
+        idx = tonumber(block_idx)
+        if not idx or idx ~= math.floor(idx) or idx < 1 or idx > #lines then return false end
+    end
+    if #split_str(lines[idx], "\t") < 5 then return false end
+
+    for i = 1, #lines do
+        local fields = split_str(lines[i], "\t")
+        if #fields >= 5 then
+            local head, tail = flag_parts(fields[1])
+            if i == idx then
+                if not head:find("o", 1, true) then
+                    fields[1] = head .. "o" .. tail
+                    lines[i] = table.concat(fields, "\t")
+                end
+            elseif head:find("o", 1, true) then
+                fields[1] = head:gsub("o", "") .. tail
+                lines[i] = table.concat(fields, "\t")
+            end
+        end
+    end
+    c:set_property("nova_tree", table.concat(lines, "\n"))
+    return true
+end
+
+local function candidates_close(plugin, ctx)
+    if not (plugin.capabilities and plugin.capabilities.candidate_column) then
+        error("capability 'candidate_column' required in manifest.yaml", 2)
+    end
+    local c, lines = prepare_candidate_write(ctx)
+    if not c then return false end
+    local _, focused = find_active_column(lines)
+    if focused then return false end
+
+    local changed = false
+    for i = 1, #lines do
+        local fields = split_str(lines[i], "\t")
+        if #fields >= 5 then
+            local head, tail = flag_parts(fields[1])
+            if head:find("o", 1, true) then
+                fields[1] = head:gsub("o", "") .. tail
+                lines[i] = table.concat(fields, "\t")
+                changed = true
+            end
+        end
+    end
+    if not changed then return false end
+    c:set_property("nova_tree", table.concat(lines, "\n"))
+    return true
+end
+
 -- nova.lookup 查主词典用的独立 script_translator。它内部记着建它的那个会话的 engine，查词时要读
 -- engine 的 context，所以不能跨会话共用：以前存在模块级变量里，第一个会话销毁（切走、闲置被回收）后，
 -- 别的会话再查词读到的是已释放的 engine，Windows 上表现为 NovaServer 崩溃。现在存在组件自己的 env 里，
@@ -1068,6 +1532,33 @@ local function make_nova_api(plugin)
             end,
         },
         __newindex = function() error("nova.tree is read-only", 2) end,
+        __metatable = false,
+    })
+
+    local candidates_proxy = setmetatable({}, {
+        __index = {
+            page_size = function(ctx)
+                local n = candidate_page_size(ctx)
+                return n
+            end,
+            current = candidates_current,
+            add = function(ctx, items, opts)
+                return candidates_add(plugin, ctx, items, opts)
+            end,
+            set = function(ctx, items, opts)
+                return candidates_set(plugin, ctx, items, opts)
+            end,
+            remove = function(ctx, targets, opts)
+                return candidates_remove(plugin, ctx, targets, opts)
+            end,
+            open = function(ctx, block_idx)
+                return candidates_open(plugin, ctx, block_idx)
+            end,
+            close = function(ctx)
+                return candidates_close(plugin, ctx)
+            end,
+        },
+        __newindex = function() error("nova.candidates is read-only", 2) end,
         __metatable = false,
     })
 
@@ -1359,6 +1850,7 @@ local function make_nova_api(plugin)
         end,
         services = services_proxy,
         tree = tree_proxy,
+        candidates = candidates_proxy,
         now_ms = wall_now_ms,
         random = function(m, n)
             ensure_rng_seeded()
@@ -1818,21 +2310,39 @@ local function annotate(ctx, env)
     for line in tree:gmatch("[^\n]+") do
         local row = {}
         for field in (line.."\t"):gmatch("(.-)\t") do row[#row+1] = field end
-        if #row < 5 or row[1]:find("[xt]") then return end
-        if row[1]:find("f") then focus = true end
+        local head = row[1] and flag_parts(row[1]) or ""
+        if #row < 5 or head:find("[xt]") then return end
+        if head:find("f", 1, true) then focus = true end
         rows[#rows+1] = row
     end
+    local psize, label_start = candidate_page_size(ctx)
     annotation_epoch = annotation_epoch + 1
     local items, labels = {}, {}
     for b, row in ipairs(rows) do
-        if row[1]:find(focus and "f" or "o") then
+        local head = flag_parts(row[1])
+        if head:find(focus and "f" or "o", 1, true) then
+            local b_from = tonumber(row[2]) or 0
+            local b_to = tonumber(row[3]) or 0
             for j = 6, #row do
-                local text = row[j]:match("^[^\31]*")
-                if utf8.len(text) == 1 and #items < 9 then
-                    local key = b..":"..(j-5)
-                    items[#items+1] = {id=annotation_epoch..":"..key, key=key, text=text}
+                local ap = split_str(row[j], "\31")
+                local text = ap[1] or ""
+                if text ~= "" and #items < psize then
+                    local idx = j - 5
+                    local key = b..":"..idx
+                    items[#items+1] = {
+                        id = annotation_epoch..":"..key,
+                        key = key,
+                        text = text,
+                        index = idx,
+                        label = tostring(label_start + idx - 1),
+                        block_index = b,
+                        from = tonumber(ap[4] or "") or b_from,
+                        to = tonumber(ap[3] or "") or b_to,
+                        focused = focus,
+                    }
                 end
             end
+            break
         end
     end
     if #items == 0 then return end
@@ -1841,7 +2351,7 @@ local function annotate(ctx, env)
     for _, item in ipairs(items) do texts[item.id] = item.text end
     local function code_for(id)
         local text = texts[id]
-        if not text then return nil end
+        if not text or utf8.len(text) ~= 1 then return nil end
         if codes[text] ~= nil then return codes[text] or nil end
         codes[text] = false
         if ctx:get_property("nova_layout_type") == "phonoshape" then
@@ -1870,7 +2380,18 @@ local function annotate(ctx, env)
     end
     for _, p in ipairs(subscribers) do
         local view = {}
-        for i, item in ipairs(items) do view[i] = {id=item.id, text=item.text} end
+        for i, item in ipairs(items) do
+            view[i] = {
+                id = item.id,
+                text = item.text,
+                index = item.index,
+                label = item.label,
+                block_index = item.block_index,
+                from = item.from,
+                to = item.to,
+                focused = item.focused,
+            }
+        end
         p.annotation_codes = code_for
         local success, out = call_hook(nil, nil, p, "on_annotate", p.hooks.on_annotate, view, {})
         p.annotation_codes = nil

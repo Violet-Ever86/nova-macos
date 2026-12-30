@@ -256,4 +256,42 @@ do {
   precondition(resolveLayoutType(engine: NovaEngine.classic, isTable: true) == "table", "classic + table => table")
 }
 
+// MARK: 6. candidate_column 能力与拒绝外部导入 type: engine
+
+do {
+  precondition(NovaPluginCheck.allowedCapabilities.contains("candidate_column"),
+               "allowedCapabilities must contain candidate_column")
+  let fm = FileManager.default
+  let tmp = fm.temporaryDirectory.appendingPathComponent("test-engine-import-\(UUID().uuidString)", isDirectory: true)
+  try! fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(at: tmp) }
+
+  let builtins: [NovaPlugin] = {
+    let builtinURL = CommandLine.arguments.count > 1
+      ? URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+      : nil
+    return NovaPlugins.scan(builtin: builtinURL, user: nil)
+  }()
+
+  for (id, tsv) in [
+    ("engine-phonoshape", "engine\tphonoshape\n"),
+    ("engine-classic", "engine\tclassic\n"),
+    ("engine-custom", "engine\tcustom\n"),
+  ] {
+    let dir = tmp.appendingPathComponent(id, isDirectory: true)
+    try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let files = ["engine.tsv": Data(tsv.utf8)]
+    try! files["engine.tsv"]!.write(to: dir.appendingPathComponent("engine.tsv"))
+    try! Data(sealedManifest(id: id, type: "engine", files: files).utf8)
+      .write(to: dir.appendingPathComponent("manifest.yaml"))
+    var rejected = false
+    do {
+      _ = try NovaPlugins.stageImport(from: dir, builtins: builtins, syllables: nil, base: { nil })
+    } catch {
+      rejected = error.localizedDescription.contains("当前版本暂不支持导入外部输入引擎插件")
+    }
+    precondition(rejected, "stageImport must reject external type: engine (\(id))")
+  }
+}
+
 print("PASS test-engine-migration")

@@ -209,8 +209,8 @@ typedef enum {
 } NovaUISelectedCharStyle;
 
 typedef enum {
-  NOVA_PREVIEW_ALT_DASHED = 0, /* 默认规则：预测列备选格内侧加一圈词块色虚线 */
-  NOVA_PREVIEW_ALT_SOLID = 1   /* 无虚线：预测列备选格与焦点备选格同为实底 */
+  NOVA_PREVIEW_ALT_SOLID = 0,  /* 默认规则：实底，与焦点备选格样式一致 */
+  NOVA_PREVIEW_ALT_DASHED = 1  /* 虚线框：兼容显式设置 style/preview_alt: dashed 的自定义主题 */
 } NovaUIPreviewAltStyle;
 
 typedef enum {
@@ -268,7 +268,7 @@ typedef struct {
   double row_height;   /* 行高 / 字号（1.5） */
   double chip_height;  /* 词块高 / 字号（1.6） */
   int selected_char_style; /* NovaUISelectedCharStyle，主题默认下划线，零初始化保留旧版反色 */
-  int preview_alt_style;   /* NovaUIPreviewAltStyle，默认 0（虚线） */
+  int preview_alt_style;   /* NovaUIPreviewAltStyle，默认 0（实底） */
 } NovaUIStyle;
 
 typedef struct {

@@ -446,7 +446,7 @@ static void TestLayoutOverviewAndPage() {
   }
   CHECK(pins == 3);
   int orange = 0;
-  // 两个 o 块；备选格是 ALT_FILL。没有焦点时自动挂出的列，每格内侧有一圈词块颜色的虚线（厚 1 的小矩形）。
+  // 两个 o 块；备选格是 ALT_FILL。默认 style/preview_alt=solid，不再画虚线。
   int cells = 0, dashes = 0;
   for (int i = 0; i < L.v->box_count; i++) {
     const NovaUIBox& b = L.v->boxes[i];
@@ -454,10 +454,27 @@ static void TestLayoutOverviewAndPage() {
     orange += b.color == NOVA_COLOR_ORANGE && !dash;
     dashes += dash;
     cells += b.color == NOVA_COLOR_ALT_FILL;
+  }
+  CHECK(orange == 2 && cells == 3 && dashes == 0);
+  // 橙块和后一块之间的连线用后一块的颜色
+  CHECK(L.v->link_count == 3 && L.v->links[0].color == NOVA_COLOR_ORANGE && L.v->links[2].color == NOVA_COLOR_BLUE);
+
+  // 显式开启 preview_alt_style = NOVA_PREVIEW_ALT_DASHED 时仍兼容绘制内侧词块色虚线。
+  NovaUIStyle dashed_s = {};
+  dashed_s.font_size = 15;
+  dashed_s.preview_alt_style = NOVA_PREVIEW_ALT_DASHED;
+  Laid LD(c, dashed_s, 900, false);
+  int d_orange = 0, d_cells = 0, d_dashes = 0;
+  for (int i = 0; i < LD.v->box_count; i++) {
+    const NovaUIBox& b = LD.v->boxes[i];
+    const bool dash = b.color == NOVA_COLOR_ORANGE && (b.rect.width == 1 || b.rect.height == 1);
+    d_orange += b.color == NOVA_COLOR_ORANGE && !dash;
+    d_dashes += dash;
+    d_cells += b.color == NOVA_COLOR_ALT_FILL;
     if (!dash) continue;
     bool inside = false;  // 虚线都在某个备选格里面，离边至少 2
-    for (int k = 0; k < L.v->hit_count; k++) {
-      const NovaUIHit& h = L.v->hits[k];
+    for (int k = 0; k < LD.v->hit_count; k++) {
+      const NovaUIHit& h = LD.v->hits[k];
       if (h.action != NOVA_ACTION_PIN) continue;
       inside = inside || (b.rect.x >= h.rect.x + 2 && b.rect.y >= h.rect.y + 2 &&
                           b.rect.x + b.rect.width <= h.rect.x + h.rect.width - 2 &&
@@ -465,9 +482,7 @@ static void TestLayoutOverviewAndPage() {
     }
     CHECK(inside);
   }
-  CHECK(orange == 2 && cells == 3 && dashes >= 3 * 8);
-  // 橙块和后一块之间的连线用后一块的颜色
-  CHECK(L.v->link_count == 3 && L.v->links[0].color == NOVA_COLOR_ORANGE && L.v->links[2].color == NOVA_COLOR_BLUE);
+  CHECK(d_orange == 2 && d_cells == 3 && d_dashes >= 3 * 8);
   nova_ui_tree_free(t);
 
   // 备选分页：页码标在最后一个备选右边；h 标出的当前项铺蓝色
@@ -560,7 +575,7 @@ static void TestLayoutSelectedChar() {
     nova_ui_tree_free(t);
   }
   {
-    // shape/preview_alt = solid：预测列不画虚线；默认 dashed 会画虚线。
+    // style/preview_alt 默认 solid（无虚线）；显式设为 dashed 时画虚线。
     std::string tree = Line("0oa0", 0, 4, "vswu", "中午", {"重物"});
     NovaUITree* t = nova_ui_tree_parse(tree.c_str());
     NovaUIContent c = ContentFromTree(t);
@@ -570,13 +585,34 @@ static void TestLayoutSelectedChar() {
         n += laid.v->boxes[i].rect.width == 1 || laid.v->boxes[i].rect.height == 1;
       return n;
     };
-    Laid dashed(c, 15, false, false, 900, false);
-    CHECK(count_dashes(dashed) > 0);
+    Laid solid_default(c, 15, false, false, 900, false);
+    CHECK(count_dashes(solid_default) == 0);
     NovaUIStyle s = {};
     s.font_size = 15;
-    s.preview_alt_style = NOVA_PREVIEW_ALT_SOLID;
-    Laid solid(c, s, 900, false);
-    CHECK(count_dashes(solid) == 0);
+    s.preview_alt_style = NOVA_PREVIEW_ALT_DASHED;
+    Laid dashed(c, s, 900, false);
+    CHECK(count_dashes(dashed) > 0);
+    // V2 主题接口：默认主题无虚线，显式 style/preview_alt: dashed 仍可画虚线。
+    NovaUITheme* th = nova_ui_theme_new();
+    NovaUILayoutOptions opt = {0, 0, 900, 0, 1.0};
+    auto count_dashes_view = [](const NovaUILayoutView* v) {
+      int n = 0;
+      for (int i = 0; i < v->box_count; i++)
+        n += v->boxes[i].rect.width == 1 || v->boxes[i].rect.height == 1;
+      return n;
+    };
+    NovaUILayout* lv_def = nova_ui_layout_create_v2(&c, th, &opt, [](const char* tx, NovaUIFont f, double, void*) {
+      return FakeMeasure(tx, f, nullptr);
+    }, nullptr);
+    CHECK(count_dashes_view(nova_ui_layout_view(lv_def)) == 0);
+    nova_ui_layout_free(lv_def);
+    CHECK(nova_ui_theme_set(th, "style/preview_alt", "dashed"));
+    NovaUILayout* lv_dash = nova_ui_layout_create_v2(&c, th, &opt, [](const char* tx, NovaUIFont f, double, void*) {
+      return FakeMeasure(tx, f, nullptr);
+    }, nullptr);
+    CHECK(count_dashes_view(nova_ui_layout_view(lv_dash)) > 0);
+    nova_ui_layout_free(lv_dash);
+    nova_ui_theme_free(th);
     nova_ui_tree_free(t);
   }
 }
@@ -747,17 +783,17 @@ static void TestTheme() {
   CHECK(!nova_ui_theme_set(t, "appearance", "blue"));
   CHECK(nova_ui_theme_set(t, "appearance", "light"));
   CHECK_STR(nova_ui_theme_get(t, "style/selected_char"), "underline");
-  CHECK_STR(nova_ui_theme_get(t, "shape/preview_alt"), "dashed");
+  CHECK_STR(nova_ui_theme_get(t, "shape/preview_alt"), "solid");
   CHECK(!nova_ui_theme_set(t, "shape/selected_char", "glow"));
   CHECK(nova_ui_theme_set(t, "shape/selected_char", "invert"));
   CHECK_STR(nova_ui_theme_get(t, "shape/selected_char"), "invert");
   CHECK(!nova_ui_theme_set(t, "shape/preview_alt", "dotted"));
-  CHECK(nova_ui_theme_set(t, "shape/preview_alt", "solid"));
-  CHECK_STR(nova_ui_theme_get(t, "shape/preview_alt"), "solid");
+  CHECK(nova_ui_theme_set(t, "shape/preview_alt", "dashed"));
+  CHECK_STR(nova_ui_theme_get(t, "shape/preview_alt"), "dashed");
   NovaUIStyle custom_s = {};
   nova_ui_theme_style(t, &custom_s);
   CHECK(custom_s.selected_char_style == NOVA_SELECTED_CHAR_INVERT);
-  CHECK(custom_s.preview_alt_style == NOVA_PREVIEW_ALT_SOLID);
+  CHECK(custom_s.preview_alt_style == NOVA_PREVIEW_ALT_DASHED);
   CHECK(!nova_ui_theme_set(t, "nope", "1"));
   CHECK(nova_ui_theme_get(t, "nope") == nullptr);
   nova_ui_theme_free(t);
@@ -796,7 +832,7 @@ static void TestTheme() {
   CHECK_NEAR(s.card_radius, 10);
   // 旧主题没写新定语时自动走默认规则，不报错。
   CHECK(s.selected_char_style == NOVA_SELECTED_CHAR_UNDERLINE);
-  CHECK(s.preview_alt_style == NOVA_PREVIEW_ALT_DASHED);
+  CHECK(s.preview_alt_style == NOVA_PREVIEW_ALT_SOLID);
   nova_ui_theme_free(t);
 
   // check：字看不清、两种词块颜色太像。

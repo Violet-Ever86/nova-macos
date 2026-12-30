@@ -1186,11 +1186,14 @@ do
     end
     write_file(dir.."hook.lua", [[
         return { on_annotate = function(items)
-            assert(not nova.tree and not nova.storage and not nova.commit_text and not nova.set_output)
-            assert(#items == 2 and not nova.aux_code("unknown"))
-            local a, b = items[1].id, items[2].id
+            assert(not nova.tree and not nova.candidates and not nova.storage and not nova.commit_text and not nova.set_output)
+            assert(#items == 3 and not nova.aux_code("unknown"))
+            local a, b, c = items[1].id, items[2].id, items[3].id
+            assert(items[1].index == 1 and items[1].label == "1" and items[1].block_index == 1 and items[1].from == 0 and items[1].to == 2 and items[1].focused == false)
+            assert(items[3].text == "你好" and items[3].index == 3 and items[3].label == "3")
             items[1].text = "改"
             assert(not nova.aux_code(b))
+            assert(not nova.aux_code(c))
             return {[a]={label=nova.aux_code(a)}, [b]={label="bad\nline"}, fake={label="ignore"}}
         end }
     ]])
@@ -1751,6 +1754,555 @@ do
     ctx:set_property("nova_output", "")
     ctx:set_property("nova_output_owner", "")
     ctx.get_option, ctx.set_option, ctx.is_composing, ctx.refresh_non_confirmed_composition = nil, nil, nil, nil
+end
+
+-- 14. nova.candidates 完整读写 API、能力守卫、红线强制与多字词 on_annotate
+do
+    -- 14a. page_size(ctx) 钳制、nova_alt_label_start=="2" 钳制 <=8、nova_candidate_count 白名单与只读表
+    local p_ps = tmp_root .. "/cand_page_size/"
+    mkdir(p_ps)
+    write_file(p_ps .. "manifest.yaml", "id: cand_page_size\ntype: hook\n")
+    write_file(p_ps .. "hook.lua", [[
+        return {
+            on_key = function(key, c)
+                local ro_ok = not pcall(function() nova.candidates.add = function() end end)
+                local raw_prop = c:get_property("nova_candidate_count") or ""
+                nova.storage.set("ps", tostring(nova.candidates.page_size(c)) .. "|" .. raw_prop .. "|" .. tostring(ro_ok))
+                return true
+            end,
+        }
+    ]])
+    ctx:set_property("nova_hooks", p_ps)
+    ctx:set_property("nova_plugins_gen", "cand_ps_1")
+
+    local function read_kv(id)
+        local f = io.open(tmp_root .. "/user_data/plugin_data/" .. id .. ".tsv", "rb")
+        if not f then return {} end
+        local txt = f:read("a") or ""
+        f:close()
+        local out = {}
+        for k, v in txt:gmatch("([^\t\n]+)\t([^\n]*)\n?") do out[k] = v end
+        return out
+    end
+
+    local ps_cases = {
+        { "", "", "8||true" },
+        { "abc", "", "8|abc|true" },
+        { "1", "", "3|1|true" },
+        { "3", "", "3|3|true" },
+        { "5.9", "", "5|5.9|true" },
+        { "9", "", "9|9|true" },
+        { "15", "", "9|15|true" },
+        { "9", "2", "8|9|true" },
+        { "6", "2", "6|6|true" },
+        { "", "2", "8||true" },
+    }
+    for _, tc in ipairs(ps_cases) do
+        ctx:set_property("nova_candidate_count", tc[1])
+        ctx:set_property("nova_alt_label_start", tc[2])
+        check(hooks.processor.func({ keycode = 0x61 }, env) == 1, "page_size probe ran")
+        check(read_kv("cand_page_size").ps == tc[3],
+            string.format("page_size(%q, label_start=%q) expected %s got %s", tc[1], tc[2], tc[3], tostring(read_kv("cand_page_size").ps)))
+    end
+
+    -- 14b. current(ctx) 只读深拷贝快照（优先 f 否则 o，分页/标志/span/share/code/label_start 与不可变性）
+    local p_cur = tmp_root .. "/cand_current/"
+    mkdir(p_cur)
+    write_file(p_cur .. "manifest.yaml", "id: cand_current\ntype: hook\n")
+    write_file(p_cur .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                local snap = nova.candidates.current(c)
+                if not snap then
+                    nova.storage.set("snap", "NIL")
+                    return nil
+                end
+                local it1 = snap.items[1]
+                local it2 = snap.items[2]
+                local summary = table.concat({
+                    tostring(snap.block_index), tostring(snap.focused),
+                    tostring(snap.page), tostring(snap.total_pages),
+                    tostring(snap.page_size), tostring(snap.label_start),
+                    tostring(snap.block.index), tostring(snap.block.from), tostring(snap.block.to),
+                    tostring(snap.block.key), tostring(snap.block.text),
+                    tostring(snap.block.pinned), tostring(snap.block.uncertain),
+                    tostring(snap.block.corrected), tostring(snap.block.aux), tostring(snap.block.typo),
+                    tostring(#snap.items),
+                    it1 and (it1.index .. ":" .. it1.label .. ":" .. it1.text .. ":" .. it1.from .. ":" .. it1.to .. ":" .. tostring(it1.code) .. ":" .. tostring(it1.share)) or "",
+                    it2 and (it2.index .. ":" .. it2.label .. ":" .. it2.text .. ":" .. it2.from .. ":" .. it2.to .. ":" .. tostring(it2.code) .. ":" .. tostring(it2.share)) or "",
+                }, "|")
+                -- 验证深拷贝：篡改快照绝不影响宿主树或再次读取
+                snap.block.text = "TAMPERED"
+                if it1 then it1.text = "TAMPERED" end
+                local snap2 = nova.candidates.current(c)
+                assert(snap2.block.text ~= "TAMPERED")
+                if snap2.items[1] then assert(snap2.items[1].text ~= "TAMPERED") end
+                nova.storage.set("snap", summary)
+                return nil
+            end,
+        }
+    ]])
+    ctx:set_property("nova_hooks", p_cur)
+    ctx:set_property("nova_plugins_gen", "cand_cur_1")
+    ctx:set_property("nova_candidate_count", "6")
+    ctx:set_property("nova_alt_label_start", "")
+    ctx.input = "nihkwo"
+    yield = function() end
+
+    -- 无展开列 -> nil
+    ctx:set_property("nova_tree", "0a0\t0\t4\tnihk\t你好\31")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你好") }), env)
+    check(read_kv("cand_current").snap == "NIL", "current(ctx) returns nil when no column is open")
+
+    -- o 块快照（含 p1/3、1uc 标志、share/code/from/to）
+    ctx:set_property("nova_tree", "1ucop1/3a2\t0\t4\tnihk\t你好\03150\t拟好\03130\0314\0310\031nihk\t你\03110\0312")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你好") }), env)
+    check(read_kv("cand_current").snap == "1|false|1|3|6|1|1|0|4|nihk|你好|true|true|true|false|false|2|1:1:拟好:0:4:nihk:30|2:2:你:0:2:nil:10",
+        "current(ctx) parses overview block, page, flags, items (got: " .. tostring(read_kv("cand_current").snap) .. ")")
+
+    -- f 块优先于 o 块，且支持 label_start == 2
+    ctx:set_property("nova_alt_label_start", "2")
+    ctx:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31\t拟好\31\0314\n0fa1p2/4\t4\t6\two\t我\31\t握\03125\0316")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 6, "你好我") }), env)
+    check(read_kv("cand_current").snap == "2|true|2|4|6|2|2|4|6|wo|我|false|false|false|false|false|1|1:2:握:4:6:nil:25|",
+        "current(ctx) prioritizes f over o and respects label_start=2 (got: " .. tostring(read_kv("cand_current").snap) .. ")")
+
+    -- 只读 current(ctx) 允许观察含 x 标记的块
+    ctx:set_property("nova_alt_label_start", "")
+    ctx:set_property("nova_tree", "0xoa0\t0\t4\tnihk\t你好\31\t拟好\31\0314")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你好") }), env)
+    check(read_kv("cand_current").snap:find("|false|false|false|true|false|", 1, true) ~= nil,
+        "current(ctx) reads aux flag on x block")
+
+    -- 14c. 无 candidate_column 能力：默认末尾 add 可用；front / N / set / remove / open / close 一律报能力错误
+    local p_nocap = tmp_root .. "/cand_nocap/"
+    mkdir(p_nocap)
+    write_file(p_nocap .. "manifest.yaml", "id: cand_nocap\ntype: hook\n")
+    write_file(p_nocap .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                local ok_back = nova.candidates.add(c, { "追加1", "你好", "追加2" })
+                local ok_front = pcall(function() nova.candidates.add(c, { "前插" }, { position = "front" }) end)
+                local ok_pos = pcall(function() nova.candidates.add(c, { "定插" }, { position = 1 }) end)
+                local ok_set = pcall(function() nova.candidates.set(c, { "替换" }) end)
+                local ok_rm = pcall(function() nova.candidates.remove(c, { 1 }) end)
+                local ok_open = pcall(function() nova.candidates.open(c, 1) end)
+                local ok_close = pcall(function() nova.candidates.close(c) end)
+                nova.storage.set("res", table.concat({
+                    tostring(ok_back), tostring(ok_front), tostring(ok_pos),
+                    tostring(ok_set), tostring(ok_rm), tostring(ok_open), tostring(ok_close),
+                }, ","))
+                return nil
+            end,
+        }
+    ]])
+    ctx:set_property("nova_hooks", p_nocap)
+    ctx:set_property("nova_plugins_gen", "cand_nocap_1")
+    ctx:set_property("nova_candidate_count", "8")
+    ctx.input = "nihk"
+    ctx:set_property("nova_tree", "0a0\t0\t4\tnihk\t你好\31\t已有\31\0314")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你好") }), env)
+    check(read_kv("cand_nocap").res == "true,false,false,false,false,false,false",
+        "without candidate_column: trailing add works, privileged ops raise (got: " .. tostring(read_kv("cand_nocap").res) .. ")")
+    local tree_nc = ctx:get_property("nova_tree") or ""
+    check(tree_nc:find("0oa0\t0\t4\tnihk\t你好\031\t已有\031\0314\t追加1\031\0314\t追加2\031\0314", 1, true) ~= nil,
+        "trailing add deduplicated main text and opened o (got: " .. tree_nc:gsub("[%c]", "|") .. ")")
+
+    -- 14d. 有 candidate_column 能力：add(front/N/open=false/clean/span/clamp)、set、remove、open、close 全套操作
+    local p_col = tmp_root .. "/cand_col/"
+    mkdir(p_col)
+    write_file(p_col .. "manifest.yaml", "id: cand_col\ntype: hook\ncapabilities: [candidate_column]\n")
+    write_file(p_col .. "hook.lua", [[
+        return {
+            on_key = function(key, c)
+                -- 非 on_filter 回调中所有写操作均返回 false
+                local r = {
+                    nova.candidates.add(c, { "违" }),
+                    nova.candidates.set(c, { "违" }),
+                    nova.candidates.remove(c, { 1 }),
+                    nova.candidates.open(c, 1),
+                    nova.candidates.close(c),
+                }
+                nova.storage.set("key_writes", table.concat({
+                    tostring(r[1]), tostring(r[2]), tostring(r[3]), tostring(r[4]), tostring(r[5]),
+                }, ","))
+                return true
+            end,
+            on_filter = function(cands, c)
+                local mode = nova.storage.get("mode") or ""
+                if mode == "add_front_clamp" then
+                    -- 现有 3 项，page_size=4：front 插 2 项 -> 截断到 4 项
+                    local ok = nova.candidates.add(c, {
+                        { text = "顶\t1\n\31\127", from = 0, to = 4, code = "ni\31hk", share = 40 },
+                        { text = "坏越界", to = 99 },
+                        { text = "坏倒挂", from = 3, to = 2 },
+                        "顶2",
+                    }, { position = "front" })
+                    nova.storage.set("ok", tostring(ok))
+                elseif mode == "add_pos2" then
+                    local ok = nova.candidates.add(c, { "插二" }, { position = 2 })
+                    nova.storage.set("ok", tostring(ok))
+                elseif mode == "add_no_open" then
+                    local ok = nova.candidates.add(c, { "静默" }, { open = false })
+                    nova.storage.set("ok", tostring(ok))
+                elseif mode == "set_reorder" then
+                    local cur = nova.candidates.current(c)
+                    -- 反序 + 去重主词 + 超页截断（page_size=3）
+                    local list = { cur.block.text, cur.items[3], cur.items[1], "新增A", "新增B" }
+                    local ok = nova.candidates.set(c, list)
+                    nova.storage.set("ok", tostring(ok))
+                elseif mode == "set_empty" then
+                    local ok = nova.candidates.set(c, {})
+                    nova.storage.set("ok", tostring(ok))
+                elseif mode == "remove_mixed" then
+                    local ok = nova.candidates.remove(c, { 1, "丙" })
+                    nova.storage.set("ok", tostring(ok))
+                elseif mode == "remove_all" then
+                    local ok = nova.candidates.remove(c, { 1, 2 })
+                    nova.storage.set("ok", tostring(ok))
+                elseif mode == "open_switch" then
+                    local ok1 = nova.candidates.open(c, 1)
+                    local cur1 = nova.candidates.current(c)
+                    local ok2 = nova.candidates.open(c, 2)
+                    local cur2 = nova.candidates.current(c)
+                    nova.storage.set("ok", tostring(ok1) .. "," .. tostring(cur1 and cur1.block_index) .. "," .. tostring(ok2) .. "," .. tostring(cur2 and cur2.block_index))
+                elseif mode == "close_col" then
+                    local ok1 = nova.candidates.close(c)
+                    local cur1 = nova.candidates.current(c)
+                    local ok2 = nova.candidates.close(c)
+                    nova.storage.set("ok", tostring(ok1) .. "," .. tostring(cur1 == nil) .. "," .. tostring(ok2))
+                elseif mode == "open_close_focused" then
+                    local ok1 = nova.candidates.open(c, 1)
+                    local ok2 = nova.candidates.close(c)
+                    nova.storage.set("ok", tostring(ok1) .. "," .. tostring(ok2))
+                elseif mode == "redline_all" then
+                    local r = {
+                        nova.candidates.add(c, { "禁" }),
+                        nova.candidates.set(c, { "禁" }),
+                        nova.candidates.remove(c, { 1 }),
+                        nova.candidates.open(c, 1),
+                        nova.candidates.close(c),
+                    }
+                    nova.storage.set("ok", table.concat({
+                        tostring(r[1]), tostring(r[2]), tostring(r[3]), tostring(r[4]), tostring(r[5]),
+                    }, ","))
+                end
+                return nil
+            end,
+        }
+    ]])
+    ctx:set_property("nova_hooks", p_col)
+    ctx:set_property("nova_plugins_gen", "cand_col_1")
+    ctx:set_property("nova_candidate_count", "4")
+    ctx:set_property("nova_alt_label_start", "")
+    ctx.input = "nihk"
+
+    local function set_col_mode(m)
+        write_file(tmp_root .. "/user_data/plugin_data/cand_col.tsv", "mode\t" .. m .. "\n")
+        -- Force reload to re-read storage file
+        ctx:set_property("nova_plugins_gen", "cand_col_" .. m .. "_" .. tostring(passed))
+    end
+
+    -- on_key 里所有写操作均返回 false 且不改树
+    local orig_tree = "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314\t乙\31\0314"
+    ctx:set_property("nova_tree", orig_tree)
+    check(hooks.processor.func({ keycode = 0x61 }, env) == 1, "on_key probe ran")
+    check(read_kv("cand_col").key_writes == "false,false,false,false,false", "all write ops return false outside on_filter")
+    check(ctx:get_property("nova_tree") == orig_tree, "tree unchanged after on_key write attempts")
+
+    -- add front + clean + span filter + clamp to page_size=4
+    set_col_mode("add_front_clamp")
+    ctx:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314\t乙\31\0314\t丙\31\0314")
+    local top_c = Candidate("sentence", 0, 4, "你好")
+    local out_c = {}
+    yield = function(x) out_c[#out_c + 1] = x end
+    hooks.filter.func(stream({ top_c }), env)
+    check(read_kv("cand_col").ok == "true", "add front returned true")
+    check(rawequal(out_c[1], top_c), "cands[1] preserved untouched")
+    check(ctx:get_property("nova_tree") == "0oa0\t0\t4\tnihk\t你好\31\t顶1\03140\0314\0310\031nihk\t顶2\31\0314\t甲\31\0314\t乙\31\0314",
+        "add front sanitized, rejected bad spans, clamped to page_size=4 (got: " .. (ctx:get_property("nova_tree") or ""):gsub("[%c]", "|") .. ")")
+
+    -- add position = 2
+    set_col_mode("add_pos2")
+    ctx:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314\t乙\31\0314")
+    hooks.filter.func(stream({ top_c }), env)
+    check(ctx:get_property("nova_tree") == "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314\t插二\31\0314\t乙\31\0314",
+        "add position=2 inserted at index 2")
+
+    -- add open = false does not open o
+    set_col_mode("add_no_open")
+    ctx:set_property("nova_tree", "0a0\t0\t4\tnihk\t你好\31")
+    hooks.filter.func(stream({ top_c }), env)
+    check(ctx:get_property("nova_tree") == "0a0\t0\t4\tnihk\t你好\31\t静默\31\0314",
+        "add open=false attached alt without setting o")
+
+    -- set reorder + dedup main word + clamp to page_size=3
+    set_col_mode("set_reorder")
+    ctx:set_property("nova_candidate_count", "3")
+    ctx:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31\t甲\03115\0314\t乙\03110\0314\t丙\0315\0314")
+    hooks.filter.func(stream({ top_c }), env)
+    check(ctx:get_property("nova_tree") == "0oa0\t0\t4\tnihk\t你好\31\t丙\0315\0314\0310\t甲\03115\0314\0310\t新增A\31\0314",
+        "set reordered, preserved share, deduplicated main text, clamped to page_size=3 (got: " .. (ctx:get_property("nova_tree") or ""):gsub("[%c]", "|") .. ")")
+
+    -- set empty on unfocused o block collapses o; on focused f block preserves f
+    set_col_mode("set_empty")
+    ctx:set_property("nova_candidate_count", "8")
+    ctx:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314")
+    hooks.filter.func(stream({ top_c }), env)
+    check(ctx:get_property("nova_tree") == "0a0\t0\t4\tnihk\t你好\31", "set({}) on unfocused block strips o")
+
+    set_col_mode("set_empty")
+    ctx:set_property("nova_tree", "0fa0\t0\t4\tnihk\t你好\31\t甲\31\0314")
+    hooks.filter.func(stream({ top_c }), env)
+    check(ctx:get_property("nova_tree") == "0fa0\t0\t4\tnihk\t你好\31", "set({}) on focused block keeps f")
+
+    -- remove by 1-based index and exact text
+    set_col_mode("remove_mixed")
+    ctx:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314\t乙\31\0314\t丙\31\0314\t丁\31\0314")
+    hooks.filter.func(stream({ top_c }), env)
+    check(ctx:get_property("nova_tree") == "0oa0\t0\t4\tnihk\t你好\31\t乙\31\0314\t丁\31\0314",
+        "remove({1, '丙'}) removed index 1 and exact text '丙'")
+
+    -- remove all alts on unfocused strips o; on focused keeps f
+    set_col_mode("remove_all")
+    ctx:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314\t乙\31\0314")
+    hooks.filter.func(stream({ top_c }), env)
+    check(ctx:get_property("nova_tree") == "0a0\t0\t4\tnihk\t你好\31", "removing all alts on unfocused strips o")
+
+    set_col_mode("remove_all")
+    ctx:set_property("nova_tree", "0fa0\t0\t4\tnihk\t你好\31\t甲\31\0314\t乙\31\0314")
+    hooks.filter.func(stream({ top_c }), env)
+    check(ctx:get_property("nova_tree") == "0fa0\t0\t4\tnihk\t你好\31", "removing all alts on focused keeps f")
+
+    -- open switches active o block (single column) and close collapses o
+    ctx.input = "nihkwo"
+    set_col_mode("open_switch")
+    ctx:set_property("nova_tree", "0a0\t0\t4\tnihk\t你好\31\t拟好\31\0314\n0a0\t4\t6\two\t我\31\t握\31\0316")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 6, "你好我") }), env)
+    check(read_kv("cand_col").ok == "true,1,true,2", "open switched active column from 1 to 2")
+    check(ctx:get_property("nova_tree") == "0a0\t0\t4\tnihk\t你好\31\t拟好\31\0314\n0oa0\t4\t6\two\t我\31\t握\31\0316",
+        "only block 2 has o after open(2)")
+
+    set_col_mode("close_col")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 6, "你好我") }), env)
+    check(read_kv("cand_col").ok == "true,true,false", "close collapsed o and second close returned false")
+    check(ctx:get_property("nova_tree") == "0a0\t0\t4\tnihk\t你好\31\t拟好\31\0314\n0a0\t4\t6\two\t我\31\t握\31\0316",
+        "tree has no o after close")
+
+    -- open / close NEVER override active focus f
+    set_col_mode("open_close_focused")
+    local f_tree = "0a0\t0\t4\tnihk\t你好\31\t拟好\31\0314\n0fa0\t4\t6\two\t我\31\t握\31\0316"
+    ctx:set_property("nova_tree", f_tree)
+    hooks.filter.func(stream({ Candidate("sentence", 0, 6, "你好我") }), env)
+    check(read_kv("cand_col").ok == "false,false" and ctx:get_property("nova_tree") == f_tree,
+        "open and close refuse to touch focused f block")
+
+    -- 红线强制：大写辅码、反引号辅码、x 块、t 块下所有写操作一律返回 false
+    local redline_cases = {
+        { "nihkA", "0oa0\t0\t5\tnihkA\t你好\31\t甲\31\0315", "uppercase aux" },
+        { "nihk`a", "0oa0\t0\t6\tnihk`a\t你好\31\t甲\31\0316", "backtick aux" },
+        { "nihkwo", "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314\n0xa0\t4\t6\two\t我\31", "x block" },
+        { "nihkwo", "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314\n0ta0\t4\t6\two\t我\31", "t block" },
+    }
+    for _, rc in ipairs(redline_cases) do
+        set_col_mode("redline_all")
+        ctx.input = rc[1]
+        ctx:set_property("nova_tree", rc[2])
+        hooks.filter.func(stream({ Candidate("sentence", 0, #rc[1], "你好") }), env)
+        check(read_kv("cand_col").ok == "false,false,false,false,false", "redline blocks all writes for " .. rc[3])
+        check(ctx:get_property("nova_tree") == rc[2], "redline leaves tree intact for " .. rc[3])
+    end
+
+    -- 全拼简拼占位符 V 不算辅码：nova.candidates 写操作正常放行
+    set_col_mode("add_pos2")
+    ctx.input = "niVhk"
+    ctx:set_property("nova_tree", "0oa0\t0\t5\tniVhk\t你好\31\t甲\31\0315\t乙\31\0315")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 5, "你好") }), env)
+    check(read_kv("cand_col").ok == "true" and (ctx:get_property("nova_tree") or ""):find("插二", 1, true) ~= nil,
+        "quanpin V placeholder allowed for nova.candidates writes")
+
+    -- 14e. 放开多字词与英文词 on_annotate + page_size 截断 + label_start==2 + aux-code-hint 100% 兼容
+    local p_m_ann = tmp_root .. "/multi_annotate/"
+    local p_aux_compat = tmp_root .. "/aux_compat/"
+    mkdir(p_m_ann); mkdir(p_aux_compat)
+    write_file(p_m_ann .. "manifest.yaml", "id: multi_annotate\ntype: hook\ncapabilities: [candidate_annotation]\nhook_point: [filter]\n")
+    write_file(p_m_ann .. "hook.lua", [[
+        return {
+            on_annotate = function(items)
+                assert(#items == 4)
+                assert(items[1].text == "妮" and items[1].index == 1 and items[1].label == "2" and items[1].block_index == 1 and items[1].focused == true)
+                assert(items[2].text == "你好" and items[2].index == 2 and items[2].label == "3" and items[2].from == 0 and items[2].to == 4)
+                assert(items[3].text == "hello" and items[3].index == 3 and items[3].label == "4")
+                assert(items[4].text == "泥" and items[4].index == 4 and items[4].label == "5")
+                -- 非单字调用 nova.aux_code 必须安全返回 nil
+                assert(nova.aux_code(items[2].id) == nil)
+                assert(nova.aux_code(items[3].id) == nil)
+                local out = {}
+                local c1 = nova.aux_code(items[1].id)
+                if c1 then out[items[1].id] = { label = c1 } end
+                out[items[2].id] = { label = "双字", color = "dim", size = 11 }
+                out[items[3].id] = { label = "EN", color = "primary", size = 10 }
+                return out
+            end,
+        }
+    ]])
+    local aux_reads = 0
+    ReverseLookup = function()
+        return {
+            lookup = function(_, text)
+                aux_reads = aux_reads + 1
+                if text == "妮" then return "ni;nb" end
+                if text == "泥" then return "ni;ns" end
+                return ""
+            end,
+        }
+    end
+    ctx.input = "nihk"
+    ctx:set_property("nova_candidate_count", "4")
+    ctx:set_property("nova_alt_label_start", "2")
+    ctx:set_property("nova_hooks", p_m_ann)
+    ctx:set_property("nova_plugins_gen", "multi_ann_1")
+    ctx:set_property("nova_tree", "0fa0\t0\t4\tnihk\t你\31\t妮\31\0312\0310\t你好\31\0314\0310\thello\31\0314\0310\t泥\31\0312\0310\t超页词\31\0314\0310")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你") }), env)
+    check(ctx:get_property("nova_annotations") == "1:1:dim:12:nb\n1:2:dim:11:双字\n1:3:primary:10:EN",
+        "multi-char & English on_annotate respects page_size=4 and label_start=2 (got: " .. tostring(ctx:get_property("nova_annotations")) .. ")")
+    check(aux_reads == 1, "nova.aux_code skipped ReverseLookup for non-single-char items (reads=" .. aux_reads .. ")")
+
+    -- 真实 aux-code-hint 插件（若存在）在混合多字/英文候选列上 100% 兼容（经典 + 2.0 音形双通）
+    local real_aux = "../nova-plugins/plugins/aux-code-hint"
+    if os.execute('test -d "' .. real_aux .. '"') then
+        assert(os.execute('cp -R "' .. real_aux .. '/"* "' .. p_aux_compat .. '"'))
+        ctx:set_property("nova_hooks", p_aux_compat)
+        ctx:set_property("nova_plugins_gen", "aux_compat_1")
+        ctx:set_property("nova_layout_type", "")
+        hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你") }), env)
+        check(ctx:get_property("nova_annotations") == "1:1:dim:12:n\n1:4:dim:12:n",
+            "real aux-code-hint annotates only single chars and ignores multi-char/English (got: " .. tostring(ctx:get_property("nova_annotations")) .. ")")
+
+        -- 2.0 音形模式下 aux-code-hint 同样跳过多字词
+        local ps_aux_calls = 0
+        local saved_ps = package.loaded["nova_ps_decode"]
+        package.loaded["nova_ps_decode"] = {
+            aux_code = function(_, text)
+                ps_aux_calls = ps_aux_calls + 1
+                if text == "妮" then return "nb" end
+                if text == "泥" then return "ns" end
+                return nil
+            end,
+        }
+        ctx:set_property("nova_layout_type", "phonoshape")
+        hooks.filter.func(stream({ Candidate("nova_ps", 0, 4, "你") }), env)
+        check(ctx:get_property("nova_annotations") == "1:1:dim:12:n\n1:4:dim:12:n" and ps_aux_calls == 2,
+            "real aux-code-hint in phonoshape 2.0 skips multi-char/English cleanly (got: " .. tostring(ctx:get_property("nova_annotations")) .. ", calls=" .. ps_aux_calls .. ")")
+        package.loaded["nova_ps_decode"] = saved_ps
+        ctx:set_property("nova_layout_type", "")
+    end
+
+    ReverseLookup = nil
+    ctx:set_property("nova_candidate_count", "")
+    ctx:set_property("nova_alt_label_start", "")
+    ctx:set_property("nova_annotations", "")
+    ctx:set_property("nova_annotation_source", "")
+
+    -- 14f. 额外边界验证：on_translate/on_commit/on_idle 禁写、2.0 音形双通、label_start==2 钳制 8、非法 position、filter->annotate 流水线
+    local p_edge = tmp_root .. "/cand_edge/"
+    local p_pipe_ann = tmp_root .. "/cand_pipe_ann/"
+    mkdir(p_edge); mkdir(p_pipe_ann)
+    write_file(p_edge .. "manifest.yaml", "id: cand_edge\ntype: hook\ncapabilities: [candidate_column]\n")
+    write_file(p_edge .. "hook.lua", [[
+        return {
+            on_translate = function(input, seg, c)
+                nova.storage.set("tr_add", tostring(nova.candidates.add(c, { "违" })))
+                return nil
+            end,
+            on_commit = function(text, c)
+                nova.storage.set("cm_set", tostring(nova.candidates.set(c, { "违" })))
+            end,
+            on_idle = function(c)
+                nova.storage.set("id_rm", tostring(nova.candidates.remove(c, { 1 })))
+            end,
+            on_filter = function(cands, c)
+                local mode = nova.storage.get("edge_mode") or ""
+                if mode == "bad_pos" then
+                    local b1 = nova.candidates.add(c, { "a" }, { position = "middle" })
+                    local b2 = nova.candidates.add(c, { "a" }, { position = 0 })
+                    local b3 = nova.candidates.add(c, { "a" }, { position = -1 })
+                    local b4 = nova.candidates.add(c, { "a" }, { position = 1.5 })
+                    nova.storage.set("bad_pos", tostring(b1) .. "," .. tostring(b2) .. "," .. tostring(b3) .. "," .. tostring(b4))
+                elseif mode == "clamp8" then
+                    nova.candidates.set(c, { "1", "2", "3", "4", "5", "6", "7", "8", "9" })
+                elseif mode == "ps_pipe" then
+                    nova.candidates.add(c, { { text = "写会回星鱼", from = 0, to = 3 } }, { position = "front", block_idx = 1 })
+                end
+                return nil
+            end,
+        }
+    ]])
+    write_file(p_pipe_ann .. "manifest.yaml", "id: cand_pipe_ann\ntype: hook\ncapabilities: [candidate_annotation]\nhook_point: [filter]\n")
+    write_file(p_pipe_ann .. "hook.lua", [[
+        return {
+            on_annotate = function(items)
+                if items[1] and items[1].text == "写会回星鱼" then
+                    return { [items[1].id] = { label = "管线" } }
+                end
+                return {}
+            end,
+        }
+    ]])
+    ctx:set_property("nova_hooks", p_edge .. "\n" .. p_pipe_ann)
+    ctx:set_property("nova_plugins_gen", "cand_edge_1")
+    ctx.input = "nihk"
+    ctx:set_property("nova_tree", "0oa0\t0\t4\tnihk\t你好\31\t甲\31\0314")
+
+    -- on_translate / on_commit / on_idle 禁写
+    yield = function() end
+    hooks.translator.func("nihk", { _start = 0, _end = 4 }, env)
+    ctx:fire_commit("你好")
+    ctx:set_property("nova_idle_fired", "1")
+    ctx.refresh_non_confirmed_composition = function() end
+    hooks.processor.func({ keycode = 0xffd1 }, env)
+    local ekv = read_kv("cand_edge")
+    check(ekv.tr_add == "false" and ekv.cm_set == "false" and ekv.id_rm == "false",
+        "write ops refused in on_translate/on_commit/on_idle")
+
+    -- 非法 position 返回 false
+    write_file(tmp_root .. "/user_data/plugin_data/cand_edge.tsv", "edge_mode\tbad_pos\n")
+    ctx:set_property("nova_plugins_gen", "cand_edge_2")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你好") }), env)
+    check(read_kv("cand_edge").bad_pos == "false,false,false,false", "invalid position values return false")
+
+    -- label_start == 2 + nova_candidate_count == 9 -> set 钳制到 8 项
+    write_file(tmp_root .. "/user_data/plugin_data/cand_edge.tsv", "edge_mode\tclamp8\n")
+    ctx:set_property("nova_plugins_gen", "cand_edge_3")
+    ctx:set_property("nova_candidate_count", "9")
+    ctx:set_property("nova_alt_label_start", "2")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你好") }), env)
+    local t8 = ctx:get_property("nova_tree") or ""
+    check(t8:find("\t8\31", 1, true) ~= nil and t8:find("\t9\31", 1, true) == nil,
+        "set clamps to 8 items when label_start==2 even if nova_candidate_count==9")
+
+    -- 2.0 音形下 on_filter 前插多字词（含 UTF-8 0x80..0x9F 字节）后，on_annotate 立即可见并注释
+    write_file(tmp_root .. "/user_data/plugin_data/cand_edge.tsv", "edge_mode\tps_pipe\n")
+    ctx:set_property("nova_plugins_gen", "cand_edge_4")
+    ctx:set_property("nova_layout_type", "phonoshape")
+    ctx:set_property("nova_ps_sp", "zrm")
+    ctx:set_property("nova_candidate_count", "6")
+    ctx:set_property("nova_alt_label_start", "")
+    ctx.input = "wopheni"
+    ctx:set_property("nova_tree", "0op1/2a0\t0\t3\twop \t我\31\t握\31\0313\n0ua0\t3\t7\the ni\t和你\31")
+    hooks.filter.func(stream({ Candidate("nova_ps", 0, 7, "我和你") }), env)
+    check((ctx:get_property("nova_tree") or ""):find("0op1/2a0\t0\t3\twop \t我\031\t写会回星鱼\031\0313\0310\t握\031\0313", 1, true) ~= nil,
+        "phonoshape 2.0 front-insert with block_idx preserved UTF-8 and p1/2")
+    check(ctx:get_property("nova_annotations") == "1:1:dim:12:管线",
+        "on_annotate sees candidate added by on_filter in same pass (got: " .. tostring(ctx:get_property("nova_annotations")) .. ")")
+
+    ctx:set_property("nova_layout_type", "")
+    ctx:set_property("nova_ps_sp", "")
+    ctx:set_property("nova_candidate_count", "")
+    ctx:set_property("nova_alt_label_start", "")
+    ctx:set_property("nova_annotations", "")
+    ctx:set_property("nova_annotation_source", "")
+    ctx.refresh_non_confirmed_composition = nil
 end
 
 hooks.processor.fini(env)
