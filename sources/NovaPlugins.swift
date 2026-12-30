@@ -254,7 +254,7 @@ struct NovaBaseChars {
 struct NovaPluginCheck {
   static let idPattern = try! NSRegularExpression(pattern: "^[a-z0-9_-]{1,64}$")
   static let filePattern = try! NSRegularExpression(pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-  static let types = ["shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model", "punct", "font", "voice", "phonoshape"]
+  static let types = ["shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model", "punct", "font", "voice", "phonoshape", "engine"]
   static let required = ["id", "type", "name", "version", "author", "license", "files"]
   static let needs = [
     "shuangpin": "keys.tsv",
@@ -270,6 +270,7 @@ struct NovaPluginCheck {
     "model": "model.gguf",
     "punct": "symbols.yaml",
     "voice": "model.int8.onnx",
+    "engine": "engine.tsv",
   ]
   static let commonManifestKeys: Set<String> = [
     "id", "type", "name", "version", "author", "license", "files",
@@ -290,6 +291,7 @@ struct NovaPluginCheck {
     "punct": [],
     "font": ["families"],
     "voice": [],
+    "engine": [],
   ]
   static let allowedCapabilities: Set<String> = ["candidate_annotation", "clear_composition", "override_empty_tree", "navigation", "capture_keys", "toggle_mode", "transform_text"]
   static let allowedHookPoints: Set<String> = [
@@ -477,7 +479,7 @@ struct NovaPluginCheck {
     if let folderName, !id.isEmpty, folderName != id { errors.append("文件夹名 \(folderName) 和 id \(id) 不一致") }
     let type = m["type"] ?? ""
     if !Self.types.contains(type) {
-      errors.append("type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model | punct | font | voice | phonoshape")
+      errors.append("type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model | punct | font | voice | phonoshape | engine")
     } else {
       let allowedKeys = Self.commonManifestKeys.union(Self.typeManifestKeys[type] ?? [])
       for k in m.keys where !allowedKeys.contains(k) && (m.scalars[k] != nil || m.lists[k] != nil || m.maps[k] != nil) {
@@ -568,6 +570,15 @@ struct NovaPluginCheck {
               || !files.keys.allSatisfy({ $0 == need || $0 == "README.md" })
               || data != Data("sp\tzrm\tflypy\tmspy\tsogou\naux\tzrm\tflypy\tmoqi\ndefault\tzrm\tzrm\n".utf8) {
             errors.append("智能音形声明不符合 V1 规范")
+          }
+        }
+        else if type == "engine" {
+          let expected: Data? = id == "engine-phonoshape" ? Data("engine\tphonoshape\n".utf8)
+            : (id == "engine-classic" ? Data("engine\tclassic\n".utf8) : nil)
+          if expected == nil || m.keys.contains("settings")
+              || !files.keys.allSatisfy({ $0 == need || $0 == "README.md" })
+              || data != expected {
+            errors.append("输入引擎声明不符合 V1 规范")
           }
         }
         else if type == "table" { checkTable(data) }
@@ -1770,6 +1781,7 @@ struct NovaPlugin: Identifiable, Hashable {
     case "shuangpin": return "双拼方案"
     case "aux": return "辅助码"
     case "phonoshape": return "智能音形"
+    case "engine": return "输入引擎"
     case "table": return "码表方案"
     case "dict": return "词库"
     case "theme": return "外观主题"
@@ -1788,7 +1800,7 @@ struct NovaPlugin: Identifiable, Hashable {
 
 enum NovaPlugins {
   /// 内置插件的排列顺序；其余的（用户导入的）按名字排在后面。
-  static let builtinOrder = ["zrm", "flypy", "mspy", "sogou", "aux-zrm", "aux-flypy", "aux-moqi"]
+  static let builtinOrder = ["zrm", "flypy", "mspy", "sogou", "aux-zrm", "aux-flypy", "aux-moqi", "engine-phonoshape", "engine-classic"]
 
   /// 文件夹里的文件（不含 manifest.yaml）。子文件夹、链接算错误。
   static func readFolder(_ dir: URL) -> (files: [String: Data], manifest: String?, errors: [String]) {
@@ -2192,10 +2204,25 @@ enum NovaPlugins {
 /// 只记用户动过的（UserDefaults 的 NovaPluginsEnabled，id → 开/关）；没动过的：
 /// 模型插件（type == "model"）默认关；其余内置插件按 defaultOn，导入的插件默认开（导入时也明确记成开）。
 /// 正在用的插件关不掉（NovaPluginStore 管），列表里也总会列出它。
+enum NovaEngine {
+  static let phonoshape = "engine-phonoshape"
+  static let classic = "engine-classic"
+  static let all = [phonoshape, classic]
+
+  /// 当前激活的拼音引擎：严格单选且永不全关。
+  static func active(in defaults: UserDefaults = .standard) -> String {
+    let choices = NovaPluginSwitches(defaults: defaults).choices
+    if choices[classic] == true && choices[phonoshape] != true { return classic }
+    if choices[phonoshape] == true { return phonoshape }
+    if choices[classic] == true { return classic }
+    return phonoshape
+  }
+}
+
 struct NovaPluginSwitches {
   static let key = "NovaPluginsEnabled"
-  /// 默认开的内置插件：原来就有的四种双拼和三种辅助码。后加的内置方案默认关，在「插件」页打开。
-  static let defaultOn: Set<String> = ["zrm", "flypy", "mspy", "sogou", "aux-zrm", "aux-flypy", "aux-moqi"]
+  /// 默认开的内置插件：原来就有的四种双拼、三种辅助码，以及智能音形引擎。后加的内置方案默认关，在「插件」页打开。
+  static let defaultOn: Set<String> = ["zrm", "flypy", "mspy", "sogou", "aux-zrm", "aux-flypy", "aux-moqi", "engine-phonoshape"]
 
   let defaults: UserDefaults
 
@@ -2232,6 +2259,65 @@ struct NovaPluginSwitches {
 enum NovaPluginMigration {
   static let doneKey = "NovaPluginsMigrated"
   static let switchesKey = "NovaPluginsSwitchesMigrated"
+  static let engineKey = "NovaEngineMigrated"
+
+  private static func normalizeAuxID(_ raw: String) -> String {
+    let auxIDs = ["zrm": "aux-zrm", "flypy": "aux-flypy", "moqi": "aux-moqi"]
+    if let mapped = auxIDs[raw] { return mapped }
+    return raw.isEmpty ? "aux-zrm" : raw
+  }
+
+  /// 经典拼音引擎 / 智能音形引擎双内置插件化的一次性无损迁移（绝不删除旧键以保降级兼容）：
+  /// 1. 已迁移或 NovaPluginsEnabled 里已有显式引擎开关：跳过；
+  /// 2. 旧 Beta 已开启 NovaPSActive == true：启用 engine-phonoshape、停用 engine-classic，
+  ///    把 NovaPSSp → NovaLayout、NovaPSAux → NovaAux（同时记录磁盘已编 NovaAuxBuiltScheme，不触发重编）；
+  /// 3. 存量老用户（存在任一既有配置键且 NovaPSActive == false）：保留原习惯，启用 engine-classic、停用 engine-phonoshape；
+  /// 4. 全新安装：默认启用 engine-phonoshape、停用 engine-classic。
+  /// 注意：必须在 NovaPluginMigration.run() 之前调用，避免新装被刚写入的 NovaPluginsMigrated 误判为老用户。
+  static func migrateEngine(_ defaults: UserDefaults = .standard) {
+    if defaults.bool(forKey: engineKey) { return }
+    let switches = NovaPluginSwitches(defaults: defaults)
+    let choices = switches.choices
+    if choices[NovaEngine.phonoshape] != nil || choices[NovaEngine.classic] != nil {
+      defaults.set(true, forKey: engineKey)
+      return
+    }
+
+    if defaults.bool(forKey: "NovaPSActive") {
+      switches.set(NovaEngine.phonoshape, true)
+      switches.set(NovaEngine.classic, false)
+      if let psSp = defaults.string(forKey: "NovaPSSp"), !psSp.isEmpty, psSp != "smart-phonoshape" {
+        defaults.set(psSp, forKey: "NovaLayout")
+      }
+      if let rawAux = defaults.string(forKey: "NovaPSAux"), !rawAux.isEmpty {
+        let normalizedPSAux = normalizeAuxID(rawAux)
+        if defaults.string(forKey: "NovaAuxBuiltScheme") == nil {
+          let oldAux = defaults.string(forKey: "NovaAux").map(normalizeAuxID)
+          let hasStamp = !(defaults.string(forKey: "NovaAuxStamp") ?? "").isEmpty
+          let built = (hasStamp && oldAux != nil) ? oldAux! : "aux-zrm"
+          defaults.set(built, forKey: "NovaAuxBuiltScheme")
+        }
+        defaults.set(normalizedPSAux, forKey: "NovaAux")
+      }
+      defaults.set(true, forKey: engineKey)
+      return
+    }
+
+    let legacyKeys = [
+      doneKey, switchesKey, "NovaLayoutChosen", "NovaLayout", "NovaAux",
+      "NovaAuxStamp", "NovaOption.english", "NovaOption.full_shape", "NovaOption.ascii_punct",
+      NovaPluginSwitches.key, fuzzyKey, "NovaPSActive",
+    ]
+    let isLegacyUser = legacyKeys.contains { defaults.object(forKey: $0) != nil }
+    if isLegacyUser {
+      switches.set(NovaEngine.classic, true)
+      switches.set(NovaEngine.phonoshape, false)
+    } else {
+      switches.set(NovaEngine.phonoshape, true)
+      switches.set(NovaEngine.classic, false)
+    }
+    defaults.set(true, forKey: engineKey)
+  }
 
   /// 内置方案改成插件之前，打法存的是 zrm、flypy、mspy、sogou、quanpin，和插件 id 同名，原样保留；
   /// 辅助码存的是 zrm、flypy、moqi，换成 aux- 开头的插件 id（双拼和辅助码的插件共用一个 id 空间，

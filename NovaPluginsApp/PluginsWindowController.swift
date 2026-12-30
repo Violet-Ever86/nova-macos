@@ -21,8 +21,8 @@ final class PluginsCenterViewController: NSViewController,
 
   private static let categories: [(title: String, type: String)] = [
     ("全部", ""),
+    ("输入引擎", "engine"),
     ("双拼方案", "shuangpin"),
-    ("智能音形", "phonoshape"),
     ("码表方案", "table"),
     ("辅助码", "aux"),
     ("功能钩子", "hook"),
@@ -784,16 +784,20 @@ final class PluginsCenterViewController: NSViewController,
     detailStack.addFullWidthItem(headerRow)
 
     if superseded {
+      let supersededText = plugin.type == "phonoshape"
+        ? "智能音形已内置为「输入法引擎 2.0」（输入引擎分类），可在插件中心或 Nova 设置「输入方式」中切换。本旧插件不再重复生效，保留文件以支持降级，不需要可卸载。"
+        : "这个版本已内置模糊音，这些规则已换成 Nova 设置「选项 → 模糊音」里的开关，在那里开关。插件留着不再起作用，退回旧版本时继续生效；不需要可以删除。"
       detailStack.addArrangedSubview(
-        PluginsUI.label("这个版本已内置模糊音，这些规则已换成 Nova 设置「选项 → 模糊音」里的开关，在那里开关。插件留着不再起作用，退回旧版本时继续生效；不需要可以删除。",
-                        font: PluginsUI.captionFont, color: .secondaryLabelColor)
+        PluginsUI.label(supersededText, font: PluginsUI.captionFont, color: .secondaryLabelColor)
       )
     }
 
     if inUse {
+      let inUseText = plugin.type == "engine"
+        ? "当前正在使用该输入引擎；开启另一套输入引擎将自动切换，无法同时关闭全部引擎。"
+        : "正在使用该方案；如需停用或卸载，请先在 Nova 设置「输入方式」中切换其他方案。"
       detailStack.addArrangedSubview(
-        PluginsUI.label("正在使用该方案；如需停用或卸载，请先在 Nova 设置「输入方式」中切换其他方案。",
-                        font: PluginsUI.captionFont, color: .secondaryLabelColor)
+        PluginsUI.label(inUseText, font: PluginsUI.captionFont, color: .secondaryLabelColor)
       )
     }
 
@@ -1373,7 +1377,8 @@ final class PluginsCenterViewController: NSViewController,
     } else if !plugin.usable {
       pill = PluginsPillBadge("异常", textColor: .systemRed, fill: NSColor.systemRed.withAlphaComponent(0.14))
     } else if store.isSuperseded(plugin) {
-      pill = PluginsPillBadge("已内置", textColor: .secondaryLabelColor, fill: NSColor.quaternaryLabelColor)
+      pill = PluginsPillBadge(plugin.type == "phonoshape" ? "已取代" : "已内置",
+                              textColor: .secondaryLabelColor, fill: NSColor.quaternaryLabelColor)
     } else if store.inUse(plugin) {
       pill = PluginsPillBadge("使用中", textColor: .systemGreen, fill: NSColor.systemGreen.withAlphaComponent(0.15))
     } else if store.isEnabled(plugin) {

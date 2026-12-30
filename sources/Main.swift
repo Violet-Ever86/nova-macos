@@ -247,6 +247,8 @@ struct SquirrelApp {
         task.arguments = args
         try? task.run()
       } else {
+        // 拼音引擎双内置插件一次性无损迁移（必须在 NovaPluginMigration.run 之前执行，避免新装误判为老用户）。
+        NovaPluginMigration.migrateEngine()
         // 内置方案改成插件之前的选择换成插件 id（只做一次），要在读辅助码、设选项之前。
         NovaPluginMigration.run()
         // 开着的模糊音插件换成内置的模糊音开关（只做一次）。
@@ -254,10 +256,10 @@ struct SquirrelApp {
         NSApp.squirrelAppDelegate.setupRime()
         NSApp.squirrelAppDelegate.startRime(fullCheck: false)
         NSApp.squirrelAppDelegate.loadSettings()
-        // 用的不是自然码辅助码，而 app 升级后词条变了：按新词条重新生成词库，编好后自动重新加载。
+        // 辅助码检查：插件缺失则回退自然码；仅在经典拼音引擎下才因词库过期或与已编方案不一致触发自动重编。
         if NovaPluginStore.shared.plugin(NovaAux.scheme, type: "aux") == nil {
           DispatchQueue.main.async { NovaAux.ensureAvailable() }
-        } else if NovaAux.needsRebuild {
+        } else if !NovaOptions.isPhonoshapeEngine && NovaAux.needsRebuild {
           DispatchQueue.main.async { NovaAuxBuilder.shared.switchTo(NovaAux.scheme) }
         }
         print("Squirrel reporting!")

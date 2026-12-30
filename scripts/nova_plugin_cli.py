@@ -57,6 +57,7 @@ _TYPE_DESCRIPTIONS = {
     "algebra": "Fuzzy/spelling algebra rules (rules.tsv) for quanpin and shuangpin.",
     "model": "Third-party GGUF language model (model.gguf and optional tokenizer JSON).",
     "punct": "Custom symbol and punctuation table (symbols.yaml).",
+    "engine": "Built-in pinyin input engine selector (engine-phonoshape or engine-classic).",
 }
 
 PLUGIN_TYPES = {

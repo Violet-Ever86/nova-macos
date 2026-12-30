@@ -146,10 +146,29 @@ final class PluginCenterStore: ObservableObject, @unchecked Sendable {
     if config.initialTab == "market" {
       self.activeTab = .market
     }
+    CFPreferencesAppSynchronize(Self.suiteName as CFString)
+    let needsMigrate = !defaults.bool(forKey: NovaPluginMigration.engineKey)
+    NovaPluginMigration.migrateEngine(defaults)
+    if needsMigrate {
+      defaults.synchronize()
+      CFPreferencesAppSynchronize(Self.suiteName as CFString)
+    }
     reloadInstalled()
   }
 
   // MARK: - 宿主状态与版本对比
+
+  var activeEngineID: String {
+    CFPreferencesAppSynchronize(Self.suiteName as CFString)
+    let active = NovaEngine.active(in: defaults)
+    if installedPlugins.contains(where: { $0.type == "engine" && $0.usable && $0.id == active }) {
+      return active
+    }
+    if let fallback = installedPlugins.first(where: { $0.type == "engine" && $0.usable }) {
+      return fallback.id
+    }
+    return active
+  }
 
   var activeLayoutID: String {
     CFPreferencesAppSynchronize(Self.suiteName as CFString)
@@ -161,9 +180,12 @@ final class PluginCenterStore: ObservableObject, @unchecked Sendable {
     return defaults.string(forKey: "NovaAux") ?? "aux-zrm"
   }
 
-  /// 升级时已换成内置模糊音开关的插件（Nova 设置写的 NovaFuzzySuperseded）：插件保持开着，
-  /// 好让退回 1.0.6.2 时模糊音不丢，但这个版本不加载它，开关也就没有作用。
+  /// 升级时已被本体内置取代的插件：
+  /// - 旧手动安装的 smart-phonoshape（type: phonoshape）已由内置 engine-phonoshape 取代；
+  /// - 旧模糊音 algebra 插件（NovaFuzzySuperseded）已换成内置模糊音开关。
+  /// 均保留原文件以支持降级，但当前版本不再加载。
   func isSuperseded(_ plugin: NovaPlugin) -> Bool {
+    if plugin.type == "phonoshape" { return true }
     guard plugin.type == "algebra" else { return false }
     CFPreferencesAppSynchronize(Self.suiteName as CFString)
     return (defaults.stringArray(forKey: NovaPluginMigration.fuzzySupersededKey) ?? []).contains(plugin.id)
@@ -184,12 +206,17 @@ final class PluginCenterStore: ObservableObject, @unchecked Sendable {
   }
 
   func isEnabled(_ plugin: NovaPlugin) -> Bool {
-    switches.isEnabled(plugin.id, builtin: plugin.builtin, type: plugin.type)
+    if plugin.type == "engine" {
+      return activeEngineID == plugin.id
+    }
+    return switches.isEnabled(plugin.id, builtin: plugin.builtin, type: plugin.type)
   }
 
   func inUse(_ plugin: NovaPlugin) -> Bool {
     guard plugin.usable else { return false }
     switch plugin.type {
+    case "engine":
+      return activeEngineID == plugin.id
     case "shuangpin", "table":
       return activeLayoutID == plugin.id
     case "aux":
@@ -333,7 +360,15 @@ final class PluginCenterStore: ObservableObject, @unchecked Sendable {
   @discardableResult
   func setEnabled(_ plugin: NovaPlugin, _ on: Bool) -> Bool {
     if !on && inUse(plugin) { return false }
-    if plugin.type == "model" && on {
+    if plugin.type == "engine" {
+      guard on else { return false }
+      for other in installedPlugins where other.type == "engine" && other.id != plugin.id {
+        switches.set(other.id, false)
+      }
+      for id in NovaEngine.all where id != plugin.id {
+        switches.set(id, false)
+      }
+    } else if plugin.type == "model" && on {
       for other in installedPlugins
         where other.type == "model" && other.modelRole == plugin.modelRole && other.id != plugin.id && isEnabled(other) {
         switches.set(other.id, false)

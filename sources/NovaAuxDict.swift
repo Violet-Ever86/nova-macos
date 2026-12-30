@@ -31,10 +31,27 @@ extension NovaAux {
 
   static var name: String { schemes.first { $0.id == scheme }?.name ?? "自然码形码" }
 
-  /// 选着的辅助码插件不在了（删掉了、文件坏了）：回到自然码形码。启动时调。
+  /// 选着的辅助码插件不在了（删掉了、文件坏了）：回到自然码形码。启动或插件变更时调。
   static func ensureAvailable() {
     if scheme != native && NovaPluginStore.shared.plugin(scheme, type: "aux") == nil {
+      if NovaOptions.isPhonoshapeEngine {
+        selectWithoutBuild(native)
+        NovaAuxBuilder.shared.target = native
+        NotificationCenter.default.post(name: changed, object: nil)
+        NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
+      } else {
+        NovaAuxBuilder.shared.switchTo(native)
+      }
+    }
+  }
+
+  /// 切回经典拼音引擎或在经典引擎下同步时：确保辅助码插件存在且磁盘已编方案与所选一致。
+  static func syncForClassicEngine() {
+    guard !NovaOptions.isPhonoshapeEngine else { return }
+    if scheme != native && NovaPluginStore.shared.plugin(scheme, type: "aux") == nil {
       NovaAuxBuilder.shared.switchTo(native)
+    } else if needsRebuild {
+      NovaAuxBuilder.shared.switchTo(scheme)
     }
   }
 }
@@ -113,6 +130,7 @@ final class NovaAuxBuilder: ObservableObject {
       return
     }
     NovaAux.scheme = scheme
+    NovaAux.builtScheme = scheme
     NovaAux.stamp = scheme == NovaAux.native ? nil : NovaAux.baseStamp
     stage = Self.stages.count
     let message = String(format: "已换成%@，用时 %.0f 秒。", NovaAux.name, elapsed)
@@ -249,6 +267,7 @@ final class NovaAuxBuilder: ObservableObject {
 final class NovaAuxSectionView: NSStackView {
   var onResize: (() -> Void)?
   private let builder = NovaAuxBuilder.shared
+  private let subtitle = NovaUI.wrapping("", width: NovaUI.contentWidth)
   private let popup = NSPopUpButton(frame: .zero, pullsDown: false)
   private let progress = NovaRoundedBox()
   private let bar = NSProgressIndicator()
@@ -267,8 +286,7 @@ final class NovaAuxSectionView: NSStackView {
     alignment = .leading
     spacing = 10
     addArrangedSubview(NovaUI.headline("辅助码"))
-    addArrangedSubview(NovaUI.wrapping("音节后打两个大写字母筛字，全拼也能用（niRE、ni`re 都是「你」）。换了以后要在本机重新编译一次词库，约 20 秒。",
-                                       width: NovaUI.contentWidth))
+    addArrangedSubview(subtitle)
     popup.onAction { [weak self] _ in self?.chose() }
     addArrangedSubview(popup)
     buildProgress()
@@ -322,7 +340,15 @@ final class NovaAuxSectionView: NSStackView {
 
   private func chose() {
     guard let id = popup.selectedItem?.representedObject as? String else { return }
-    if id != NovaAux.scheme { builder.switchTo(id) }
+    guard id != NovaAux.scheme else { return }
+    if NovaOptions.isPhonoshapeEngine {
+      NovaAux.selectWithoutBuild(id)
+      builder.target = id
+      NotificationCenter.default.post(name: NovaAux.changed, object: nil)
+      NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
+    } else {
+      builder.switchTo(id)
+    }
   }
 
   /// 可选的辅助码变了（插件导入、删除、开关）：重建菜单。
@@ -349,7 +375,16 @@ final class NovaAuxSectionView: NSStackView {
   }
 
   private func update() {
-    if let index = shownIDs.firstIndex(of: builder.target), popup.indexOfSelectedItem != index { popup.selectItem(at: index) }
+    let expectedSub = NovaOptions.isPhonoshapeEngine
+      ? "输入法引擎 2.0 下切换辅助码即时生效，无需重新编译词库。"
+      : "音节后打两个大写字母筛字，全拼也能用（niRE、ni`re 都是「你」）。换了以后要在本机重新编译一次词库，约 20 秒。"
+    var resized = false
+    if subtitle.stringValue != expectedSub {
+      subtitle.stringValue = expectedSub
+      resized = true
+    }
+    let activeID = builder.running ? builder.target : NovaAux.scheme
+    if let index = shownIDs.firstIndex(of: activeID), popup.indexOfSelectedItem != index { popup.selectItem(at: index) }
     popup.isEnabled = !builder.running
     let showProgress = builder.running || builder.error != nil
     let doneText = showProgress ? nil : builder.done
@@ -376,8 +411,8 @@ final class NovaAuxSectionView: NSStackView {
       status.textColor = builder.error == nil ? .secondaryLabelColor : .systemRed
     }
     if let doneText, done.stringValue != doneText { done.stringValue = doneText }
-    // 只有进度框、「已换成…」出现或收起时，页面才重新定高。
-    if progress.isHidden == showProgress || done.isHidden != (doneText == nil) {
+    // 只有进度框、「已换成…」出现或收起、或副标题文案行数变化时，页面才重新定高。
+    if progress.isHidden == showProgress || done.isHidden != (doneText == nil) || resized {
       progress.isHidden = !showProgress
       done.isHidden = doneText == nil
       onResize?()

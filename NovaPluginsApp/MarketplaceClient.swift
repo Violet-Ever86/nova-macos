@@ -56,6 +56,7 @@ struct MarketPlugin: Identifiable, Hashable, Decodable {
     case "shuangpin": return "双拼方案"
     case "aux": return "辅助码"
     case "phonoshape": return "智能音形"
+    case "engine": return "输入引擎"
     case "table": return "码表方案"
     case "dict": return "词库"
     case "theme": return "外观主题"

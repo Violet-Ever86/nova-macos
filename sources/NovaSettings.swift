@@ -93,7 +93,6 @@ enum NovaOptions {
   // 旧版的单选开关。lua 还认它们，这里一律设成关，免得和 nova_layout 打架。
   private static let legacyLayouts = ["flypy", "mspy", "sogou"]
 
-  static let psID = "smart-phonoshape"
   static let psAuxModes: [(id: String, name: String)] = [
     ("explicit", "大写或其它"),
     ("lower", "小写直输")
@@ -104,53 +103,37 @@ enum NovaOptions {
     ("[", "左括号 ["),
     ("/", "前置斜杠 /")
   ]
-  static var psPlugin: NovaPlugin? {
-    let store = NovaPluginStore.shared
-    guard let plugin = store.plugin(psID, type: "phonoshape"), store.isEnabled(plugin) else { return nil }
-    return plugin
-  }
 
-  static var psSpChoices: [(id: String, name: String, usesSemicolon: Bool)] {
-    let store = NovaPluginStore.shared
-    let saved = UserDefaults.standard.string(forKey: "NovaPSSp") ?? storedLayout
-    var list = store.choices("shuangpin", current: saved).map {
-      (id: $0.id, name: $0.name, usesSemicolon: $0.usesSemicolon)
+  /// 当前激活的拼音引擎插件 id（engine-phonoshape / engine-classic），与插件中心双向同步。
+  static var engine: String {
+    get { NovaPluginStore.shared.activeEngine }
+    set {
+      let target = (newValue == NovaEngine.classic) ? NovaEngine.classic : NovaEngine.phonoshape
+      guard target != engine else { return }
+      let store = NovaPluginStore.shared
+      if let plugin = store.plugin(target, type: "engine") {
+        store.setEnabled(plugin, true)
+      } else {
+        let sw = store.switches
+        for id in NovaEngine.all { sw.set(id, id == target) }
+        store.defaults.set(store.generation + 1, forKey: NovaPluginStore.generationKey)
+        NotificationCenter.default.post(name: NovaPluginStore.didChange, object: nil)
+        NotificationCenter.default.post(name: changed, object: nil)
+      }
+      if target == NovaEngine.classic {
+        NovaAux.syncForClassicEngine()
+      }
     }
-    if !list.contains(where: { $0.id == "zrm" }) {
-      list.insert((id: "zrm", name: "自然码双拼", usesSemicolon: false), at: 0)
-    }
-    let classic = ["zrm", "flypy", "mspy", "sogou"]
-    let at = (list.lastIndex { classic.contains($0.id) }).map { $0 + 1 } ?? list.count
-    list.insert((id: quanpin.id, name: quanpin.name, usesSemicolon: false), at: at)
-    return list
   }
 
-  static var psAuxChoices: [(id: String, name: String)] {
-    let store = NovaPluginStore.shared
-    let saved = normalizePSAux(UserDefaults.standard.string(forKey: "NovaPSAux") ?? NovaAux.scheme)
-    var list = store.choices("aux", current: saved).map { (id: $0.id, name: $0.name) }
-    if !list.contains(where: { $0.id == "aux-zrm" }) {
-      list.insert((id: "aux-zrm", name: "自然码辅助码"), at: 0)
-    }
-    return list
+  static var isPhonoshapeEngine: Bool { engine == NovaEngine.phonoshape }
+
+  static var isTableLayout: Bool {
+    NovaPluginStore.shared.plugin(layout, type: "table") != nil
   }
 
-  private static func normalizePSAux(_ raw: String) -> String {
-    if raw.isEmpty { return "aux-zrm" }
-    return raw.hasPrefix("aux-") ? raw : "aux-\(raw)"
-  }
-
-  static var psSp: String {
-    let saved = UserDefaults.standard.string(forKey: "NovaPSSp") ?? storedLayout
-    let choices = psSpChoices
-    return choices.contains(where: { $0.id == saved }) ? saved : (choices.first?.id ?? "zrm")
-  }
-
-  static var psAux: String {
-    let saved = normalizePSAux(UserDefaults.standard.string(forKey: "NovaPSAux") ?? NovaAux.scheme)
-    let choices = psAuxChoices
-    return choices.contains(where: { $0.id == saved }) ? saved : (choices.first?.id ?? "aux-zrm")
-  }
+  /// 智能音形引擎实际生效（激活引擎为 engine-phonoshape 且当前打法非纯形码 table）。
+  static var phonoshapeActive: Bool { isPhonoshapeEngine && !isTableLayout }
 
   static var psAuxMode: String {
     let saved = UserDefaults.standard.string(forKey: "NovaPSAuxMode") ?? "explicit"
@@ -162,19 +145,20 @@ enum NovaOptions {
     return psLeadKeys.contains(where: { $0.id == saved }) ? saved : ""
   }
 
-  static var psIsQuanpin: Bool { psSp == quanpin.id }
+  static var psIsQuanpin: Bool { layout == quanpin.id }
 
   /// 全拼固定「大写或其它」模式，不覆盖用户为双拼保存的 NovaPSAuxMode 记忆。
   static var psEffectiveAuxMode: String { psIsQuanpin ? "explicit" : psAuxMode }
 
   static var psSpUsesSemicolon: Bool {
-    if psIsQuanpin { return false }
-    return psSpChoices.first(where: { $0.id == psSp })?.usesSemicolon ?? (psSp == "mspy" || psSp == "sogou")
+    if psIsQuanpin || isTableLayout { return false }
+    return NovaPluginStore.shared.plugin(layout, type: "shuangpin")?.usesSemicolon
+      ?? (layout == "mspy" || layout == "sogou")
   }
 
-  /// 智能音形处于「小写直输」模式时，自动暂停冲突项（中英混输等），不覆写用户原设置。
-  static var psLowerConflictActive: Bool {
-    layout == psID && psPlugin != nil && psEffectiveAuxMode == "lower"
+  /// 智能音形处于「小写直输」模式（中英混输走 L1 零冲突层，简拼与纠错保持停用）。
+  static var psLowerModeActive: Bool {
+    phonoshapeActive && psEffectiveAuxMode == "lower"
   }
 
   static var layouts: [(id: String, name: String, hint: String)] {
@@ -189,7 +173,6 @@ enum NovaOptions {
     list.insert(quanpin, at: at)
     list += NovaPluginStore.shared.choices("table", current: current)
       .map { (id: $0.id, name: $0.name, hint: $0.description) }
-    if let p = psPlugin { list.append((p.id, p.name, p.description)) }
     return list
   }
 
@@ -219,7 +202,6 @@ enum NovaOptions {
   /// 现在的打法：存着的那个插件没了（删掉了、文件坏了）时用自然码。
   static var layout: String {
     get {
-      if UserDefaults.standard.bool(forKey: "NovaPSActive"), psPlugin != nil { return psID }
       let id = storedLayout
       if id == "zrm" || id == quanpin.id
           || NovaPluginStore.shared.plugin(id, type: "shuangpin") != nil
@@ -229,15 +211,7 @@ enum NovaOptions {
       return "zrm"
     }
     set {
-      let defaults = UserDefaults.standard
-      if newValue == psID {
-        guard psPlugin != nil else { return }
-        defaults.set(psSp, forKey: "NovaPSSp")
-        defaults.set(psAux, forKey: "NovaPSAux")
-      } else {
-        defaults.set(newValue, forKey: layoutKey)
-      }
-      defaults.set(newValue == psID, forKey: "NovaPSActive")
+      UserDefaults.standard.set(newValue, forKey: layoutKey)
       UserDefaults.standard.set(true, forKey: chosenKey)
       NotificationCenter.default.post(name: changed, object: nil)
     }
@@ -395,13 +369,13 @@ enum NovaOptions {
   // 要设给 Rime 的所有选项。单选组每一项都设，选中的为真。
   static var all: [(String, Bool)] {
     let current = layout
+    let ps = phonoshapeActive
     let keys = hotkeyActions.flatMap { item in
       let chosen = hotkey(item.id)
       return item.rimePresets.map { ("kb_\(item.id)_\($0)", $0 == chosen) }
     }
-    let layoutOptions = [("zrm", current == "zrm"), (quanpin.id, current == quanpin.id)] + legacyLayouts.map { ($0, false) }
-    let suppressEnglish = psLowerConflictActive
-    let toggleOptions = toggles.map { ($0.id, $0.id == "english" ? (toggle($0.id) && !suppressEnglish) : toggle($0.id)) }
+    let layoutOptions = [("zrm", !ps && current == "zrm"), (quanpin.id, !ps && current == quanpin.id)] + legacyLayouts.map { ($0, false) }
+    let toggleOptions = toggles.map { ($0.id, toggle($0.id)) }
     return layoutOptions + toggleOptions + keys
   }
 
@@ -414,16 +388,17 @@ enum NovaOptions {
     let tablePlugin = store.plugin(current, type: "table")
     let spPlugin = store.plugin(current, type: "shuangpin")
     let dir = (tablePlugin ?? spPlugin).map { $0.url.path + "/" } ?? ""
-    let ps = current == psID && psPlugin != nil
-    let layoutType = ps ? "phonoshape" : tablePlugin != nil ? "table" : ""
+    // 纯形码（type: table）优先于拼音引擎；非纯形码且激活引擎为 engine-phonoshape 时走智能音形。
+    let ps = tablePlugin == nil && isPhonoshapeEngine
+    let layoutType = tablePlugin != nil ? "table" : (ps ? "phonoshape" : "")
     let dictDirs = store.usable("dict").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
     // 智能音形下仅放行声明 candidate_annotation 的只读候选注释钩子，其余改候选钩子保持隔离。
     let hookDirs = store.usable("hook").filter {
       store.isEnabled($0) && (!ps || $0.hasCandidateAnnotation)
     }.map { $0.url.path + "/" }.joined(separator: "\n")
-    let psSpID = ps ? psSp : ""
-    let psAuxID = ps ? psAux : ""
-    let psSpDir = (ps && psSpID != quanpin.id) ? (store.plugin(psSpID, type: "shuangpin").map { $0.url.path + "/" } ?? "") : ""
+    let psSpID = ps ? current : ""
+    let psAuxID = ps ? NovaAux.scheme : ""
+    let psSpDir = (ps && psSpID != quanpin.id) ? (spPlugin.map { $0.url.path + "/" } ?? "") : ""
     let psAuxDir = ps ? (store.plugin(psAuxID, type: "aux").map { $0.url.path + "/" } ?? "") : ""
     let psMode = ps ? psEffectiveAuxMode : ""
     let psLead = (ps && psMode == "explicit" && !(psLeadKey == ";" && psSpUsesSemicolon)) ? psLeadKey : ""
@@ -447,7 +422,7 @@ enum NovaOptions {
                                                withIntermediateDirectories: true)
     }
     return [("nova_layout", current), ("nova_layout_type", layoutType),
-            ("nova_layout_dir", current == "zrm" || current == quanpin.id ? "" : dir),
+            ("nova_layout_dir", ps || current == "zrm" || current == quanpin.id ? "" : dir),
             ("nova_user_lua_dir", userRoot.path + "/"),
             ("nova_dicts", dictDirs),
             ("nova_hooks", hookDirs),
@@ -458,8 +433,8 @@ enum NovaOptions {
             ("nova_ps_aux_dir", psAuxDir),
             ("nova_ps_aux_mode", psMode),
             ("nova_ps_lead", psLead),
-            ("nova_keymap_dirs", ps ? "" : keymapDirs),
-            ("nova_algebra_dirs", ps ? "" : algebraDirs),
+            ("nova_keymap_dirs", keymapDirs),
+            ("nova_algebra_dirs", algebraDirs),
             ("nova_fuzzy", fuzzyProperty),
             ("nova_missing_blocks", NovaFontSupport.missingBlocksProperty()),
             ("nova_punct_dirs", punctDirs),
@@ -472,7 +447,7 @@ enum NovaOptions {
             ("nova_phrases_mode", phrasesMode),
             ("nova_lm_input_style", inputStyle),
             ("nova_lm_auto_fix", String(autoFixChars)),
-            ("nova_aux_scheme", ps ? psAuxID : NovaAux.scheme),
+            ("nova_aux_scheme", NovaAux.scheme),
             ("nova_plugins_gen", String(NovaPluginStore.generation))]
   }
 }
@@ -561,22 +536,31 @@ final class NovaSettingsWindow: NSObject, NSWindowDelegate {
 
 // MARK: - 输入方式
 
-// 输入方式：打法（开着的双拼插件和全拼）、辅助码（开着的辅助码插件），更多方案在「插件」页打开。
-// 两个列表跟着插件的导入、删除、开关和 NovaOptions.changed 刷新。
+// 输入方式：拼音引擎（智能音形 / 经典拼音）、打法（双拼 / 全拼 / 纯形码）与辅助码解耦共用一套列表。
+// 列表跟着插件的导入、删除、开关和 NovaOptions.changed 刷新。
 private final class NovaLayoutPane: NovaSettingsPane {
   private let welcome = NovaUI.vstack([
     NovaUI.label("欢迎使用 Nova", font: NovaUI.titleFont),
     NovaUI.wrapping("先选你习惯的打法。以后随时可以在菜单栏的 Nova 菜单 → 设置里改。", width: NovaUI.contentWidth)
   ], spacing: 6)
+  private let engineRadios = NovaUI.vstack([], spacing: 6)
+  private var engineButtons = [(id: String, button: NSButton)]()
   private let radios = NovaUI.vstack([], spacing: 6)
   private var radioHeight: NSLayoutConstraint?
   private var shown = [(id: String, button: NSButton)]()
+  private let tableHint = NovaUI.wrapping(
+    "当前打法为纯形码方案，走独立码表引擎，不使用上方的拼音引擎与辅助码设置。",
+    width: NovaUI.contentWidth, color: .secondaryLabelColor)
   private let aux = NovaAuxSectionView()
   private var observers = [NSObjectProtocol]()
 
   override func build() {
     welcome.isHidden = true
     stack.addArrangedSubview(welcome)
+    stack.addArrangedSubview(NovaUI.headline("拼音引擎"))
+    buildEngineRadios()
+    stack.addFullWidth(engineRadios)
+    stack.addFullWidth(NovaUI.separator())
     stack.addArrangedSubview(NovaUI.headline("打法"))
     let list = NovaUI.scrolling(radios)
     stack.addFullWidth(list)
@@ -585,6 +569,8 @@ private final class NovaLayoutPane: NovaSettingsPane {
     stack.addArrangedSubview(NovaUI.wrapping(
       "试一下：选好后打「你好世界」。双拼和全拼学到的词互通，切换不会丢。键位记不住时，菜单栏的 Nova 菜单里有「双拼键位图」。",
       width: NovaUI.contentWidth))
+    tableHint.isHidden = true
+    stack.addArrangedSubview(tableHint)
     stack.addFullWidth(NovaUI.separator())
     buildPSPanel()
     stack.addFullWidth(psPanel)
@@ -600,6 +586,33 @@ private final class NovaLayoutPane: NovaSettingsPane {
       observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
         self?.reloadLayouts()
       })
+    }
+  }
+
+  private func buildEngineRadios() {
+    let store = NovaPluginStore.shared
+    let items: [(id: String, fallbackName: String, fallbackHint: String)] = [
+      (NovaEngine.phonoshape, "输入法引擎 2.0", "支持双拼或全拼配合实时辅助码筛选，切换辅助码即时生效"),
+      (NovaEngine.classic, "输入法引擎 1.0", "经典整句拼音引擎，兼容全部扩展钩子与本地编译辅助码词库")
+    ]
+    engineButtons = items.map { item in
+      let plugin = store.plugin(item.id, type: "engine")
+      let name = plugin?.name ?? item.fallbackName
+      let hint = (plugin?.description.isEmpty == false) ? plugin!.description : item.fallbackHint
+      let button = NSButton(radioButtonWithTitle: name, target: nil, action: nil)
+      let title = NSMutableAttributedString(string: name, attributes: [.foregroundColor: NSColor.labelColor, .font: NovaUI.bodyFont])
+      if !hint.isEmpty {
+        title.append(NSAttributedString(string: "  " + hint,
+                                        attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: NovaUI.bodyFont]))
+      }
+      button.attributedTitle = title
+      let id = item.id
+      button.onAction { [weak self] _ in
+        if id != NovaOptions.engine { NovaOptions.engine = id }
+        self?.updateRadios()
+      }
+      engineRadios.addArrangedSubview(button)
+      return (id, button)
     }
   }
 
@@ -623,26 +636,12 @@ private final class NovaLayoutPane: NovaSettingsPane {
   }
 
   private let psPanel = NovaUI.vstack([], spacing: 8)
-  private let psSp = NSPopUpButton(frame: .zero, pullsDown: false)
-  private let psAux = NSPopUpButton(frame: .zero, pullsDown: false)
   private let psAuxMode = NSPopUpButton(frame: .zero, pullsDown: false)
   private let psLead = NSPopUpButton(frame: .zero, pullsDown: false)
   private let psHint = NovaUI.wrapping("", width: NovaUI.contentWidth, color: .secondaryLabelColor)
-  private var psSpIDs = [String]()
-  private var psAuxIDs = [String]()
 
   private func buildPSPanel() {
-    psPanel.addArrangedSubview(NovaUI.headline("智能音形设置"))
-    psSp.onAction { [weak self] _ in
-      guard let self, let i = Optional(self.psSp.indexOfSelectedItem), self.psSpIDs.indices.contains(i) else { return }
-      UserDefaults.standard.set(self.psSpIDs[i], forKey: "NovaPSSp")
-      NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
-    }
-    psAux.onAction { [weak self] _ in
-      guard let self, let i = Optional(self.psAux.indexOfSelectedItem), self.psAuxIDs.indices.contains(i) else { return }
-      UserDefaults.standard.set(self.psAuxIDs[i], forKey: "NovaPSAux")
-      NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
-    }
+    psPanel.addArrangedSubview(NovaUI.headline("输入法引擎 2.0 辅助码输入"))
     psAuxMode.addItems(withTitles: NovaOptions.psAuxModes.map { "辅助码输入模式：\($0.name)" })
     psAuxMode.onAction { [weak self] _ in
       guard let self else { return }
@@ -659,7 +658,6 @@ private final class NovaLayoutPane: NovaSettingsPane {
       UserDefaults.standard.set(NovaOptions.psLeadKeys[i].id, forKey: "NovaPSLeadKey")
       NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
     }
-    psPanel.addArrangedSubview(NovaUI.hstack([psSp, psAux]))
     psPanel.addArrangedSubview(NovaUI.hstack([psAuxMode, psLead]))
     psPanel.addArrangedSubview(psHint)
     psPanel.isHidden = true
@@ -667,7 +665,6 @@ private final class NovaLayoutPane: NovaSettingsPane {
 
   private func reloadLayouts() {
     let layouts = NovaOptions.layouts
-    let current = NovaOptions.layout
     if layouts.map(\.id) != shown.map(\.id) {
       radios.arrangedSubviews.forEach { $0.removeFromSuperview() }
       shown = layouts.map { item in
@@ -689,32 +686,20 @@ private final class NovaLayoutPane: NovaSettingsPane {
       updateRadioHeight()
       refit()
     }
-    let active = current == NovaOptions.psID && NovaOptions.psPlugin != nil
-    let spChoices = NovaOptions.psSpChoices
-    let auxChoices = NovaOptions.psAuxChoices
-    if spChoices.map(\.id) != psSpIDs {
-      psSpIDs = spChoices.map(\.id)
-      psSp.removeAllItems()
-      psSp.addItems(withTitles: spChoices.map { "拼音：\($0.name)" })
-    }
-    if auxChoices.map(\.id) != psAuxIDs {
-      psAuxIDs = auxChoices.map(\.id)
-      psAux.removeAllItems()
-      psAux.addItems(withTitles: auxChoices.map { "辅助码：\($0.name)" })
-    }
+    let isTable = NovaOptions.isTableLayout
+    let psActive = NovaOptions.phonoshapeActive
+    let showAux = !isTable
     let isQP = NovaOptions.psIsQuanpin
     let mode = NovaOptions.psEffectiveAuxMode
     let lead = NovaOptions.psLeadKey
-    psSp.selectItem(at: psSpIDs.firstIndex(of: NovaOptions.psSp) ?? 0)
-    psAux.selectItem(at: psAuxIDs.firstIndex(of: NovaOptions.psAux) ?? 0)
     psAuxMode.selectItem(at: NovaOptions.psAuxModes.firstIndex(where: { $0.id == mode }) ?? 0)
-    psAuxMode.isEnabled = active && !isQP
+    psAuxMode.isEnabled = psActive && !isQP
     psLead.selectItem(at: NovaOptions.psLeadKeys.firstIndex(where: { $0.id == lead }) ?? 0)
-    psLead.isEnabled = active && mode == "explicit"
+    psLead.isEnabled = psActive && mode == "explicit"
     if isQP {
       psHint.stringValue = "全拼固定使用「大写或其它」模式；支持声母简拼、模糊音、智能纠错、中英混输与句末反引号 ` 跨位补码。"
     } else if mode == "lower" {
-      psHint.stringValue = "「小写直输」支持无引导连打辅助码；已自动暂停中英混输、简拼与纠错，切回「大写或其它」即恢复。"
+      psHint.stringValue = "「小写直输」支持无引导连打辅助码；中英混输支持大写/驼峰、5 字母以上英文与强语境缩写直出，3–4 字母小写优先辅码与中文（简拼与纠错暂停）。"
     } else if lead == ";" && NovaOptions.psSpUsesSemicolon {
       psHint.stringValue = "当前双拼占用分号键，已自动避让分号引导；仍支持 Shift 大写、反引号 ` 与后置斜杠 /。"
     } else if lead == "/" {
@@ -722,15 +707,18 @@ private final class NovaLayoutPane: NovaSettingsPane {
     } else {
       psHint.stringValue = "「大写或其它」支持 Shift 大写、反引号 ` 跨位补码、后置斜杠 / 与可选引导键；中英混输、简拼与硬错键纠错照常生效。"
     }
-    if aux.isHidden != active || psPanel.isHidden == active {
-      aux.isHidden = active
-      psPanel.isHidden = !active
+    if aux.isHidden == showAux || psPanel.isHidden == psActive || tableHint.isHidden == isTable {
+      aux.isHidden = !showAux
+      psPanel.isHidden = !psActive
+      tableHint.isHidden = !isTable
       refit()
     }
-    for item in shown { item.button.state = item.id == current ? .on : .off }
+    updateRadios()
   }
 
   private func updateRadios() {
+    let activeEngine = NovaOptions.engine
+    for item in engineButtons { item.button.state = item.id == activeEngine ? .on : .off }
     let current = NovaOptions.layout
     for item in shown { item.button.state = item.id == current ? .on : .off }
   }
@@ -741,8 +729,8 @@ private final class NovaLayoutPane: NovaSettingsPane {
 private final class NovaOptionsPane: NovaSettingsPane {
   private static let coreToggleIDs: Set<String> = ["full_shape", "ascii_punct", "english"]
   private var boxes = [(id: String, button: NSButton)]()
-  private let englishConflictHint = NovaUI.wrapping(
-    "当前已启用智能音形「小写直输」辅助码，中英混输已自动暂停；切回「大写或其它」即恢复。",
+  private let englishLowerHint = NovaUI.wrapping(
+    "输入法引擎 2.0「小写直输」下：支持大写/驼峰、5 字母以上英文与强语境缩写（如我爱用AI）直出；3–4 字母小写优先保留辅码与中文。",
     width: NovaUI.contentWidth, color: .secondaryLabelColor)
   private var fuzzyBoxes = [(id: String, button: NSButton)]()
   /// 装好的拼写规则插件（type: algebra，用户自己写的模糊音规则），每个一个开关，跟着插件列表重建。
@@ -764,8 +752,8 @@ private final class NovaOptionsPane: NovaSettingsPane {
       stack.addArrangedSubview(box)
       boxes.append((id, box))
       if id == "english" {
-        englishConflictHint.isHidden = true
-        stack.addArrangedSubview(englishConflictHint)
+        englishLowerHint.isHidden = true
+        stack.addArrangedSubview(englishLowerHint)
       }
     }
     stack.addFullWidth(NovaUI.separator())
@@ -864,13 +852,13 @@ private final class NovaOptionsPane: NovaSettingsPane {
   }
 
   private func refresh() {
-    let englishPaused = NovaOptions.psLowerConflictActive
+    let showLowerHint = NovaOptions.psLowerModeActive && NovaOptions.toggle("english")
     for box in boxes {
       box.button.state = NovaOptions.toggle(box.id) ? .on : .off
-      if box.id == "english" { box.button.isEnabled = !englishPaused }
+      if box.id == "english" { box.button.isEnabled = true }
     }
-    if englishConflictHint.isHidden == englishPaused {
-      englishConflictHint.isHidden = !englishPaused
+    if englishLowerHint.isHidden == showLowerHint {
+      englishLowerHint.isHidden = !showLowerHint
       refit()
     }
     for box in fuzzyBoxes { box.button.state = NovaOptions.fuzzyPair(box.id) ? .on : .off }

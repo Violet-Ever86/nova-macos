@@ -56,8 +56,19 @@ final class NovaPluginStore: ObservableObject {
 
   func plugin(_ id: String, type: String) -> NovaPlugin? { usable(type).first { $0.id == id } }
 
+  /// 当前激活的拼音引擎插件 id（engine-phonoshape 或 engine-classic），严格单选且永不全关。
+  var activeEngine: String {
+    let active = NovaEngine.active(in: defaults)
+    if plugin(active, type: "engine") != nil { return active }
+    if let fallback = usable("engine").first { return fallback.id }
+    return active
+  }
+
   func isEnabled(_ plugin: NovaPlugin) -> Bool {
-    switches.isEnabled(plugin.id, builtin: plugin.builtin, type: plugin.type)
+    if plugin.type == "engine" {
+      return activeEngine == plugin.id
+    }
+    return switches.isEnabled(plugin.id, builtin: plugin.builtin, type: plugin.type)
   }
 
   /// 「输入方式」里列出的：能用而且开着的，外加正在用的那个（关不掉，也总要列出来）。
@@ -65,9 +76,10 @@ final class NovaPluginStore: ObservableObject {
     usable(type).filter { isEnabled($0) || $0.id == current }
   }
 
-  /// 正在用的插件：打法或辅助码选的就是它（换辅助码编译中时，要换成的那个也算）。
+  /// 正在用的插件：激活引擎、打法或辅助码选的就是它（换辅助码编译中时，要换成的那个也算）。
   func inUse(_ plugin: NovaPlugin) -> Bool {
     switch plugin.type {
+    case "engine": return activeEngine == plugin.id
     case "shuangpin", "table": return NovaOptions.layout == plugin.id
     case "aux": return NovaAux.scheme == plugin.id || (NovaAuxBuilder.shared.running && NovaAuxBuilder.shared.target == plugin.id)
     default: return false
@@ -75,11 +87,20 @@ final class NovaPluginStore: ObservableObject {
   }
 
   /// 打开或关掉一个插件。正在用的关不掉，返回 false。
+  /// engine 插件严格单选互斥且永不全关：开启一个自动关闭另一个；
   /// model 插件按 role（primary / reranker）各自单选互斥：可同时启用 1 个主模型 + 1 个重排模型。
   @discardableResult
   func setEnabled(_ plugin: NovaPlugin, _ on: Bool) -> Bool {
     if !on && inUse(plugin) { return false }
-    if plugin.type == "model" && on {
+    if plugin.type == "engine" {
+      guard on else { return false }
+      for other in plugins where other.type == "engine" && other.id != plugin.id {
+        switches.set(other.id, false)
+      }
+      for id in NovaEngine.all where id != plugin.id {
+        switches.set(id, false)
+      }
+    } else if plugin.type == "model" && on {
       for other in plugins
         where other.type == "model" && other.modelRole == plugin.modelRole && other.id != plugin.id && isEnabled(other) {
         switches.set(other.id, false)
@@ -89,7 +110,7 @@ final class NovaPluginStore: ObservableObject {
     defaults.set(generation + 1, forKey: Self.generationKey)
     objectWillChange.send()
     NotificationCenter.default.post(name: Self.didChange, object: nil)
-    if ["dict", "hook", "keymap", "phrase", "algebra", "model"].contains(plugin.type) {
+    if ["dict", "hook", "keymap", "phrase", "algebra", "model", "engine"].contains(plugin.type) {
       NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
     }
     if plugin.type == "theme" {

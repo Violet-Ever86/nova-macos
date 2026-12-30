@@ -11,6 +11,7 @@ enum NovaAux {
   static let changed = Notification.Name("NovaAuxChanged")
   private static let schemeKey = "NovaAux"
   private static let stampKey = "NovaAuxStamp"
+  static let builtSchemeKey = "NovaAuxBuiltScheme"
 
   /// 自然码形码：app 里预编译的词库就是它，选它时不用生成。可选的辅助码都是插件，见 NovaAuxDict.swift 的 schemes。
   static let native = "aux-zrm"
@@ -37,8 +38,42 @@ enum NovaAux {
     set { UserDefaults.standard.set(newValue, forKey: stampKey) }
   }
 
-  // 用的不是自然码，而 app 升级后词条表变了：用户目录里的词表过时了，要重新生成。
-  static var needsRebuild: Bool { scheme != native && stamp != baseStamp }
+  /// 磁盘上 build/ 目录实际编译对应的辅助码方案（用于从智能音形切回经典引擎时判断是否需要重编）。
+  /// 旧版本未写入此键时按 NovaAuxStamp 推断：有 stamp 说明已为当前 scheme 编译过，否则为预编译的 aux-zrm。
+  static func builtScheme(in defaults: UserDefaults = .standard) -> String {
+    if let saved = defaults.string(forKey: builtSchemeKey), !saved.isEmpty {
+      return saved
+    }
+    let hasStamp = !(defaults.string(forKey: stampKey) ?? "").isEmpty
+    if hasStamp, let cur = defaults.string(forKey: schemeKey), !cur.isEmpty {
+      return cur
+    }
+    return native
+  }
+
+  static var builtScheme: String {
+    get { builtScheme(in: .standard) }
+    set { UserDefaults.standard.set(newValue, forKey: builtSchemeKey) }
+  }
+
+  /// 智能音形引擎下切换辅助码：即时生效不编译本地词库；首次写入前先固化磁盘当前已编方案。
+  static func selectWithoutBuild(_ newScheme: String, in defaults: UserDefaults = .standard) {
+    if defaults.string(forKey: builtSchemeKey) == nil {
+      defaults.set(builtScheme(in: defaults), forKey: builtSchemeKey)
+    }
+    defaults.set(newScheme, forKey: schemeKey)
+  }
+
+  /// 磁盘已编方案与当前所选不一致，或非自然码方案下 app 升级导致词条表变化，均需重编。
+  static func needsRebuild(in defaults: UserDefaults = .standard, baseStamp: String = NovaAux.baseStamp) -> Bool {
+    let cur = defaults.string(forKey: schemeKey) ?? native
+    let built = builtScheme(in: defaults)
+    if built != cur { return true }
+    return cur != native && defaults.string(forKey: stampKey) != baseStamp
+  }
+
+  // 用的不是自然码而 app 升级后词条表变了，或磁盘已编方案与当前所选辅助码不一致：要重新生成。
+  static var needsRebuild: Bool { needsRebuild(in: .standard) }
 
   // MARK: 生成词库
 

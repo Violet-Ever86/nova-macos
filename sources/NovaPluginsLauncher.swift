@@ -24,15 +24,21 @@ enum NovaPluginsLauncher {
     @objc func handlePluginsChanged(_ note: Notification) {
       let updatedID = note.userInfo?["updatedPluginID"] as? String
       DispatchQueue.main.async {
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
         NovaPluginStore.shared.reload()
-        if NovaOptions.layout != NovaOptions.psID && NovaOptions.storedLayout != NovaOptions.layout && NovaOptions.storedLayout != NovaOptions.quanpin.id {
+        if NovaOptions.storedLayout != NovaOptions.layout && NovaOptions.storedLayout != NovaOptions.quanpin.id {
           NovaOptions.layout = "zrm"
         }
-        if let updatedID, updatedID == NovaAux.scheme, NovaAux.scheme != NovaAux.native,
-           NovaPluginStore.shared.plugin(updatedID, type: "aux") != nil {
+        if NovaOptions.isPhonoshapeEngine {
+          if let updatedID, updatedID == NovaAux.builtScheme, updatedID != NovaAux.native {
+            NovaAux.stamp = nil
+          }
+          NovaAux.ensureAvailable()
+        } else if let updatedID, updatedID == NovaAux.scheme, NovaAux.scheme != NovaAux.native,
+                  NovaPluginStore.shared.plugin(updatedID, type: "aux") != nil {
           NovaAuxBuilder.shared.switchTo(updatedID)
         } else {
-          NovaAux.ensureAvailable()
+          NovaAux.syncForClassicEngine()
         }
         NovaFontSupport.invalidate()
         NovaThemes.reload()
@@ -88,6 +94,8 @@ enum NovaPluginsLauncher {
   }
 
   static func postHostStateChanged() {
+    UserDefaults.standard.synchronize()
+    CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
     DistributedNotificationCenter.default().postNotificationName(
       hostStateChanged, object: nil, userInfo: nil, deliverImmediately: true)
   }
@@ -104,7 +112,7 @@ enum NovaPluginsLauncher {
                             suspensionBehavior: .deliverImmediately)
 
     let local = NotificationCenter.default
-    for name in [NovaOptions.changed, NovaAux.changed] {
+    for name in [NovaOptions.changed, NovaAux.changed, NovaPluginStore.didChange] {
       local.addObserver(forName: name, object: nil, queue: .main) { _ in
         guard isRunning else { return }
         postHostStateChanged()

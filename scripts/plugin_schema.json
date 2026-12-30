@@ -178,6 +178,11 @@
       "required_file": "model.int8.onnx",
       "extra_manifest_keys": [],
       "context_property": null
+    },
+    "engine": {
+      "required_file": "engine.tsv",
+      "extra_manifest_keys": [],
+      "context_property": "nova_layout_type"
     }
   }
 }
