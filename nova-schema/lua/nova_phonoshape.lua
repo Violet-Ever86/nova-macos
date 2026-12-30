@@ -6,6 +6,8 @@ local learned = require("nova_learned")
 local hotkeys = require("nova_hotkeys")
 local phrases_ok, phrases = pcall(require, "nova_phrases")
 if not phrases_ok then phrases = nil end
+local english_ok, english_mod = pcall(require, "nova_english")
+if not english_ok then english_mod = nil end
 local M = {}
 local SEP = string.char(31)
 local REC_SEP = string.char(30)
@@ -328,7 +330,7 @@ local function clear(ctx)
             "nova_cursor","nova_jump_before","nova_qp_click","nova_tree_input","nova_raw_str",
             "nova_tree","nova_ps_mode","nova_ps_focus_text","nova_ps_proposals","nova_ps_count",
             "nova_ps_query","nova_ps_mask","nova_ps_prefill","nova_ps_manual","nova_ps_locks",
-            "nova_ps_tail_word","nova_alt_label_start","nova_ps_page","nova_list",
+            "nova_ps_tail_word","nova_ps_is_jp","nova_alt_label_start","nova_ps_page","nova_list",
             "nova_ps_mem_settled","nova_ps_mem_bytes","nova_ps_mem_prefix","nova_ps_mem_readings",
             "nova_ps_mem_tree","nova_ps_mem_blocks","nova_ps_mem_shadow","nova_ps_mem_aligned",
             "nova_ps_orange_spans"}) do
@@ -411,7 +413,7 @@ end
 --   1. 第一段：模型上下文竞争词（软错键 / 强竞争词 / 异长竞争 / 竞争词）；
 --   2. 第二段：个人学词与词典同长真词（严格遵守辅码约束）；
 --   3. 第三段：多字词块的前缀短词（len-1..2）与首字单字（严格遵守前缀辅码约束，带精确局部坐标 from..to）。
-local function collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rivals, cross_len)
+local function collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rivals, cross_len, no_prefix)
     local seen_same = { [w.text] = true }
     local seen_span = { [w.text .. "\0" .. w.from .. "\0" .. w.to] = true }
     local alt_items = {}
@@ -434,11 +436,16 @@ local function collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rival
         if #alt_items >= MAX_SAME_LEN_ALTS then break end
         push_item(sub, w.from, w.to)
     end
+    local jp_cross
     if cross_len and #cross_len > 0 and p.tail == "" then
         for _, other in ipairs(cross_len) do
-            if #alt_items >= MAX_SAME_LEN_ALTS then break end
             if other.tail == "" and other.text ~= w.text then
-                push_item(other.text, w.from, w.to)
+                if other.is_jp then
+                    jp_cross = jp_cross or {}
+                    jp_cross[#jp_cross + 1] = other
+                elseif #alt_items < MAX_SAME_LEN_ALTS then
+                    push_item(other.text, w.from, w.to)
+                end
             end
         end
     end
@@ -446,14 +453,31 @@ local function collect_focus_alts(layout, p, w, k, soft_alts, real_rivals, rival
         if #alt_items >= MAX_SAME_LEN_ALTS then break end
         push_item(sub, w.from, w.to)
     end
-    -- 第二段：个人学词、主词典、人名与扩展词库同长真词（忽略 pin，严格保留辅码）
+    -- 第二段：个人学词、主词典、人名与扩展词库同长真词（忽略 pin，严格保留辅码）；
+    -- 若存在与辅码共存的真实简拼整词（如 bjs->北京市、gwy->公务员），排在前 3 条精确辅码字之后，确保首屏可见且不抢精确辅码。
     if #alt_items < MAX_SAME_LEN_ALTS then
-        for _, sub in ipairs(decode.word_alts(layout, p.blocks, w.first, w.last, seen_same, MAX_SAME_LEN_ALTS - #alt_items, true)) do
+        local w_alts = decode.word_alts(layout, p.blocks, w.first, w.last, seen_same, MAX_SAME_LEN_ALTS - #alt_items, true)
+        local emitted_jp = false
+        for idx_wa, sub in ipairs(w_alts) do
+            if #alt_items >= MAX_SAME_LEN_ALTS then break end
             push_item(sub, w.from, w.to)
+            if jp_cross and not emitted_jp and idx_wa >= 3 then
+                emitted_jp = true
+                for _, other in ipairs(jp_cross) do
+                    if #alt_items >= MAX_SAME_LEN_ALTS then break end
+                    push_item(other.text, w.from, w.to)
+                end
+            end
+        end
+        if jp_cross and not emitted_jp then
+            for _, other in ipairs(jp_cross) do
+                if #alt_items >= MAX_SAME_LEN_ALTS then break end
+                push_item(other.text, w.from, w.to)
+            end
         end
     end
-    -- 第三段：多字词块无缝衔接前缀短词（len-1..2）与首字单字
-    if w.last > w.first then
+    -- 第三段：多字词块无缝衔接前缀短词（len-1..2）与首字单字（强制辅码块 force_aux 严守等长辅码约束，不拼单字前缀）
+    if w.last > w.first and not no_prefix then
         for sub_len = (w.last - w.first), 1, -1 do
             if #alt_items >= MAX_FUSED_ALTS then break end
             local sub_last = w.first + sub_len - 1
@@ -593,7 +617,21 @@ local function tree(ctx,layout,raw,p,paths,focus)
     local overview_idx, overview_all = 0, nil
     if focus == 0 then
         if aux_idx > 0 and #cross_len == 0 then
-            local alts = collect_focus_alts(layout, p, words[aux_idx], aux_idx, soft_alts, real_rivals, rivals)
+            local aw = words[aux_idx]
+            local slash_locked = p.blocks[aw.last] and p.blocks[aw.last].edge and p.blocks[aw.last].edge.slash == true
+            local alts = {}
+            if slash_locked and n_chars <= 2 then
+                local seen = { [p.text] = true }
+                for idx = 1, max_scan do
+                    local other = paths[idx]
+                    if other ~= p and other.tail == "" and #other.blocks == n_chars and not seen[other.text] then
+                        seen[other.text] = true
+                        alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
+                    end
+                end
+            else
+                alts = collect_focus_alts(layout, p, aw, aux_idx, soft_alts, real_rivals, rivals, nil, slash_locked)
+            end
             if #alts > 0 then overview_idx, overview_all = aux_idx, alts end
         elseif overview_allowed then
             if whole_overview then
@@ -619,10 +657,27 @@ local function tree(ctx,layout,raw,p,paths,focus)
                         end
                     end
                     if #alts > 0 then overview_idx, overview_all = 1, alts end
+                elseif n_chars == 2 and has_sep then
+                    -- 带显式隔音符的 2 字输入（如 so'yi / ye'ui）：仅列相近 2 字整串备选，绝不跨越分隔符拆成首字单字列表。
+                    local seen = { [p.text] = true }
+                    local alts = {}
+                    for idx = 1, max_scan do
+                        local other = paths[idx]
+                        if other ~= p and other.tail == "" and #other.blocks == n_chars and not seen[other.text] then
+                            local gap = (p.score or 0) - (other.score or 0)
+                            if gap <= 2.5 then
+                                seen[other.text] = true
+                                alts[#alts + 1] = { text = other.text, from = 0, to = #raw }
+                            end
+                        end
+                    end
+                    if #alts > 0 then overview_idx, overview_all = 1, alts end
                 elseif words[1] and not words[1].pinned then
+                    local slash_locked = p.blocks[words[1].last] and p.blocks[words[1].last].edge and p.blocks[words[1].last].edge.slash == true
                     local alts = collect_focus_alts(
                         layout, p, words[1], 1, soft_alts, real_rivals, rivals,
-                        (n_words == 1) and cross_len or nil
+                        (n_words == 1) and cross_len or nil,
+                        slash_locked
                     )
                     if #alts > 0 then overview_idx, overview_all = 1, alts end
                 end
@@ -947,11 +1002,20 @@ local function qp_jianpin_units(qp_code_map, raw)
     return out
 end
 
--- 双拼 explicit 含隔音符 ' 的简拼切分（如 wo'm -> wo + mV，ye'ui 全完整对返回 nil 零打扰）。
+-- 单键声母（含零声母键 a/e/o，如小鹤/自然码 avwm -> aVvVwVmV 按照我们）转自然码简拼声母。
+local function sp_initial_code(layout, ch)
+    local zi = layout.initial_map and layout.initial_map[ch]
+    if zi then return zi end
+    if (ch == "a" or ch == "e" or ch == "o") and layout.sp and layout.sp[ch .. ch] then
+        return ch
+    end
+    return nil
+end
+
+-- 双拼（explicit 与 lower）含隔音符 ' 的简拼切分（如 wo'm -> wo + mV，ye'ui 全完整对返回 nil 零打扰）。
 local function sp_sep_units(layout, raw)
     if not raw:find("'", 1, true) then return nil end
-    local imap = layout.initial_map
-    if not imap or not layout.sp then return nil end
+    if not layout.initial_map or not layout.sp then return nil end
     local units, abbr_count = {}, 0
     local pos, n = 0, #raw
     while pos < n do
@@ -962,7 +1026,7 @@ local function sp_sep_units(layout, raw)
             if #units > 0 and sep then units[#units].to = sep end
             pos = sep or n
         elseif #seg_str == 1 then
-            local zi = imap[seg_str]
+            local zi = sp_initial_code(layout, seg_str)
             if not zi then return nil end
             units[#units + 1] = { from = pos, to = sep or seg_end, z = zi .. "V", is_abbr = true }
             abbr_count = abbr_count + 1
@@ -986,7 +1050,7 @@ local function sp_sep_units(layout, raw)
             else
                 for j = 0, #seg_str - 1 do
                     local ch = seg_str:sub(j + 1, j + 1)
-                    local zi = imap[ch]
+                    local zi = sp_initial_code(layout, ch)
                     if not zi then return nil end
                     units[#units + 1] = { from = pos + j, to = pos + j + 1, z = zi .. "V", is_abbr = true }
                     abbr_count = abbr_count + 1
@@ -1340,11 +1404,77 @@ local function compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, prefe
     return out
 end
 
+-- 双拼滑动混合简拼切分（供 sp_mixed 开启时处理 tadcl -> ta+dc+lV、nimfhcm -> ni+mf+hc+mV 等）：
+-- 优先切合法 2 键双拼，否则单键作声母 + V；至少含 1 个单声母且不少于 2 单元。
+local function sp_slide_units(layout, raw)
+    if not layout.initial_map or not layout.sp or #raw < 3 then return nil end
+    local units, abbr_count = {}, 0
+    local pos, n = 0, #raw
+    while pos < n do
+        if pos + 2 <= n then
+            local pair = raw:sub(pos + 1, pos + 2)
+            local py = layout.sp[pair]
+            local z = py and layout.codes[py]
+            if z then
+                units[#units + 1] = { from = pos, to = pos + 2, z = z, is_abbr = false }
+                pos = pos + 2
+                goto continue_slide
+            end
+        end
+        local ch = raw:sub(pos + 1, pos + 1)
+        local zi = sp_initial_code(layout, ch)
+        if not zi then return nil end
+        units[#units + 1] = { from = pos, to = pos + 1, z = zi .. "V", is_abbr = true }
+        abbr_count = abbr_count + 1
+        pos = pos + 1
+        ::continue_slide::
+    end
+    if abbr_count == 0 or #units < 2 then return nil end
+    return units
+end
+
+-- lower 模式下检测 5+ 键多块路径是否仅靠生僻/零频裸小写辅码硬凑出来（如 zggcd -> 增|夰、tadcl -> 他|刂）。
+-- 严守 3–4 键单字精确辅码（wopd / nire / wog / wom / zgz）绝不触发。
+local function lower_garbage_aux_rescue(p, raw)
+    if not p or p.tail ~= "" or #raw < 5 or not p.blocks or #p.blocks < 2 then return false end
+    for _, b in ipairs(p.blocks) do
+        local e = b.edge
+        if e and e.aux ~= "" and not e.force and not e.pin and not e.span_pin then
+            local f = decode.word_freq(e.z, b.text)
+            if f < 500 then return true end
+        end
+    end
+    return false
+end
+
+local function jp_hits_to_paths(tr, unit_ranges, raw, raw_hits, seen, base_score, step)
+    local gid_state = { next = 0 }
+    local hits = {}
+    for _, h in ipairs(raw_hits) do
+        if not seen[h.text] then
+            seen[h.text] = true
+            local gids = assign_jp_groups(tr, unit_ranges, h.text, gid_state)
+            hits[#hits + 1] = {
+                text = h.text, blocks = make_jp_blocks(unit_ranges, h.text, gids, false), tail = "",
+                score = base_score - step * (#hits),
+                prev = {}, token = { text = h.text, z = "", raw = raw },
+                no_proof = true, is_jp = true,
+            }
+        end
+    end
+    return hits
+end
+
 -- 只读查 script_translator 的简拼词表（nova_wx_jp）：
 -- 1) 全拼长句混打简拼（如 woxiangqubj / zhonggr / wmjtzmq），分段合成完整路径并送 GPT-2 重排；
--- 2) 双拼「大写或其它」模式、非完整双拼或显式隔音符旁单声母（如 zgr / wo'm）的只读简拼（完整双拼零打扰，lower 零简拼）。
+-- 2) 双拼（explicit 与 lower 双模式零冲突分层）：
+--    - 完整双拼（decode.sp_pair_to_zrm ~= nil）与已知英文词（english=true）零打扰；
+--    - 隔音符显式简拼（wo'm / h'd / qk'w'm / tadc'l）：双模式均直出首选；
+--    - 纯简拼未覆盖（wm / rmb / avwm / wmjtzmq / zgr）：双模式直出首选（首对合法时严限词典整词防句中奇键闪烁）；
+--    - lower 5+ 键多块生僻辅码兜底（zggcd -> 中国共产党）及可选 sp_mixed 滑动（tadcl -> 他到了）；
+--    - lower 3–6 键合法辅码命中时（bjs / gwy / wopd）：严守辅码首选，真实整词简拼仅作候选列备选。
 local function query_jianpin(env, ctx, layout, raw, paths, covered, cur_pins, preference)
-    if layout.mode ~= "explicit" or raw:find("[^a-z']") then
+    if (layout.mode ~= "explicit" and layout.mode ~= "lower") or raw:find("[^a-z']") then
         return paths, covered, false
     end
     if not env.jp_translator and Component and Component.Translator then
@@ -1395,55 +1525,92 @@ local function query_jianpin(env, ctx, layout, raw, paths, covered, cur_pins, pr
         return out, covered, false
     end
 
-    -- 双拼 explicit：完整双拼零打扰。
+    -- 双拼（explicit 与 lower）：完整双拼零打扰。
+    local is_lower = layout.mode == "lower"
     local has_sep = raw:find("'", 1, true) ~= nil
     if not has_sep then
-        if #raw < 2 or #raw > 8 or decode.sp_pair_to_zrm(ctx, raw) ~= nil then
+        if #raw < 2 or #raw > 12 or decode.sp_pair_to_zrm(ctx, raw) ~= nil then
             return paths, covered, false
         end
         if next(cur_pins or {}) ~= nil then return paths, covered, false end
+        -- 中英混输开启时，已知英文词（file / test / python / docker / github / iphone）绝不被简拼劫持。
+        if ctx and ctx.get_option and ctx:get_option("english")
+            and english_mod and english_mod.is_known_en and english_mod.is_known_en(ctx, raw) then
+            return paths, covered, false
+        end
         local imap = layout.initial_map
         if not imap then return paths, covered, false end
-        local parts, unit_ranges = {}, {}
+        local parts, unit_ranges, all_pure = {}, {}, true
         for i = 1, #raw do
-            local zi = imap[raw:sub(i, i)]
-            if not zi then return paths, covered, false end
+            local zi = sp_initial_code(layout, raw:sub(i, i))
+            if not zi then all_pure = false; break end
             local code = zi .. "V"
             parts[#parts + 1] = code
             unit_ranges[#unit_ranges + 1] = { from = i - 1, to = i, z = code, is_abbr = true }
         end
-        local jp_code = table.concat(parts)
-        local only_words = covered < #raw and layout.sp and layout.sp[raw:sub(1, 2)] ~= nil
-        local raw_hits = jp_query(tr, jp_code, #unit_ranges, covered < #raw and 6 or 3, only_words)
+        local jp_code = all_pure and table.concat(parts) or nil
+        local sp_mixed_on = ctx and ((ctx.get_property and ctx:get_property("nova_sp_mixed") == "1")
+            or (hotkeys.sp_mixed and hotkeys.sp_mixed(ctx))) or false
+        local garbage_rescue = is_lower and covered == #raw and lower_garbage_aux_rescue(paths[1], raw)
+        local sp_mixed_rescue = sp_mixed_on and covered == #raw and #raw >= 5 and paths[1] and paths[1].blocks and #paths[1].blocks >= 2
         local seen = {}
         for _, p in ipairs(paths) do if p.tail == "" then seen[p.text] = true end end
-        local gid_state = { next = 0 }
-        local hits = {}
-        for _, h in ipairs(raw_hits) do
-            if not seen[h.text] then
-                seen[h.text] = true
-                local gids = assign_jp_groups(tr, unit_ranges, h.text, gid_state)
-                hits[#hits + 1] = {
-                    text = h.text, blocks = make_jp_blocks(unit_ranges, h.text, gids, false), tail = "",
-                    score = (paths[1] and paths[1].score or 0) - 0.3 * (#hits),
-                    prev = {}, token = { text = h.text, z = "", raw = raw },
-                    no_proof = true, is_jp = true,
-                }
+
+        -- 1) 未覆盖（covered < #raw）、lower 5+ 键多块生僻辅码兜底，或显式开启 sp_mixed 的 5+ 键混输：零冲突直出简拼首选。
+        if covered < #raw or garbage_rescue or sp_mixed_rescue then
+            if all_pure then
+                if covered == 0 and #raw >= 5 then
+                    local combined = compose_jp_segments(tr, layout, raw, unit_ranges, cur_pins, preference)
+                    if combined and #combined > 0 then
+                        return combined, #raw, true
+                    end
+                end
+                local head_valid_sp = layout.sp and layout.sp[raw:sub(1, 2)] ~= nil
+                local only_words = (covered > 0 or head_valid_sp)
+                local raw_hits = jp_query(tr, jp_code, #unit_ranges, 6, only_words)
+                local hits = jp_hits_to_paths(tr, unit_ranges, raw, raw_hits, {}, (paths[1] and paths[1].score or 0), 0.3)
+                if #hits > 0 then
+                    return hits, #raw, true
+                end
             end
+            -- 可选 sp_mixed 滑动混输（如 tadcl -> 他到了、nimfhcm -> 你们好吗）：仅在显式开启 sp-mixed 插件时触发，
+            -- 防止普通用户打长句奇数键（womfj）闪烁。
+            if sp_mixed_on and #raw >= 3 then
+                local slide = sp_slide_units(layout, raw)
+                if slide then
+                    if #slide <= 4 then
+                        local sparts = {}
+                        for _, u in ipairs(slide) do sparts[#sparts + 1] = u.z end
+                        local sh = jp_query(tr, table.concat(sparts), #slide, 6, false)
+                        local sh_paths = jp_hits_to_paths(tr, slide, raw, sh, {}, 0, 0.3)
+                        if #sh_paths > 0 then return sh_paths, #raw, true end
+                    else
+                        local combined = compose_jp_segments(tr, layout, raw, slide, cur_pins, preference)
+                        if combined and #combined > 0 then return combined, #raw, true end
+                    end
+                end
+            end
+            return paths, covered, false
         end
+
+        -- 2) 已由音形/小写辅码完整覆盖（covered == #raw，且非完整双拼）：
+        --    严守首选不动，仅挂真实词典整词简拼作备选（如 bjs -> 首选「绊」，备选「北京市」；gwy -> 首选「給/褂」，备选「公务员」）。
+        if not all_pure or #raw > 6 or (is_lower and #raw < 3) then return paths, covered, false end
+        local raw_hits = jp_query(tr, jp_code, #unit_ranges, is_lower and 2 or 3, true)
+        local base_s = paths[1] and paths[1].score or 0
+        local hits = jp_hits_to_paths(tr, unit_ranges, raw, raw_hits, seen, base_s - 1.2, 0.3)
         if #hits == 0 then return paths, covered, false end
-        if covered < #raw then return hits, #raw, true end
         local out = {}
         for _, p in ipairs(paths) do out[#out + 1] = p end
         for _, h in ipairs(hits) do
             if #out >= 8 then break end
-            h.score = (out[#out] and out[#out].score or 0) - 1.5
             out[#out + 1] = h
         end
         return out, covered, false
     end
 
-    -- 双拼 explicit 含隔音符 '（如 wo'm -> 我们）；若本身已是完整双拼（如 ye'ui）则零打扰。
+    -- 双拼（explicit 与 lower）含隔音符 '（如 wo'm -> 我们、h'd -> 很多、qk'w'm -> 请我们、tadc'l -> 他到了）；
+    -- 若本身已是完整双拼（如 ye'ui）则零打扰。
     if covered == #raw then return paths, covered, false end
     local unit_ranges = sp_sep_units(layout, raw)
     if not unit_ranges then return paths, covered, false end
@@ -1453,17 +1620,7 @@ local function query_jianpin(env, ctx, layout, raw, paths, covered, cur_pins, pr
         for _, u in ipairs(unit_ranges) do parts[#parts + 1] = u.z end
         local raw_hits = jp_query(tr, table.concat(parts), #unit_ranges, 6, false)
         if #raw_hits > 0 then
-            local gid_state = { next = 0 }
-            local hits = {}
-            for idx, h in ipairs(raw_hits) do
-                local gids = assign_jp_groups(tr, unit_ranges, h.text, gid_state)
-                hits[#hits + 1] = {
-                    text = h.text, blocks = make_jp_blocks(unit_ranges, h.text, gids, false), tail = "",
-                    score = -0.3 * (idx - 1),
-                    prev = {}, token = { text = h.text, z = "", raw = raw },
-                    no_proof = true, is_jp = true,
-                }
-            end
+            local hits = jp_hits_to_paths(tr, unit_ranges, raw, raw_hits, {}, 0.3, 0.3)
             return hits, #raw, true
         end
     end
@@ -1853,6 +2010,7 @@ local function compose(raw,env)
     end
     env.ps_last={raw=raw,paths=paths,mask=mask}
     ctx:set_property("nova_ps_tail_word",(not cross_hit and not jp_only and paths[1].token) and paths[1].token.text or "")
+    ctx:set_property("nova_ps_is_jp", jp_only and "1" or "")
     local focus_next=ctx:get_property("nova_ps_focus_next") or ""
     local next_at
     if focus_next~="" then

@@ -745,17 +745,56 @@ do
             assert(c_yeui[1].text == "也是" or c_yeui[1].text == "夜市" or utf8.len(c_yeui[1].text) == 2)
             assert(ps_mod._sp_sep_units(decode.layout(ctx_sp), "ye'ui") == nil, "ye'ui complete sp must return nil")
 
-            -- lower 模式零简拼：wo'm 与 zgr 不触发简拼。
+            -- lower 模式零冲突分层简拼：
+            --   1) 隔音符显式简拼（wo'm / h'd / qk'w'm）、未覆盖纯简拼（wm / rmb / wmjtzmq / zgr）、
+            --      5+ 键多块生僻辅码兜底（zggcd）均直出简拼首选；
+            --   2) 3–4 键合法小写辅码（wopd / nire / bjs）严守辅码首选，真实整词简拼仅挂备选（bjs 备选含「北京市」）；
+            --   3) 完整双拼（nihk / ye'ui）与句中奇键（wog）零打扰；sp_mixed 开启时支持 tadcl -> 他到了。
+            local lo_jp_dict = {
+                ["womV"] = { "我们", "我没" },
+                ["hVdV"] = { "很多", "好的" },
+                ["qVkVwVmV"] = { "请看我们" },
+                ["qywVmV"] = { "请我们" },
+                ["wVmV"] = { "我们", "外卖" },
+                ["jVtV"] = { "今天" },
+                ["zVmV"] = { "怎么" },
+                ["qV"] = { "去" },
+                ["wVmVjVtVzVmVqV"] = { "我们今天怎么去" },
+                ["rVmVbV"] = { { text = "人民币", type = "table" } },
+                ["zVgVrV"] = { { text = "中国人", type = "table" } },
+                ["zVgVgVcVdV"] = { { text = "中国共产党", type = "table" } },
+                ["bVjVsV"] = { { text = "北京市", type = "table" } },
+                ["tadklV"] = { "他到了" },
+                ["nVhV"] = { "你好" },
+                ["nViVhVkV"] = { "你吃喝看" },
+            }
             local env_lo, ctx_lo = make_ps_env({
                 nova_layout_type = "phonoshape",
                 nova_ps_sp = "zrm", nova_ps_aux = "aux-zrm",
                 nova_ps_aux_mode = "lower", nova_plugins_gen = "m1-sp-lo",
-            }, { english = false }, jp_dict)
-            local c_lo_wom = run_translate(env_lo, ctx_lo, "wo'm")
-            assert(c_lo_wom[1].text ~= "我们", "lower mode must not trigger jianpin on wo'm")
-            local c_lo_zgr = run_translate(env_lo, ctx_lo, "zgr")
-            assert(c_lo_zgr[1].text ~= "中国人", "lower mode must not trigger jianpin on zgr")
-            print("phonoshape: M1 shuangpin explicit separator/odd jianpin + complete-sp/lower zero-interference passed")
+            }, { english = false }, lo_jp_dict)
+            assert(run_translate(env_lo, ctx_lo, "wo'm")[1].text == "我们", "lower wo'm -> 我们")
+            assert(run_translate(env_lo, ctx_lo, "h'd")[1].text == "很多", "lower h'd -> 很多")
+            assert(run_translate(env_lo, ctx_lo, "wm")[1].text == "我们", "lower wm -> 我们")
+            assert(run_translate(env_lo, ctx_lo, "rmb")[1].text == "人民币", "lower rmb -> 人民币")
+            assert(run_translate(env_lo, ctx_lo, "zgr")[1].text == "中国人", "lower zgr -> 中国人")
+            assert(run_translate(env_lo, ctx_lo, "wmjtzmq")[1].text == "我们今天怎么去", "lower wmjtzmq -> 我们今天怎么去")
+            assert(run_translate(env_lo, ctx_lo, "zggcd")[1].text == "中国共产党", "lower zggcd -> 中国共产党")
+            -- 完整双拼零打扰
+            local c_lo_nihk = run_translate(env_lo, ctx_lo, "nihk")
+            assert(c_lo_nihk[1].text == "你好" and not ctx_lo:get_property("nova_ps_text_2"):find("你吃喝看", 1, true),
+                "lower complete sp nihk must remain zero-interference")
+            -- 合法辅码首选项绝不被简拼抢走；bjs 保持辅码首选且在统一候选列挂「北京市」
+            assert(run_translate(env_lo, ctx_lo, "nire")[1].text == "你", "lower nire aux must stay 你")
+            local c_lo_bjs = run_translate(env_lo, ctx_lo, "bjs")
+            assert(c_lo_bjs[1].text ~= "北京市", "lower bjs aux must stay #1, not stolen by jianpin")
+            assert(ctx_lo:get_property("nova_tree"):find("北京市", 1, true),
+                "lower bjs unified column must include 北京市 as alt: " .. ctx_lo:get_property("nova_tree"))
+            -- sp_mixed 滑动混输（zrm: tadkl -> 他到了）
+            ctx_lo.props.nova_sp_mixed = "1"
+            assert(run_translate(env_lo, ctx_lo, "tadkl")[1].text == "他到了", "lower sp_mixed tadkl -> 他到了")
+            ctx_lo.props.nova_sp_mixed = ""
+            print("phonoshape: M1 shuangpin explicit + lower zero-conflict jianpin passed")
         end
 
         -- (d) 双拼 explicit 弱软错键：橙块局部备选 + 不抢高频词首选 + span pin 数字键采纳 + lower 关闭

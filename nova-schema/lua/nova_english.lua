@@ -2527,7 +2527,7 @@ local function func(input, env)
                     pure_en = word
                 elseif #word == 2 and collision_prefer_en(word, zh_tail_now) then
                     pure_en = collision_canon(ctx, word, ctx_mode)
-                elseif not covered and (known or EN_TECH_TERMS[word]) then
+                elseif (not covered or ctx:get_property("nova_ps_is_jp") == "1") and (known or EN_TECH_TERMS[word]) then
                     pure_en = canon_en_word(ctx, word, ctx_mode, false)
                 elseif #word >= 5 and (known or EN_TECH_TERMS[word]) then
                     local is_brand = EN_TECH_TERMS[word] or ext_proper[word] or custom_proper[word]
@@ -2762,4 +2762,16 @@ local function tags_match(seg, env)
     return ctx.get_option ~= nil and ctx:get_option("english")
 end
 
-return { init = init, fini = fini, func = func, typed = typed, has = has, tags_match = tags_match }
+-- 供 nova_phonoshape 简拼入口判断：避免把已知英文词（file/test/python/docker/github/iphone）劫持为纯简拼。
+local function is_known_en(ctx, raw)
+    if type(raw) ~= "string" or #raw < 3 or raw:find("[^A-Za-z]") then return false end
+    load_words()
+    if ctx then sync_plugin_en_dicts(ctx) end
+    local w = raw:lower()
+    return (words and words[w] == true)
+        or EN_TECH_TERMS[w] == true
+        or ext_proper[w] ~= nil
+        or custom_proper[w] ~= nil
+end
+
+return { init = init, fini = fini, func = func, typed = typed, has = has, is_known_en = is_known_en, tags_match = tags_match }

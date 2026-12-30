@@ -718,7 +718,7 @@ private final class NovaLayoutPane: NovaSettingsPane {
     if isQP {
       psHint.stringValue = "全拼固定使用「大写或其它」模式；支持声母简拼、模糊音、智能纠错、中英混输与句末反引号 ` 跨位补码。"
     } else if mode == "lower" {
-      psHint.stringValue = "「小写直输」支持无引导连打辅助码；中英混输支持大写/驼峰、5 字母以上英文与强语境缩写直出，3–4 字母小写优先辅码与中文（简拼与纠错暂停）。"
+      psHint.stringValue = "「小写直输」支持无引导连打辅助码、零冲突简拼与隔音符简拼；中英混输支持大写/驼峰、5 字母以上英文与强语境缩写直出，3–4 字母小写优先辅码与中文（错键纠错暂停）。"
     } else if lead == ";" && NovaOptions.psSpUsesSemicolon {
       psHint.stringValue = "当前双拼占用分号键，已自动避让分号引导；仍支持 Shift 大写、反引号 ` 与后置斜杠 /。"
     } else if lead == "/" {
