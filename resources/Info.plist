@@ -141,6 +141,8 @@
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>安装完成后，选择「重启系统」时由 Nova 请求系统弹出重新启动确认框。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>星语输入法需要访问麦克风来进行本机离线语音输入，语音不会上传网络。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>TICapsLockLanguageSwitchCapable</key>
