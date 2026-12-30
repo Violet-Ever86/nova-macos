@@ -31,6 +31,8 @@ final class SquirrelInputController: IMKInputController {
   private var chordTimer: Timer?
   private var chordDuration: TimeInterval = 0
   private var idleTimer: Timer?
+  private var observers = [NSObjectProtocol]()
+  private var appearanceObservation: NSKeyValueObservation?
   private var currentApp: String = ""
   // 上次设给 Rime 的 nova_learn_off（和设给的会话），变了才再设。
   private var learnOff = false
@@ -475,8 +477,15 @@ final class SquirrelInputController: IMKInputController {
     // print("[DEBUG] initWithServer: \(server ?? .init()) delegate: \(delegate ?? "nil") client:\(client ?? "nil")")
     super.init(server: server, delegate: delegate, client: client)
     createSession()
-    NotificationCenter.default.addObserver(forName: NovaOptions.changed, object: nil, queue: .main) { [weak self] _ in
+    observers.append(NotificationCenter.default.addObserver(forName: NovaOptions.changed, object: nil, queue: .main) { [weak self] _ in
       self?.applyNovaOptions()
+    })
+    observers.append(NotificationCenter.default.addObserver(forName: NovaThemes.changed, object: nil, queue: .main) { [weak self] _ in
+      self?.applyNovaOptions()
+    })
+    appearanceObservation = NSApp?.observe(\.effectiveAppearance) { [weak self] _, _ in
+      guard NovaThemes.selection == NovaThemes.auto else { return }
+      DispatchQueue.main.async { self?.applyNovaOptions() }
     }
   }
 
@@ -651,6 +660,8 @@ final class SquirrelInputController: IMKInputController {
   }
 
   deinit {
+    appearanceObservation?.invalidate()
+    observers.forEach { NotificationCenter.default.removeObserver($0) }
     destroySession()
   }
 }

@@ -50,6 +50,10 @@ final class NovaTheme {
     return NSColor(srgbRed: rgba.0, green: rgba.1, blue: rgba.2, alpha: rgba.3)
   }
 
+  func hasColor(_ token: NovaUIColor) -> Bool {
+    nova_ui_theme_has_color(pointer, token) != 0
+  }
+
   // 按主题填好字号和形状；linear、show_share 由调用方给。
   func fill(_ style: inout NovaUIStyle) { nova_ui_theme_style(pointer, &style) }
 
@@ -150,7 +154,7 @@ enum NovaThemes {
   }
 
   static var systemDark: Bool {
-    NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
   }
 
   static func reload() {

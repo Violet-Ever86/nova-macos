@@ -288,7 +288,9 @@ local function init(env)
         end
         -- 学边界、学词两组各自出错时打日志、不往外抛（nova_learn_policy 的 guard）；这里兜住组装事件时出的错。
         -- 标点暂存（nova_pending_punctuation）：已暂存的前文上屏时一起带出，不重复学。
-        local text = c:get_commit_text():sub(#c:get_property("nova_pending_prefix") + 1)
+        local pending = c:get_property("nova_pending_prefix") or ""
+        local full = c:get_commit_text()
+        local text = (pending ~= "" and full:sub(1, #pending) == pending) and full:sub(#pending + 1) or full
         local learned, err = pcall(learn_commit, env, c, text)
         if not learned then log.error("nova_tree_keys: " .. tostring(err)) end
         clear(c)

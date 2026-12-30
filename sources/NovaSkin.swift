@@ -20,20 +20,32 @@ struct NovaSkinLayout {
     let dstRect: NSRect
     let opacity: CGFloat
     let isFramePatch: Bool
+    let zLayer: Int32
   }
 
   let extra: NSEdgeInsets
   let frameRect: NSRect
   let commands: [DrawCommand]
+  let replaces: UInt32
 
-  // 在 isFlipped == true 的视图坐标系（已平移至 contentOrigin）中绘制。
+  // 在 isFlipped == true 的视图坐标系（已平移至 contentOrigin）中绘制全部图层。
   func draw(in ctx: CGContext, contentOrigin: NSPoint, backingScale: CGFloat) {
+    drawCommands(matchingLayer: nil, in: ctx, contentOrigin: contentOrigin, backingScale: backingScale)
+  }
+
+  // 在 isFlipped == true 的视图坐标系（已平移至 contentOrigin）中仅绘制指定 zLayer。
+  func draw(zLayer: Int32, in ctx: CGContext, contentOrigin: NSPoint, backingScale: CGFloat) {
+    drawCommands(matchingLayer: zLayer, in: ctx, contentOrigin: contentOrigin, backingScale: backingScale)
+  }
+
+  private func drawCommands(matchingLayer targetLayer: Int32?, in ctx: CGContext, contentOrigin: NSPoint, backingScale: CGFloat) {
     let scale = max(backingScale, 1.0)
     func snap(_ v: CGFloat, origin: CGFloat) -> CGFloat {
       ((v + origin) * scale).rounded() / scale - origin
     }
 
     for cmd in commands {
+      if let targetLayer, cmd.zLayer != targetLayer { continue }
       guard cmd.opacity > 0, cmd.dstRect.width > 0, cmd.dstRect.height > 0 else { continue }
       var dst = cmd.dstRect
       if cmd.isFramePatch {
@@ -92,11 +104,16 @@ final class NovaSkinAsset {
     nova_skin_spec_free(spec)
   }
 
-  func arrange(regions: NovaUIRegions) -> NovaSkinLayout? {
+  func arrange(regions: NovaUIRegions, chips: [NovaUIChipRegion] = []) -> NovaSkinLayout? {
     var reg = regions
     let handle = sizes.withUnsafeBufferPointer { buf -> OpaquePointer? in
       guard let base = buf.baseAddress else { return nil }
-      return nova_skin_arrange(spec, base, Int32(buf.count), &reg)
+      if chips.isEmpty {
+        return nova_skin_arrange_v2(spec, base, Int32(buf.count), &reg, nil, 0)
+      }
+      return chips.withUnsafeBufferPointer { chipBuf in
+        nova_skin_arrange_v2(spec, base, Int32(buf.count), &reg, chipBuf.baseAddress, Int32(chipBuf.count))
+      }
     }
     guard let handle, let plan = nova_skin_plan_view(handle)?.pointee else { return nil }
     defer { nova_skin_plan_free(handle) }
@@ -112,14 +129,15 @@ final class NovaSkinAsset {
         srcRect: CGRect(x: c.src_rect.x, y: c.src_rect.y, width: c.src_rect.width, height: c.src_rect.height),
         dstRect: NSRect(x: c.dst_rect.x, y: c.dst_rect.y, width: c.dst_rect.width, height: c.dst_rect.height),
         opacity: CGFloat(c.opacity),
-        isFramePatch: c.is_frame_patch != 0
+        isFramePatch: c.is_frame_patch != 0,
+        zLayer: c.z_layer
       ))
     }
     let extra = NSEdgeInsets(top: CGFloat(plan.extra.top), left: CGFloat(plan.extra.left),
                              bottom: CGFloat(plan.extra.bottom), right: CGFloat(plan.extra.right))
     let frame = NSRect(x: plan.frame_rect.x, y: plan.frame_rect.y,
                        width: plan.frame_rect.width, height: plan.frame_rect.height)
-    return NovaSkinLayout(extra: extra, frameRect: frame, commands: cmds)
+    return NovaSkinLayout(extra: extra, frameRect: frame, commands: cmds, replaces: plan.replaces)
   }
 
   /// 检查 theme.yaml 同目录是否存在常规文件 skin.yaml（不跟随符号链接）。

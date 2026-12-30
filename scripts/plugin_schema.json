@@ -76,7 +76,10 @@
       "preview_alt",
       "candidate_container",
       "highlight",
-      "label_format"
+      "label_format",
+      "chip_border",
+      "chip_fill",
+      "card_border"
     ],
     "colors": [
       "blue",
@@ -95,7 +98,9 @@
       "branch",
       "preedit",
       "divider",
-      "connector"
+      "connector",
+      "chip_border",
+      "card_border"
     ]
   },
   "types": {

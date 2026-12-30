@@ -446,6 +446,7 @@ enum NovaOptions {
       try? FileManager.default.createDirectory(at: userRoot.appendingPathComponent("plugin_settings", isDirectory: true),
                                                withIntermediateDirectories: true)
     }
+    let inputBox = NovaThemes.current(dark: NovaThemes.systemDark)["layout/mode"] == "input_box" ? "1" : "0"
     return [("nova_layout", current), ("nova_layout_type", layoutType),
             ("nova_layout_dir", ps || current == "zrm" || current == quanpin.id ? "" : dir),
             ("nova_user_lua_dir", userRoot.path + "/"),
@@ -474,6 +475,7 @@ enum NovaOptions {
             ("nova_lm_input_style", inputStyle),
             ("nova_lm_auto_fix", String(autoFixChars)),
             ("nova_aux_scheme", NovaAux.scheme),
+            ("nova_input_box", inputBox),
             ("nova_plugins_gen", String(NovaPluginStore.generation))]
   }
 }

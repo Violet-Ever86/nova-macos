@@ -347,6 +347,14 @@ struct NovaLayout {
     let color: NSColor
     // 备选格要知道自己是备选格，鼠标悬停时换成 alt_hover。
     let token: NovaUIColor
+    // 对应 NovaUIBoxRole，供皮肤按 replaces 掩码抑制重复矢量底色。
+    let role: Int32
+  }
+  struct Stroke {
+    let rect: NSRect
+    let radius: CGFloat
+    let width: CGFloat
+    let color: NSColor
   }
   struct Run {
     let string: NSAttributedString
@@ -367,7 +375,10 @@ struct NovaLayout {
   private(set) var backdropRect: NSRect?
   private(set) var regions = NovaUIRegions()
   private(set) var links = [Box]()
+  private(set) var tintBoxes = [Box]()
   private(set) var boxes = [Box]()
+  private(set) var strokes = [Stroke]()
+  private(set) var chipRegions = [NovaUIChipRegion]()
   private(set) var runs = [Run]()
   private(set) var hits = [Hit]()
   let branches = NSBezierPath()
@@ -395,9 +406,28 @@ struct NovaLayout {
     } else if card {
       backdropRect = NSRect(origin: .zero, size: size)
     }
-    func box(_ box: NovaUIBox) -> Box { Box(rect: rect(box.rect), radius: box.radius, color: style.color(box.color), token: box.color) }
+    let genericRole = Int32(NOVA_BOX_ROLE_GENERIC.rawValue)
+    func box(_ box: NovaUIBox, role: Int32 = genericRole) -> Box {
+      Box(rect: rect(box.rect), radius: box.radius, color: style.color(box.color), token: box.color, role: role)
+    }
     links = (0..<Int(view.link_count)).map { box(view.links[$0]) }
-    boxes = (0..<Int(view.box_count)).map { box(view.boxes[$0]) }
+    if let rawTints = view.tint_boxes, view.tint_box_count > 0 {
+      tintBoxes = (0..<Int(view.tint_box_count)).map { box(rawTints[$0]) }
+    }
+    boxes = (0..<Int(view.box_count)).map { index in
+      let role = view.box_roles.map { $0[index] } ?? genericRole
+      return box(view.boxes[index], role: role)
+    }
+    if let rawStrokes = view.strokes, view.stroke_count > 0 {
+      strokes = (0..<Int(view.stroke_count)).map { index in
+        let s = rawStrokes[index]
+        return Stroke(rect: rect(s.rect), radius: CGFloat(s.radius), width: CGFloat(s.width), color: style.color(s.color))
+      }
+    }
+    var chipCount: Int32 = 0
+    if let rawChips = nova_ui_layout_chips(layout, &chipCount), chipCount > 0 {
+      chipRegions = Array(UnsafeBufferPointer(start: rawChips, count: Int(chipCount)))
+    }
     for index in 0..<Int(view.path_count) {
       let segment = view.path[index]
       switch segment.kind {

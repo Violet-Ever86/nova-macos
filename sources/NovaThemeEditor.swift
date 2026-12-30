@@ -67,7 +67,7 @@ final class NovaPreviewCard: NSView {
     let style = NovaStyle(theme: theme)
     let skinAsset = theme.skinThemePath.flatMap { NovaSkinAsset.loadVerified(themePath: $0) }
     func apply(_ target: NovaView, _ layout: NovaLayout) {
-      let skin = skinAsset?.arrange(regions: layout.regions)
+      let skin = skinAsset?.arrange(regions: layout.regions, chips: layout.chipRegions)
       let extra = skin?.extra ?? NSEdgeInsets()
       target.contentOrigin = NSPoint(x: extra.left, y: extra.top)
       target.skinLayout = skin
@@ -478,7 +478,7 @@ private final class NovaThemeFieldRow: NSStackView, NSMenuDelegate {
       return NovaUI.hstack([NovaUI.fixedWidth(slider, 200), NovaUI.fixedWidth(value, 40)], alignment: .centerY)
     case NOVA_THEME_CHOICE:
       let choices = String(cString: field.choices).split(separator: ",").map(String.init)
-      let control = NSSegmentedControl(labels: choices.map(Self.choiceName), trackingMode: .selectOne, target: nil, action: nil)
+      let control = NSSegmentedControl(labels: choices.map { Self.choiceName(key: key, choice: $0) }, trackingMode: .selectOne, target: nil, action: nil)
       control.selectedSegment = choices.firstIndex(of: model.value(key)) ?? -1
       control.onAction { [weak self] control in
         let index = (control as? NSSegmentedControl)?.selectedSegment ?? -1
@@ -488,17 +488,37 @@ private final class NovaThemeFieldRow: NSStackView, NSMenuDelegate {
     case NOVA_THEME_COLOR:
       let well = NSColorWell()
       if #available(macOS 14.0, *) { well.supportsAlpha = false }
-      well.color = Self.color(model.value(key))
-      let hex = NovaUI.label(model.value(key), font: .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+      let isOptional = Self.optionalColorKeys.contains(key)
+      let initialRaw = model.value(key)
+      well.color = initialRaw.isEmpty ? Self.fallbackColor(theme: model.theme, key: key) : Self.color(initialRaw)
+      let hex = NovaUI.label(initialRaw.isEmpty && isOptional ? "自动" : initialRaw,
+                             font: .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
                              color: .secondaryLabelColor)
-      well.onAction { [weak self] control in
+      var resetButton: NSButton?
+      if isOptional {
+        let btn = NovaUI.button("自动") { [weak self, weak well, weak hex] sender in
+          guard let self else { return }
+          self.set("")
+          well?.color = Self.fallbackColor(theme: self.model.theme, key: key)
+          hex?.stringValue = "自动"
+          sender.isHidden = true
+        }
+        btn.controlSize = .small
+        btn.isHidden = initialRaw.isEmpty
+        resetButton = btn
+      }
+      well.onAction { [weak self, weak hex, weak resetButton] control in
         guard let color = (control as? NSColorWell)?.color else { return }
         self?.set(Self.hex(color))
-        hex.stringValue = self?.model.value(key) ?? ""
+        let updated = self?.model.value(key) ?? ""
+        hex?.stringValue = updated.isEmpty && isOptional ? "自动" : updated
+        resetButton?.isHidden = updated.isEmpty
       }
       well.translatesAutoresizingMaskIntoConstraints = false
       NSLayoutConstraint.activate([well.widthAnchor.constraint(equalToConstant: 44), well.heightAnchor.constraint(equalToConstant: 24)])
-      return NovaUI.hstack([well, hex], alignment: .centerY)
+      var items: [NSView] = [well, hex]
+      if let resetButton { items.append(resetButton) }
+      return NovaUI.hstack(items, alignment: .centerY)
     default:
       let text = NSTextField(string: model.value(key))
       textField = text
@@ -537,26 +557,57 @@ private final class NovaThemeFieldRow: NSStackView, NSMenuDelegate {
     set(family)
   }
 
-  private static func choiceName(_ choice: String) -> String {
-    switch choice {
-    case "dark": "深色"
-    case "light": "浅色"
-    case "auto": "自动"
-    case "panel": "整窗"
-    case "main_row": "主行"
-    case "top": "固定在上"
-    case "bar": "粗条"
-    case "line": "细线"
-    case "dot": "圆点"
-    case "none": "无"
-    case "rounded": "圆角"
-    case "square": "直角"
-    case "space": "空白"
-    case "apostrophe": "撇号"
-    case "invert": "反色"
-    case "underline": "下划线"
-    case "dashed": "虚线框"
-    case "solid": "无虚线"
+  private static let optionalColorKeys: Set<String> = [
+    "colors/preedit", "colors/divider", "colors/connector", "colors/chip_border", "colors/card_border",
+  ]
+
+  private static func fallbackColor(theme: NovaTheme, key: String) -> NSColor {
+    switch key {
+    case "colors/preedit": return theme.color(NOVA_COLOR_PREEDIT)
+    case "colors/divider": return theme.color(NOVA_COLOR_DIVIDER)
+    case "colors/connector": return theme.color(NOVA_COLOR_CONNECTOR)
+    case "colors/chip_border": return theme.color(NOVA_COLOR_CHIP_BORDER)
+    case "colors/card_border": return theme.color(NOVA_COLOR_CARD_BORDER)
+    default: return .black
+    }
+  }
+
+  private static func choiceName(key: String, choice: String) -> String {
+    switch (key, choice) {
+    case ("layout/mode", "segmented"): "分词"
+    case ("layout/mode", "classic"): "经典"
+    case ("layout/mode", "horizontal"): "横轴"
+    case ("layout/mode", "input_box"): "输入框"
+    case ("layout/candidate_direction", "vertical"): "竖排"
+    case ("layout/candidate_direction", "horizontal"): "横排"
+    case ("style/candidate_container", "pills"): "胶囊"
+    case ("style/candidate_container", "card"): "卡片"
+    case ("style/highlight", "fill"): "实底"
+    case ("style/highlight", "indicator"): "指示条"
+    case ("style/highlight", "border"): "边框"
+    case ("style/highlight", "text"): "字色"
+    case ("style/label_format", "plain"): "数字"
+    case ("style/label_format", "dot"): "带点"
+    case ("style/chip_fill", "solid"): "实底"
+    case ("style/chip_fill", "tint"): "淡色"
+    case (_, "dark"): "深色"
+    case (_, "light"): "浅色"
+    case (_, "auto"): "自动"
+    case (_, "panel"): "整窗"
+    case (_, "main_row"): "主行"
+    case (_, "top"): "固定在上"
+    case (_, "bar"): "粗条"
+    case (_, "line"): "细线"
+    case (_, "dot"): "圆点"
+    case (_, "none"): "无"
+    case (_, "rounded"): "圆角"
+    case (_, "square"): "直角"
+    case (_, "space"): "空白"
+    case (_, "apostrophe"): "撇号"
+    case (_, "invert"): "反色"
+    case (_, "underline"): "下划线"
+    case (_, "dashed"): "虚线框"
+    case (_, "solid"): "无虚线"
     default: choice
     }
   }

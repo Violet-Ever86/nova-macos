@@ -58,6 +58,8 @@ local function func(key, env)
     local code = key.keycode
     local is_ps = ctx:get_property("nova_layout_type") == "phonoshape"
     local ctx_mode = ctx:get_property("nova_ctx_mode") or "zh"
+    local box_mode = ctx:get_property("nova_input_box") == "1"
+    local has_pending = (ctx:get_property("nova_pending_prefix") or "") ~= ""
     -- 非组词态下记录空格/标点隔断标记与数字后置状态；英文散文/代码语境下输出半角标点而不污染中文句（如「我用 Figma。」）。
     if ctx.input == "" then
         local prev_after_dig = (ctx:get_property("nova_after_digit") or "") == "1"
@@ -77,7 +79,7 @@ local function func(key, env)
         elseif not ((code >= 0x61 and code <= 0x7a) or (code >= 0x41 and code <= 0x5a)) then
             ctx:set_property("nova_after_digit", "")
         end
-        if is_ps and not ctx:get_option("ascii_mode") and not ctx:get_option("ascii_punct")
+        if is_ps and not (box_mode and has_pending) and not ctx:get_option("ascii_mode") and not ctx:get_option("ascii_punct")
            and code >= 0x21 and code <= 0x7e
            and not ((code >= 0x61 and code <= 0x7a) or (code >= 0x41 and code <= 0x5a) or (code >= 0x30 and code <= 0x39)) then
             local pch = string.char(code)
@@ -141,7 +143,7 @@ local function func(key, env)
             ctx.input = ctx.input .. ch
             return 1
         end
-        if is_ps and ctx_mode == "code" and not ctx:get_option("ascii_punct")
+        if not box_mode and is_ps and ctx_mode == "code" and not ctx:get_option("ascii_punct")
            and ch:match("^[%[%]%(%){};,=&|!><*/?:\"'~`^%%\\]$") then
             ctx:commit()
             env.engine:commit_text(ch)
@@ -151,10 +153,12 @@ local function func(key, env)
         return 2
     end
     if (code >= 0x61 and code <= 0x7a) or (code >= 0x41 and code <= 0x5a) then return 2 end
-    -- 光标在输入中间时不管。
-    if (ctx:get_property("nova_cursor") or "") ~= "" then return 2 end
+    -- 光标在输入中间时不管（输入框形态下聚焦词块也放行）。
+    if (ctx:get_property("nova_cursor") or "") ~= ""
+       or (box_mode and (tonumber(ctx:get_property("nova_ps_focus") or "") or 0) > 0) then return 2 end
     -- 0 不是选备选的编号（1～9 才是），原来输入中按 0 什么都不做：和没有编号的数字一样原样接上。
-    if ch == "0" and ctx.input:match("^%a+$") then
+    -- 输入框模式下数字由 nova_pending_punctuation 留框暂存，不在这里抢走 0。
+    if not box_mode and ch == "0" and ctx.input:match("^%a+$") then
         local typed = typed_letters(ctx)
         if typed then
             enter_raw(ctx, typed .. ch)
@@ -173,7 +177,7 @@ local function func(key, env)
         end
     end
     -- Windows 盘符（C:\Users\...）：单大写字母接 : 转原样输出并切入 code 态，避免冒号与反斜杠变全角。
-    if is_ps and not ctx:get_option("ascii_punct") and ch == ":" and ctx.input:match("^[A-Z]$") then
+    if not box_mode and is_ps and not ctx:get_option("ascii_punct") and ch == ":" and ctx.input:match("^[A-Z]$") then
         ctx:commit()
         env.engine:commit_text(":")
         ctx:set_property("nova_last_punct", ":")
@@ -181,7 +185,7 @@ local function func(key, env)
         return 1
     end
     -- 英文散文/代码语境下组词末尾按标点：先提交当前英文词（或带空格英文词），再原样输出半角 ASCII 标点。
-    if is_ps and not ctx:get_option("ascii_punct") and ctx.input:match("^[A-Za-z'][A-Za-z0-9'.-]*$")
+    if not box_mode and is_ps and not ctx:get_option("ascii_punct") and ctx.input:match("^[A-Za-z'][A-Za-z0-9'.-]*$")
        and (ctx_mode == "code" or (ctx_mode == "en_prose" and ch:match("^[.,:;!?\"'()%-]$"))
             or (ch == "/" and (ctx:get_property("nova_after_digit") or "") == "1")) then
         -- 保留英文散文撇号缩略词（let's / don't）；code 态单引号作为字符串闭合引号直接提交输出 ASCII。

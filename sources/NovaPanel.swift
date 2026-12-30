@@ -46,17 +46,42 @@ final class NovaView: NSView {
     addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .mouseEnteredAndExited, .mouseMoved, .inVisibleRect], owner: self, userInfo: nil))
   }
 
+  private static func isBoxReplaced(_ role: Int32, by replaces: UInt32) -> Bool {
+    guard replaces != 0 else { return false }
+    switch role {
+    case Int32(NOVA_BOX_ROLE_PREEDIT_BG.rawValue):
+      return (replaces & UInt32(NOVA_SKIN_REPLACE_PREEDIT)) != 0
+    case Int32(NOVA_BOX_ROLE_CANDIDATE_CARD.rawValue), Int32(NOVA_BOX_ROLE_ALT_CELL.rawValue):
+      return (replaces & UInt32(NOVA_SKIN_REPLACE_CANDIDATES)) != 0
+    case Int32(NOVA_BOX_ROLE_CHIP_BLUE.rawValue):
+      return (replaces & UInt32(NOVA_SKIN_REPLACE_CHIP_BLUE)) != 0
+    case Int32(NOVA_BOX_ROLE_CHIP_PURPLE.rawValue):
+      return (replaces & UInt32(NOVA_SKIN_REPLACE_CHIP_PURPLE)) != 0
+    case Int32(NOVA_BOX_ROLE_CHIP_ORANGE.rawValue):
+      return (replaces & UInt32(NOVA_SKIN_REPLACE_CHIP_ORANGE)) != 0
+    case Int32(NOVA_BOX_ROLE_CHIP_GREEN.rawValue):
+      return (replaces & UInt32(NOVA_SKIN_REPLACE_CHIP_GREEN)) != 0
+    case Int32(NOVA_BOX_ROLE_CHIP_FOCUS.rawValue):
+      return (replaces & UInt32(NOVA_SKIN_REPLACE_CHIP_FOCUS)) != 0
+    default:
+      return false
+    }
+  }
+
   override func draw(_ dirtyRect: NSRect) {
     guard let layout = layoutResult else { return }
     guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+    let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    let replaces = skinLayout?.replaces ?? 0
     ctx.saveGState()
     ctx.translateBy(x: contentOrigin.x, y: contentOrigin.y)
-    if let skin = skinLayout {
-      skin.draw(in: ctx, contentOrigin: contentOrigin, backingScale: window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
-    } else if let backdrop = layout.backdropRect {
+    // 1) zLayer 0：皮肤背景与外框九宫格；未被外框接管时绘制矢量底板。
+    skinLayout?.draw(zLayer: NOVA_SKIN_Z_PANEL_BG, in: ctx, contentOrigin: contentOrigin, backingScale: backingScale)
+    if (replaces & UInt32(NOVA_SKIN_REPLACE_BACKDROP)) == 0, let backdrop = layout.backdropRect {
       layout.style.color(NOVA_COLOR_CARD).setFill()
       NSBezierPath(roundedRect: backdrop, xRadius: layout.cornerRadius, yRadius: layout.cornerRadius).fill()
     }
+    // 2) 词块连接线与树分支线。
     for link in layout.links {
       link.color.setFill()
       link.rect.fill()
@@ -64,10 +89,32 @@ final class NovaView: NSView {
     layout.style.color(NOVA_COLOR_BRANCH).setStroke()
     layout.branches.lineWidth = 1
     layout.branches.stroke()
-    for box in layout.boxes {
-      (box.token == NOVA_COLOR_ALT_FILL && box.rect == hovered?.rect ? layout.style.color(NOVA_COLOR_ALT_HOVER) : box.color).setFill()
+    // 3) zLayer 1：编码行、候选区与单词块九宫格部件皮肤。
+    skinLayout?.draw(zLayer: NOVA_SKIN_Z_COMPONENT_BG, in: ctx, contentOrigin: contentOrigin, backingScale: backingScale)
+    // 4) 低透明语义底块（style/chip_fill: tint）。
+    for box in layout.tintBoxes {
+      box.color.withAlphaComponent(0.16).setFill()
       NSBezierPath(roundedRect: box.rect, xRadius: box.radius, yRadius: box.radius).fill()
     }
+    // 5) 矢量实底块（按 replaces 抑制已被皮肤接管的角色；悬停 ALT_FILL 优先保留高亮）。
+    for box in layout.boxes {
+      let isHovered = box.token == NOVA_COLOR_ALT_FILL && box.rect == hovered?.rect
+      if !isHovered && Self.isBoxReplaced(box.role, by: replaces) { continue }
+      (isHovered ? layout.style.color(NOVA_COLOR_ALT_HOVER) : box.color).setFill()
+      NSBezierPath(roundedRect: box.rect, xRadius: box.radius, yRadius: box.radius).fill()
+    }
+    // 6) 矢量描边（内缩 width / 2，避免外溢裁切）。
+    for stroke in layout.strokes where stroke.width > 0 {
+      let half = stroke.width / 2
+      let insetRect = stroke.rect.insetBy(dx: half, dy: half)
+      guard insetRect.width > 0 && insetRect.height > 0 else { continue }
+      let radius = max(0, stroke.radius - half)
+      stroke.color.setStroke()
+      let path = NSBezierPath(roundedRect: insetRect, xRadius: radius, yRadius: radius)
+      path.lineWidth = stroke.width
+      path.stroke()
+    }
+    // 7) 文本绘制。
     let checkMissing = !NovaFontSupport.hasNotifiedMissingGlyph
     var foundMissing = false
     for run in layout.runs {
@@ -77,6 +124,8 @@ final class NovaView: NSView {
       // 不带 usesLineFragmentOrigin 时，原点就是基线，字体回退不会让行之间错位。
       run.string.draw(with: NSRect(x: run.x, y: run.baseline, width: layout.size.width, height: 0), options: [])
     }
+    // 8) zLayer 2：前景皮肤装饰。
+    skinLayout?.draw(zLayer: NOVA_SKIN_Z_PANEL_FG, in: ctx, contentOrigin: contentOrigin, backingScale: backingScale)
     if foundMissing {
       DispatchQueue.main.async { NovaFontSupport.notifyMissingGlyphIfNeeded() }
     }
@@ -378,7 +427,7 @@ private extension NovaPanel {
     let skinAsset = skinController.asset(for: style.theme.skinThemePath) { [weak self] in
       self?.handleSkinReady()
     }
-    let skinLayout = skinAsset?.arrange(regions: layout.regions)
+    let skinLayout = skinAsset?.arrange(regions: layout.regions, chips: layout.chipRegions)
 
     // 先按原始内容定位，再按屏幕工作区裁剪外扩边距，保证文字与点击热区始终不动。
     let origin = NSPoint(x: anchor.left, y: anchor.upward ? anchor.edgeY : anchor.edgeY - layout.size.height)

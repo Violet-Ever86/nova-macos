@@ -87,6 +87,7 @@ struct NovaManifest {
   fileprivate static func splitFlowItems(_ s: Substring) -> [Substring] {
     var items = [Substring]()
     var quote: Character?
+    var depth = 0
     var start = s.startIndex
     var idx = s.startIndex
     while idx < s.endIndex {
@@ -95,7 +96,11 @@ struct NovaManifest {
         if c == q { quote = nil }
       } else if c == "\"" || c == "'" {
         quote = c
-      } else if c == "," {
+      } else if c == "[" || c == "{" {
+        depth += 1
+      } else if c == "]" || c == "}" {
+        if depth > 0 { depth -= 1 }
+      } else if c == "," && depth == 0 {
         items.append(s[start..<idx])
         start = s.index(after: idx)
       }
@@ -313,11 +318,12 @@ struct NovaPluginCheck {
       "card_radius", "chip_radius", "chip_padding", "connector", "branch",
       "divider", "syllable_separator", "selected_char", "preview_alt",
       "candidate_container", "highlight", "label_format",
+      "chip_border", "chip_fill", "card_border",
     ],
     "colors": [
       "blue", "purple", "orange", "green", "chip_text", "focus", "focus_text",
       "alt_fill", "alt_hover", "card", "text", "dim", "share", "branch",
-      "preedit", "divider", "connector",
+      "preedit", "divider", "connector", "chip_border", "card_border",
     ],
   ]
   static let themeMaxBytes = 65536
@@ -335,6 +341,11 @@ struct NovaPluginCheck {
   static let skinModes: Set<String> = ["start", "center", "end", "repeat", "space-between", "stretch"]
   static let skinSideModes: Set<String> = ["start", "center", "end"]
   static let skinAvoids: Set<String> = ["none", "left", "right", "top", "bottom"]
+  static let skinComponentSlots: Set<String> = [
+    "preedit_skin", "candidates_skin", "chip_skin",
+    "chip_blue_skin", "chip_purple_skin", "chip_orange_skin", "chip_green_skin", "chip_focus_skin",
+  ]
+  static let skinComponentSlotKeys: Set<String> = ["image", "slice", "padding", "opacity"]
   static let keymapNoModKeys: Set<String> = [
     "left", "right", "up", "down",
     "home", "end",
@@ -924,9 +935,11 @@ struct NovaPluginCheck {
     var inDecorations = false
     var seen = Set<String>()
     var hasVersion = false
+    var skinVersion = 1
     var frameName = ""
     var sliceVals: [Int]? = nil
     var rawDecorations = [String]()
+    var rawSlots = [String: String]()
     var tooManyDecos = false
     var badDecoFmt = false
     for line in lines {
@@ -964,8 +977,12 @@ struct NovaPluginCheck {
       }
       seen.insert(canonical)
       if key == "version" {
-        if Self.parseSkinInt(val, 1, 1) == nil { errors.append("skin.yaml 的 version 必须为 1") }
-        else { hasVersion = true }
+        if let v = Self.parseSkinInt(val, 1, 2) {
+          skinVersion = v
+          hasVersion = true
+        } else {
+          errors.append("skin.yaml 的 version 必须为 1 或 2")
+        }
       } else if key == "wrap" {
         let sv = NovaManifest.scalar(val[...])
         if sv != "panel" && sv != "main_row" { errors.append("skin.yaml 的 wrap 只能是 panel 或 main_row") }
@@ -998,15 +1015,32 @@ struct NovaPluginCheck {
       } else if key == "decorations" {
         if val.isEmpty { inDecorations = true }
         else if val != "[]" { errors.append("skin.yaml 的 decorations 格式不对") }
+      } else if Self.skinComponentSlots.contains(key) {
+        rawSlots[key] = val
       } else {
         errors.append("skin.yaml 含有未知字段：\(key)")
       }
     }
     if !hasVersion { errors.append("skin.yaml 缺少 version") }
-    if frameName.isEmpty { errors.append("skin.yaml 缺少 frame") }
-    if sliceVals == nil { errors.append("skin.yaml 缺少 slice") }
+    let hasFrame = !frameName.isEmpty
+    let hasSlice = sliceVals != nil
+    if skinVersion == 1 {
+      if !rawSlots.isEmpty {
+        errors.append("skin.yaml 的部件皮肤槽位需要 version: 2")
+      }
+      if !hasFrame { errors.append("skin.yaml 缺少 frame") }
+      if !hasSlice { errors.append("skin.yaml 缺少 slice") }
+    } else {
+      if hasFrame != hasSlice {
+        errors.append("skin.yaml 的 frame 与 slice 必须同时指定")
+      }
+      if !hasFrame && rawSlots.isEmpty {
+        errors.append("skin.yaml 的 version 2 至少需要 frame 或一个部件皮肤槽位")
+      }
+    }
 
     var decoDims = [(String, Int)]()
+    var slotSlices = [(String, String, [Int])]()
     var missingReported = Set<String>()
     var decoDimErr = false
     for rawItem in rawDecorations {
@@ -1060,6 +1094,44 @@ struct NovaPluginCheck {
       }
     }
 
+    if skinVersion == 2 {
+      for slot in rawSlots.keys.sorted() {
+        let rawVal = rawSlots[slot]!
+        guard let m = Self.parseSkinInlineMap(rawVal) else {
+          errors.append("skin.yaml 的 \(slot) 格式不对")
+          continue
+        }
+        for sk in m.keys.sorted() where !Self.skinComponentSlotKeys.contains(sk) {
+          errors.append("skin.yaml 的 \(slot) 含有未知字段：\(sk)")
+        }
+        let img = m["image"] ?? ""
+        if !Self.isPngName(img) {
+          errors.append("skin.yaml 的 \(slot) 缺少合法 PNG 图片")
+        } else {
+          referenced.insert(img)
+          if files[img] == nil && !missingReported.contains(img) {
+            errors.append("skin.yaml 引用的图片不在插件里：\(img)")
+            missingReported.insert(img)
+          }
+        }
+        var svOut: [Int]? = nil
+        if let rawSlice = m["slice"], let sv = Self.parseSkinInsets(rawSlice, Self.skinMaxEdge) {
+          svOut = sv
+        } else {
+          errors.append("skin.yaml 的 \(slot) 的 slice 应为 4 个 0 到 2048 的整数")
+        }
+        if let rawPad = m["padding"], Self.parseSkinInsets(rawPad, 256) == nil {
+          errors.append("skin.yaml 的 \(slot) 的 padding 应为 4 个 0 到 256 的整数")
+        }
+        if let rawOp = m["opacity"], Self.parseSkinInt(rawOp, 0, 100) == nil {
+          errors.append("skin.yaml 的 \(slot) 的 opacity 应为 0 到 100 的整数")
+        }
+        if Self.isPngName(img), let sv = svOut {
+          slotSlices.append((slot, img, sv))
+        }
+      }
+    }
+
     if !frameName.isEmpty && files[frameName] == nil && !missingReported.contains(frameName) {
       errors.append("skin.yaml 引用的图片不在插件里：\(frameName)")
       missingReported.insert(frameName)
@@ -1086,6 +1158,12 @@ struct NovaPluginCheck {
     if let fsz = pngSizes[frameName], let sv = sliceVals {
       if sv[0] + sv[2] >= fsz.0 || sv[1] + sv[3] >= fsz.1 {
         errors.append("skin.yaml 的 slice 超出框体图片尺寸")
+      }
+    }
+    for (slot, img, sv) in slotSlices {
+      guard let isz = pngSizes[img] else { continue }
+      if sv[0] + sv[2] >= isz.0 || sv[1] + sv[3] >= isz.1 {
+        errors.append("skin.yaml 的 \(slot) 的 slice 超出图片尺寸")
       }
     }
     for (img, dw) in decoDims {
