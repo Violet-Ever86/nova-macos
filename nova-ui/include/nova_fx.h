@@ -15,6 +15,7 @@ extern "C" {
 #endif
 
 #define NOVA_FX_VERSION 1
+#define NOVA_FX_FOCUS_VERSION 1
 #define NOVA_FX_MAX_BYTES (4u * 1024u * 1024u)
 #define NOVA_FX_MAX_EDGE 4096
 #define NOVA_FX_MAX_PIXELS 4194304
@@ -23,7 +24,10 @@ extern "C" {
 typedef enum {
   NOVA_FX_BACKGROUND = 0, /* fill the content panel, optional aspect-preserving crop */
   NOVA_FX_LEFT,           /* dock outside the text, fit to the panel height */
-  NOVA_FX_RIGHT
+  NOVA_FX_RIGHT,
+  NOVA_FX_STAMP,          /* replay on the newly selected box */
+  NOVA_FX_GLIDE,          /* stretch towards the selected box */
+  NOVA_FX_FLIGHT          /* sprite follows the top corner along an arc */
 } NovaFxAnchor;
 
 typedef struct NovaFx NovaFx;
@@ -50,6 +54,17 @@ NovaFx* nova_fx_open(const uint8_t* bytes, size_t size, NovaFxInfo* info);
 void nova_fx_free(NovaFx* fx);
 /* Pure function. The host stops scheduling frames while hidden. */
 int nova_fx_sample(const NovaFx* fx, const NovaFxScene* scene, NovaFxFrame* out);
+
+/* One zero-initialized state per view, separate from the immutable asset.
+ * Clear on hide or replacement. No focus returns 0 and clears the state.
+ * reduced_motion selects the resting pose without a timer. */
+typedef struct {
+  NovaUIRect from, to;
+  uint64_t changed_ms, last_ms;
+  int active;
+} NovaFxFocus;
+int nova_fx_focus_sample(const NovaFx* fx, NovaFxFocus* state, const NovaFxScene* scene,
+                         const NovaUIRect* focus, int reduced_motion, NovaFxFrame* out);
 
 #ifdef __cplusplus
 }

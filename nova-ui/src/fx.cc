@@ -12,7 +12,7 @@
 struct NovaFx {
   NovaFxAnchor anchor = NOVA_FX_BACKGROUND;
   int columns = 0, width = 0, tile_w = 0, tile_h = 0;
-  int plays = 0, idle_from = 0, idle_ms = 0, cover = -1;
+  int plays = 0, idle_from = 0, idle_ms = 0, cover = -1, travel_ms = 0;
   std::vector<uint32_t> ends;
 };
 
@@ -44,7 +44,7 @@ bool Parse(View header, NovaFx& fx) {
   constexpr View magic = "NOVAFX 1\n";
   if (header.substr(0, magic.size()) != magic) return false;
   header.remove_prefix(magic.size());
-  constexpr View keys[] = {"anchor", "columns", "durations", "width", "plays", "idle_from", "idle_ms", "cover"};
+  constexpr View keys[] = {"anchor", "columns", "durations", "width", "plays", "idle_from", "idle_ms", "cover", "travel_ms"};
   unsigned seen = 0;
   while (!header.empty()) {
     const auto end = header.find('\n');
@@ -64,6 +64,9 @@ bool Parse(View header, NovaFx& fx) {
         if (value == "background") fx.anchor = NOVA_FX_BACKGROUND;
         else if (value == "left") fx.anchor = NOVA_FX_LEFT;
         else if (value == "right") fx.anchor = NOVA_FX_RIGHT;
+        else if (value == "stamp") fx.anchor = NOVA_FX_STAMP;
+        else if (value == "glide") fx.anchor = NOVA_FX_GLIDE;
+        else if (value == "flight") fx.anchor = NOVA_FX_FLIGHT;
         else return false;
         break;
       case 1: if (!Number(value, 1, NOVA_FX_MAX_FRAMES, fx.columns)) return false; break;
@@ -73,11 +76,17 @@ bool Parse(View header, NovaFx& fx) {
       case 5: if (!Number(value, 1, NOVA_FX_MAX_FRAMES, fx.idle_from)) return false; break;
       case 6: if (!Number(value, 100, 60000, fx.idle_ms)) return false; break;
       case 7: if (!Number(value, 0, 100, fx.cover)) return false; break;
+      case 8: if (!Number(value, 80, 1200, fx.travel_ms)) return false; break;
     }
   }
   if ((seen & 7u) != 7u || fx.columns > int(fx.ends.size())) return false;
   if (fx.cover >= 0 && fx.anchor != NOVA_FX_BACKGROUND) return false;
-  if ((fx.anchor == NOVA_FX_BACKGROUND) != (fx.width == 0)) return false;
+  const bool sized = fx.anchor == NOVA_FX_RIGHT || fx.anchor == NOVA_FX_LEFT || fx.anchor == NOVA_FX_FLIGHT;
+  if (sized != (fx.width > 0)) return false;
+  if (fx.anchor >= NOVA_FX_STAMP && fx.idle_from) return false;
+  if (fx.anchor == NOVA_FX_GLIDE || fx.anchor == NOVA_FX_FLIGHT) {
+    if (!fx.travel_ms) fx.travel_ms = fx.anchor == NOVA_FX_GLIDE ? 300 : 440;
+  } else if (fx.travel_ms) return false;
   return (fx.idle_from == 0) == (fx.idle_ms == 0) && fx.idle_from < int(fx.ends.size()) &&
          !(fx.idle_from && fx.plays);
 }
@@ -139,6 +148,63 @@ int Tile(const NovaFx& fx, const NovaFxScene& scene, uint32_t& next) {
   }
   return tile;
 }
+bool Valid(const NovaUIRect& r) {
+  return std::abs(r.x) <= 65536 && std::abs(r.y) <= 65536 && r.width > 0 && r.width <= 65536 &&
+         r.height > 0 && r.height <= 65536;
+}
+
+NovaUIRect Source(const NovaFx& fx, const NovaFxScene& scene, uint32_t& next) {
+  const int tile = Tile(fx, scene, next);
+  return {double(tile % fx.columns * fx.tile_w), double(tile / fx.columns * fx.tile_h),
+          double(fx.tile_w), double(fx.tile_h)};
+}
+
+bool Same(const NovaUIRect& a, const NovaUIRect& b) {
+  return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+NovaUIRect Fit(const NovaUIRect& p, NovaUIRect r) {
+  r.width = std::min(r.width, p.width);
+  r.height = std::min(r.height, p.height);
+  r.x = std::clamp(r.x, p.x, p.x + (p.width - r.width));
+  r.y = std::clamp(r.y, p.y, p.y + (p.height - r.height));
+  return r;
+}
+
+NovaUIRect Destination(const NovaFx& fx, const NovaUIRect& p, const NovaUIRect& box) {
+  if (fx.anchor != NOVA_FX_FLIGHT) return Fit(p, box);
+  const double scale = std::min({double(fx.width) / fx.tile_w, 0.92 * box.height / fx.tile_h,
+                                 p.width / fx.tile_w, p.height / fx.tile_h});
+  const double w = fx.tile_w * scale, h = fx.tile_h * scale;
+  return Fit(p, {box.x + box.width - w * .52, box.y - h * .50, w, h});
+}
+
+NovaUIRect Pose(const NovaFx& fx, const NovaFxFocus& state, const NovaFxScene& scene) {
+  const auto& a = state.from;
+  const auto& b = state.to;
+  const auto age = scene.elapsed_ms - state.changed_ms;
+  if (age >= uint64_t(fx.travel_ms) || Same(a, b)) return b;
+  const double t = double(age) / fx.travel_ms;
+  const double smooth = t * t * (3 - 2 * t);
+  const auto blend = [](double u, double v, double f) { return u + (v - u) * f; };
+  NovaUIRect r{blend(a.x, b.x, smooth), blend(a.y, b.y, smooth),
+               blend(a.width, b.width, smooth), blend(a.height, b.height, smooth)};
+  if (fx.anchor == NOVA_FX_FLIGHT) {
+    const double lift = std::min(.42 * r.height, .18 * std::hypot(b.x - a.x, b.y - a.y));
+    // A retarget may start near the top of the previous arc. Reuse the
+    // remaining headroom so rapid reversals cannot climb up the panel.
+    r.y = std::max(std::min(a.y, b.y - .42 * r.height), r.y - lift * 4 * t * (1 - t));
+  } else if (std::abs(a.y - b.y) < .45 * b.height) {
+    // Let the leading edge arrive first. Bound the tail on long jumps.
+    const double fast = 1 - (1 - t) * (1 - t) * (1 - t);
+    // The starting pose may itself be stretched by a previous transition.
+    const double room = std::max(0., b.width + 1.5 * b.height - r.width);
+    const double lead = std::min({std::abs(b.x - a.x) * (fast - smooth), b.height * 1.5, room});
+    if (b.x < a.x) r.x -= lead;
+    r.width += lead;
+  }
+  return Fit(scene.panel, r);
+}
 }  // namespace
 
 NovaFx* nova_fx_open(const uint8_t* bytes, size_t size, NovaFxInfo* info) {
@@ -168,13 +234,9 @@ void nova_fx_free(NovaFx* fx) { delete fx; }
 int nova_fx_sample(const NovaFx* fx, const NovaFxScene* scene, NovaFxFrame* out) {
   if (!out) return 0;
   *out = {};
-  if (!fx || !scene) return 0;
+  if (!fx || fx->anchor >= NOVA_FX_STAMP || !scene || !Valid(scene->panel)) return 0;
   const auto& p = scene->panel;
-  if (!std::isfinite(p.x) || !std::isfinite(p.y) || !(p.width > 0 && p.width <= 65536) ||
-      !(p.height > 0 && p.height <= 65536)) return 0;
-  const int tile = Tile(*fx, *scene, out->next_ms);
-  out->src = {double(tile % fx->columns * fx->tile_w), double(tile / fx->columns * fx->tile_h),
-              double(fx->tile_w), double(fx->tile_h)};
+  out->src = Source(*fx, *scene, out->next_ms);
   out->dst = p;
   if (fx->cover >= 0) {
     // Crop *within this tile* so a changing candidate count cannot distort
@@ -194,5 +256,37 @@ int nova_fx_sample(const NovaFx* fx, const NovaFxScene* scene, NovaFxFrame* out)
     out->dst = {fx->anchor == NOVA_FX_RIGHT ? p.x + p.width : p.x - w,
                 p.y + (p.height - h) / 2, w, h};
   }
+  return 1;
+}
+
+int nova_fx_focus_sample(const NovaFx* fx, NovaFxFocus* state, const NovaFxScene* scene,
+                         const NovaUIRect* focus, int reduced_motion, NovaFxFrame* out) {
+  if (!state || !out) return 0;
+  *out = {};
+  if (!fx || fx->anchor < NOVA_FX_STAMP || !scene || !Valid(scene->panel) || !focus || !Valid(*focus)) {
+    *state = {};
+    return 0;
+  }
+  const auto now = scene->elapsed_ms;
+  const auto target = Destination(*fx, scene->panel, *focus);
+  if (!state->active || reduced_motion || now < state->last_ms) {
+    *state = {target, target, now, now, 1};
+  } else if (!Same(state->to, target)) {
+    // Re-target from the current pose, not the last destination. A wrap
+    // across columns and rows snaps instead of obscuring unrelated words.
+    auto from = Fit(scene->panel, Pose(*fx, *state, *scene));
+    if (!fx->travel_ms || (std::abs(target.y - from.y) > .65 * target.height &&
+                            std::abs(target.x - from.x) > target.width))
+      from = target;
+    *state = {from, target, now, now, 1};
+  }
+  state->last_ms = now;
+  auto local = *scene;
+  local.elapsed_ms = reduced_motion ? (fx->plays ? UINT64_MAX : 0) : now - state->changed_ms;
+  out->src = Source(*fx, local, out->next_ms);
+  out->dst = Pose(*fx, *state, *scene);
+  if (reduced_motion) out->next_ms = 0;
+  else if (!Same(state->from, target) && local.elapsed_ms < uint64_t(fx->travel_ms))
+    out->next_ms = out->next_ms ? std::min(out->next_ms, 34u) : 34;
   return 1;
 }

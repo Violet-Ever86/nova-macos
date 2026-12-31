@@ -317,6 +317,8 @@ static void TestLayoutStatusAndEmpty() {
     CHECK(L.v->card);
     CHECK(L.v->run_count == 1);
     CHECK_STR(L.v->runs[0].text, "ab");
+    CHECK(!nova_ui_layout_focus_box(L.l));
+    CHECK(!nova_ui_layout_selected_char_box(L.l));
     CHECK_NEAR(L.v->runs[0].x, 10);
     CHECK_NEAR(L.v->runs[0].baseline, 10 + 23 / 2.0 + 15 * 0.38);  // rowHeight = ceil(22.5) = 23
     CHECK(L.v->runs[0].color == NOVA_COLOR_PRIMARY && L.v->runs[0].hl_start < 0);
@@ -387,6 +389,7 @@ static void TestLayoutTree() {
     CHECK(L.v->links[0].color == NOVA_COLOR_BLUE);
     // 焦点块用 FOCUS 底色，字是黑的
     CHECK(L.v->boxes[1].color == NOVA_COLOR_FOCUS);
+    CHECK(nova_ui_layout_focus_box(L.l) == L.v->boxes + 1);
     CHECK(L.Run("你好")->color == NOVA_COLOR_BLACK);
     CHECK(L.Run("我")->color == NOVA_COLOR_CHIP_TEXT);
     // 备选 cell：x = 词块 x + 16；第一行 y = 10 + 24 + 5
@@ -521,6 +524,7 @@ static void TestLayoutSelectedChar() {
     CHECK_NEAR(r.x, 10 + 8 + 10 - 1);  // 词块 x + 留白 + 「中」的宽
     CHECK_NEAR(r.width, 10 + 2);
     const NovaUIRun* chip = L.Run("中午");
+    CHECK(nova_ui_layout_selected_char_box(L.l) && nova_ui_layout_selected_char_box(L.l) != nova_ui_layout_focus_box(L.l));
     CHECK(chip && chip->hl_start == 1 && chip->hl_end == 2 && chip->hl_color == NOVA_COLOR_FOCUS &&
           chip->color == NOVA_COLOR_BLACK);
     int dashes = 0;
@@ -630,6 +634,15 @@ static void TestLayoutLetters() {
     CHECK_NEAR(L.v->boxes[0].rect.x, 10);
     CHECK_NEAR(L.v->boxes[0].rect.width, 4 * 8 + 16);
     CHECK(L.v->boxes[1].color == NOVA_COLOR_BLUE && L.v->boxes[2].color == NOVA_COLOR_FOCUS);
+    const auto* focus = nova_ui_layout_focus_box(L.l);
+    CHECK(focus && focus != L.v->boxes + 2 && focus->rect.height > 2);
+    CHECK(focus && focus->color == NOVA_COLOR_FOCUS && focus->rect.width > 2);
+    for (int i = 0; i < L.v->hit_count; ++i) {
+      auto hit = L.v->hits[i];
+      if (hit.action == NOVA_ACTION_FOCUS && hit.value == 1) {
+        CHECK(focus && focus->rect.x == hit.rect.x && focus->rect.y == hit.rect.y);
+      }
+    }
     CHECK_NEAR(L.v->boxes[1].rect.x, 18 + 1);
     CHECK_NEAR(L.v->boxes[1].rect.width, 2 * 8 - 2);
     CHECK_NEAR(L.v->boxes[1].rect.height, 2);
@@ -723,6 +736,7 @@ static void TestLayoutList() {
     CHECK_NEAR(L.v->hits[2].rect.width, 52);
     CHECK_NEAR(L.v->hits[1].rect.y - L.v->hits[0].rect.y, 23);
     CHECK(L.v->box_count == 1 && L.v->boxes[0].color == NOVA_COLOR_BLUE);
+    CHECK(nova_ui_layout_focus_box(L.l) == L.v->boxes);
     CHECK_NEAR(L.v->boxes[0].rect.y, L.v->hits[1].rect.y);
     CHECK_NEAR(L.v->boxes[0].radius, 6);
     // preedit 一行 23 + 6，候选从 10 + 29 开始

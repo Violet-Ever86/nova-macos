@@ -68,6 +68,63 @@ void Playback() {
   auto still = Open("NOVAFX 1\nanchor=background\ncolumns=1\ndurations=100\n\n" + Atlas());
   assert(nova_fx_sample(still.get(), &s, &f) && !f.next_ms && f.dst.width == 80);
 }
+void Focus() {
+  auto glide = Open("NOVAFX 1\nanchor=glide\ncolumns=1\ndurations=80\ntravel_ms=300\n\n" + Atlas());
+  auto stamp = Open("NOVAFX 1\nanchor=stamp\ncolumns=2\ndurations=55,60\nplays=1\n\n" + Atlas());
+  auto fly = Open("NOVAFX 1\nanchor=flight\nwidth=30\ncolumns=1\ndurations=40\n\n" + Atlas());
+  assert(glide && fly && stamp);
+  NovaFxScene scene{{0, 0, 320, 110}, 10, 0};
+  NovaFxFrame f{};
+  NovaFxFocus state{};
+  NovaUIRect a{5, 54, 45, 32}, b{102, 54, 64, 32};
+  auto draw = [&](const Handle& fx, const NovaUIRect* box, uint64_t t, int reduced = 0) {
+    scene.elapsed_ms = t;
+    return nova_fx_focus_sample(fx.get(), &state, &scene, box, reduced, &f);
+  };
+  assert(!nova_fx_sample(glide.get(), &scene, &f));
+  assert(draw(glide, &a, 10) && f.dst.x == 5 && !f.next_ms);
+  assert(draw(glide, &b, 30) && f.dst.x == 5 && f.next_ms);
+  assert(draw(glide, &b, 150) && f.dst.x > 5 && f.dst.x < 102 && f.dst.width > 64);
+  const auto mid = f.dst;
+  assert(draw(glide, &a, 150) && f.dst.x == mid.x && f.dst.width == mid.width);
+  assert(draw(glide, &a, 450) && f.dst.x == 5 && !f.next_ms);
+  assert(draw(glide, &b, 520, 1) && f.dst.x == b.x && !f.next_ms);
+  assert(!draw(glide, nullptr, 532) && !state.active && !f.next_ms);
+  // A new destination can arrive while the previous tail is still long.
+  // Reversing direction must retain continuity without accumulating stretch.
+  NovaUIRect far{244, 54, 64, 32};
+  for (int i = 0; i < 60; ++i) {
+    const uint64_t t = 600 + 34 * i;
+    const auto* box = i % 2 ? &far : &a;
+    assert(draw(glide, box, t));
+    assert(f.dst.width <= 64 + 1.5 * box->height);
+  }
+  assert(draw(glide, &far, 3000) && !f.next_ms && f.dst.width == far.width);
+  state = {};
+  assert(draw(stamp, &a, 1200) && f.src.x == 0 && f.next_ms == 55);
+  assert(draw(stamp, &a, 1255) && f.src.x == 30 && !f.next_ms);
+  assert(draw(stamp, &b, 1290) && f.src.x == 0 && f.dst.x == b.x);
+  assert(draw(stamp, &a, 1300, 1) && f.src.x == 30 && !f.next_ms);
+  state = {};
+  assert(draw(fly, &a, 1100));
+  const double top = f.dst.y;
+  assert(draw(fly, &b, 1150) && f.next_ms);
+  assert(draw(fly, &b, 1370) && f.dst.y < top && f.dst.y >= 0);
+  assert(draw(fly, &b, 1590) && f.dst.y == top && !f.next_ms);
+  for (int i = 0; i < 60; ++i) {
+    assert(draw(fly, i % 2 ? &far : &a, 1600 + 34 * i));
+    assert(f.dst.y >= top - .42 * f.dst.height);
+  }
+  assert(draw(fly, &b, 3650) && draw(fly, &b, 4100) && f.dst.y == top && !f.next_ms);
+  NovaUIRect wrapped{0, 1, 19, 25};
+  assert(draw(fly, &wrapped, 4110) && f.dst.y == 0 && !f.next_ms);
+  scene.panel.width = 4;
+  scene.panel.height = 6;
+  assert(draw(fly, &wrapped, 0) && f.dst.width <= 4 && f.dst.height <= 6);
+  assert(!Open("NOVAFX 1\nanchor=flight\ncolumns=1\ndurations=50\n\n" + Atlas()));
+  assert(!Open("NOVAFX 1\nanchor=stamp\ncolumns=1\ndurations=50\ntravel_ms=110\n\n" + Atlas()));
+  assert(!Open("NOVAFX 1\nanchor=glide\ncolumns=2\ndurations=50,50\nidle_ms=500\nidle_from=1\n\n" + Atlas()));
+}
 void Malformed() {
   for (auto extra : {"width=22", "cover=10", "code=x", "plays=-1", "idle_ms=500", "idle_from=1",
                      "idle_from=4\nidle_ms=100", "idle_from=2\nidle_ms=100\nplays=2"}) {
@@ -89,6 +146,7 @@ void Malformed() {
 
 int main() {
   Playback();
+  Focus();
   Malformed();
   std::puts("nova-ui effects passed");
 }

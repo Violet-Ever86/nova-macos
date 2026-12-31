@@ -323,6 +323,8 @@ class Layout {
   std::vector<int> box_roles_;
   std::vector<NovaUIStroke> strokes_;
   std::vector<NovaUIChipRegion> chip_regions_;
+  int focus_box_ = -1, selected_char_box_ = -1;
+  NovaUIBox focus_region_{};
   std::vector<NovaUIPathSeg> path_;
   std::vector<NovaUIHit> hits_;
   struct RunStore {
@@ -421,6 +423,10 @@ class Layout {
     const NovaUIColor tone_color = ToneColor(tone);
     const NovaUIBoxRole role = static_cast<NovaUIBoxRole>(NOVA_BOX_ROLE_CHIP_BLUE + static_cast<int>(tone));
     AddChipRegion(rect, block);
+    if (block->focused) {
+      focus_region_ = {rect.C(), s_.chip_radius, NOVA_COLOR_FOCUS};
+      focus_box_ = s_.chip_fill == NOVA_CHIP_FILL_SOLID ? static_cast<int>(boxes_.size()) : -1;
+    }
     if (s_.chip_fill == NOVA_CHIP_FILL_SOLID) {
       AddBox(boxes_, rect, s_.chip_radius, tone_color, role);
       *out_text_color = block->focused ? NOVA_COLOR_FOCUS_TEXT : NOVA_COLOR_CHIP_TEXT;
@@ -930,6 +936,7 @@ class Layout {
     }
     const double left = Width(text.substr(0, at), NOVA_FONT_BODY);
     const double width = Width(text.substr(0, end), NOVA_FONT_BODY) - left;
+    selected_char_box_ = static_cast<int>(boxes_.size());
     const bool solid_focus = (s_.chip_fill == NOVA_CHIP_FILL_SOLID);
     if (s_.selected_char_style == NOVA_SELECTED_CHAR_UNDERLINE) {
       AddBox(boxes_, {text_x + left, chip.MaxY() - 3, width, 2}, 1,
@@ -1503,6 +1510,9 @@ class Layout {
       NovaUIColor text_color = NOVA_COLOR_PRIMARY;
       NovaUIColor label_color = NOVA_COLOR_DIM;
       if (is_hl) {
+        // Geometry survives indicator, border and text-only highlights.
+        focus_region_ = {rect.C(), s_.chip_radius, NOVA_COLOR_BLUE};
+        focus_box_ = s_.highlight == NOVA_HIGHLIGHT_FILL ? static_cast<int>(boxes_.size()) : -1;
         EmitHighlight(rect, s_.chip_radius, horiz, NOVA_COLOR_CHIP_TEXT, &text_color, &label_color);
       }
       AddHit(rect, NOVA_ACTION_SELECT, static_cast<int>(index));
@@ -1673,6 +1683,20 @@ const NovaUILayoutView* nova_ui_layout_view(const NovaUILayout* layout) { return
 
 const NovaUIRegions* nova_ui_layout_regions(const NovaUILayout* layout) {
   return layout && layout->layout ? &layout->layout->regions_ : nullptr;
+}
+
+const NovaUIBox* nova_ui_layout_focus_box(const NovaUILayout* layout) {
+  if (!layout || !layout->layout) return nullptr;
+  const int index = layout->layout->focus_box_;
+  if (index >= 0 && index < layout->view.box_count) return &layout->view.boxes[index];
+  const auto& box = layout->layout->focus_region_;
+  return box.rect.width > 0 && box.rect.height > 0 ? &box : nullptr;
+}
+
+const NovaUIBox* nova_ui_layout_selected_char_box(const NovaUILayout* layout) {
+  if (!layout || !layout->layout) return nullptr;
+  const int index = layout->layout->selected_char_box_;
+  return index >= 0 && index < layout->view.box_count ? &layout->view.boxes[index] : nullptr;
 }
 
 const NovaUIChipRegion* nova_ui_layout_chips(const NovaUILayout* layout, int* count) {
