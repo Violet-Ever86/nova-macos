@@ -27,6 +27,10 @@ int main() {
   assert(spec.ops[0].args.size() == 6);
   assert(Parse(intro + "meter -512 512 1 512 128 1 0\nmeter 512 -512 512 1 1 0 1\nmeter 0 0 68 7 16 1 1", spec));
   assert(spec.ops[0].args[6] == 0 && spec.ops[1].args[6] == 1 && spec.ops[2].args[6] == 1);
+  assert(Parse(intro + "wave 84 86 51 7 32\nwave 84 86 51 7 32 8 11 2\r\n"
+      "wave 0 0 -512 1 1 1 4 1\nwave 512 512 512 128 256 128 32 128", spec));
+  assert(spec.ops[0].args.size() == 5 && spec.ops[1].args.size() == 8 &&
+         spec.ops[1].args[5] == 8 && spec.ops[1].args[6] == 11 && spec.ops[1].args[7] == 2);
   assert(Parse("NOVASTAGE 1\nheight 1\nemit 0 0 0 0 0 1 1\n", spec));
   const std::string wake = "wake -512 512 10 1 100 1 0 16777215";
   assert(Parse(intro + wake, spec));
@@ -58,6 +62,11 @@ int main() {
       "gather 1 1 0 0 1 1 0 50 2", "gather 1 1 0 0 1 1 1 50 1025",
       "gather 1 1 0 0 1 1 1 60001 1", "gather 1 3 0 0 1 1 1 50 1",
       "wave 0 -1 0 1 1", "wave 0 0 0 129 1", "wave 0 0 0 1 257",
+      "wave 84 86 51 7 32 8", "wave 84 86 51 7 32 8 11", "wave 84 86 51 7 32 8 11 2 1",
+      "wave 84 86 51 7 32 0 11 2", "wave 84 86 51 7 32 129 11 2",
+      "wave 84 86 51 7 32 8 3 2", "wave 84 86 51 7 32 8 33 2",
+      "wave 84 86 51 7 32 8 11 0", "wave 84 86 51 7 32 8 11 129",
+      "wave -1 86 51 7 32 8 11 2", "wave 84 86 51 0 32 8 11 2", "wave 84 86 51 7 257 8 11 2",
       "wake -513 0 100 8 500 6 0 0", "wake 0 513 100 8 500 6 0 0",
       "wake 0 0 9 8 500 6 0 0", "wake 0 0 301 8 500 6 0 0",
       "wake 0 0 100 0 500 6 0 0", "wake 0 0 100 65 500 6 0 0",

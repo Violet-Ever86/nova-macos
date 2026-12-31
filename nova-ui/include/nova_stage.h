@@ -81,7 +81,9 @@ inline bool Valid(const Op& op, Budget& budget) {
   if (a.size() < 5 || !In(a[0], 0, 512) || !In(a[1], 0, 512) || !Position(a[2]))
     return false;
   if (op.name == "wave")
-    return a.size() == 5 && In(a[3], 1, 128) && In(a[4], 1, 256);
+    return In(a[3], 1, 128) && In(a[4], 1, 256) &&
+           (a.size() == 5 || (a.size() == 8 && In(a[5], 1, 128) &&
+                              In(a[6], 4, 32) && In(a[7], 1, 128)));
   if (op.name == "emit") {
     if (budget.emitter) return false;
     budget.emitter = true;

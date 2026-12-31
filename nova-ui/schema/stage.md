@@ -20,7 +20,7 @@ meter 0 72 96 6 16 1
 | image | layer align x y w h | 以目标宽高绘制图片，可横向平铺 |
 | blink | layer align x y w h periodMs durationMs | 周期性显示一张叠图，时长不超过周期 |
 | gather | layer align x y w h threshold durationMs count | 首次达到阈值聚合为目标图，本次输入持续保留 |
-| wave | left right y amplitude speed | 自适应宽度的连续波形 |
+| wave | left right y amplitude speed [notes size perNote] | 自适应宽度的连续波形，可随键入让粒子逐个聚合成音符 |
 | sparkle | left right y h count | 区域闪光 |
 | ripple | left right y h count | 水平波纹 |
 | emit | left right y rate extra cap speed | 每秒常驻数量 0–20，逐键增加 0 或 1，滚动一秒上限 1–32 且不低于常驻数量 |
@@ -29,6 +29,16 @@ meter 0 72 96 6 16 1
 | wake | dx dy widthPercent height durationMs count colorA colorB | 键入时在正在输入的主词块下方扩散粒子涟漪，每份附件最多一条 |
 
 除 wake 外，坐标以外框左上角为原点。x、y 为 −512 至 512，left、right 为 0–512，w、h 为 1–512。align 的 0、1、2 表示左对齐、居中、右对齐，3 仅用于 image 平铺。layer 为 1–16，精确引用已在静态皮肤和清单登记的 `layer-N.png`。时长和周期为 50–60000 毫秒。threshold、steps、radius、amplitude 为 1–128，speed 为 1–256。gather、sparkle、ripple 的 count 为 1–1024，整份附件所有指令的 count 合计最多 2048。
+
+### 波形上的音符
+
+`wave 84 86 51 7 32` 只绘制波形。可选的 `notes size perNote` 必须同时提供。`notes` 指定总进度份数，每累计 `perNote` 次键入完成一份，粒子用约 450 毫秒聚合成形。两个参数的取值范围均为 1–128。音符期望高度 `size` 为 4–32 个逻辑像素。旧版解析器只接受五个参数。
+
+每次输入开始时，渲染器预先随机生成一组总权重为 `notes` 的排列。权重 1 表示单音符，权重 2 表示连梁双音符。初始窗口越窄，越倾向于生成双音符。单音符随机采用四分、八分或十六分音符。双音符始终占两份，第一份显示左侧符头，第二份补上右侧符头和连梁。连梁可以上扬或下倾，采用单梁或双梁，搭配空心或实心符头。
+
+例如 `wave 84 86 51 7 13 8 11 2` 每两次键入完成一份。若随机排列为 `112121`，六组音符合计八份，依次在第 2、4、8、10、14、16 键完成。其中两组双音符分别在第 6、12 键先出现左侧符头。
+
+音符从左向右出现，随波形起伏并独立浮动。窗口宽度变化只调整布局，分组和进度保持不变。达到 `notes × perNote` 次键入后保留全部音符，直到输入窗口隐藏才重置。
 
 ### 进度指示位置
 
