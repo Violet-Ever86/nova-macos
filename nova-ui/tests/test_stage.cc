@@ -31,6 +31,10 @@ int main() {
       "wave 0 0 -512 1 1 1 4 1\nwave 512 512 512 128 256 128 32 128", spec));
   assert(spec.ops[0].args.size() == 5 && spec.ops[1].args.size() == 8 &&
          spec.ops[1].args[5] == 8 && spec.ops[1].args[6] == 11 && spec.ops[1].args[7] == 2);
+  assert(Parse(intro + "sparkle 0 0 0 1 1024\nripple 0 0 0 1 1024\npulse 61 45 25 510\n"
+      "halo -512 512 1 50 1 2\nhalo 512 -512 128 60000 99 100\nhalo 61 45 25 1400 32 92", spec));
+  assert(spec.ops.size() == 6 && spec.ops[2].args.size() == 4 && !nova_stage::UsesLayer(spec.ops[5]));
+  assert(spec.ops[5].args.size() == 6 && spec.ops[5].args[4] == 32 && spec.ops[5].args[5] == 92);
   assert(Parse("NOVASTAGE 1\nheight 1\nemit 0 0 0 0 0 1 1\n", spec));
   const std::string wake = "wake -512 512 10 1 100 1 0 16777215";
   assert(Parse(intro + wake, spec));
@@ -56,6 +60,12 @@ int main() {
       "", "\npulse 0 0 1 50", "pulse 0 0 1 50 #", "pulse\t0 0 1 50",
       "pulse 0 0 1.0 50", "pulse 0 0 1 2147483648", "pulse -2147483649 0 1 50",
       "pulse 513 0 1 50", "pulse 0 0 0 50", "pulse 0 0 1 49", "pulse 0 0 1 50 1",
+      "halo 61 45 25 1400 32", "halo 61 45 25 1400 32 92 0",
+      "halo -513 45 25 1400 32 92", "halo 61 513 25 1400 32 92",
+      "halo 61 45 0 1400 32 92", "halo 61 45 129 1400 32 92",
+      "halo 61 45 25 49 32 92", "halo 61 45 25 60001 32 92",
+      "halo 61 45 25 1400 0 92", "halo 61 45 25 1400 32 101",
+      "halo 61 45 25 1400 32 32", "halo 61 45 25 1400 92 32",
       "image 0 0 0 0 1 1", "image 17 0 0 0 1 1", "image 1 4 0 0 1 1",
       "image 1 0 0 0 0 1", "image 1 0 0 0 1", "image 1 0 0 0 1 513",
       "blink 1 3 0 0 1 1 100 50", "blink 1 1 0 0 1 1 100 101",

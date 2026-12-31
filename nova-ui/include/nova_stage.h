@@ -65,6 +65,9 @@ inline bool Valid(const Op& op, Budget& budget) {
   }
   if (op.name == "pulse")
     return a.size() == 4 && Position(a[0]) && Position(a[1]) && In(a[2], 1, 128) && Time(a[3]);
+  if (op.name == "halo")
+    return a.size() == 6 && Position(a[0]) && Position(a[1]) && In(a[2], 1, 128) &&
+           Time(a[3]) && 1 <= a[4] && a[4] < a[5] && a[5] <= 100;
   if (op.name == "meter")
     return (a.size() == 6 || (a.size() == 7 && In(a[6], 0, 1))) &&
            Position(a[0]) && Position(a[1]) && Size(a[2]) && Size(a[3]) &&

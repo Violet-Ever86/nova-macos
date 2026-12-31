@@ -25,10 +25,17 @@ meter 0 72 96 6 16 1
 | ripple | left right y h count | 水平波纹 |
 | emit | left right y rate extra cap speed | 每秒常驻数量 0–20，逐键增加 0 或 1，滚动一秒上限 1–32 且不低于常驻数量 |
 | pulse | x y radius durationMs | 键入触发径向脉冲 |
+| halo | x y radius releaseMs basePercent peakPercent | 常驻光晕，连续键入时逐渐增亮，停键后回落 |
 | meter | x y width height steps style [anchor] | 样式 0 为条形，1 为琴键。可选 anchor 取 0 或 1 |
 | wake | dx dy widthPercent height durationMs count colorA colorB | 键入时在正在输入的主词块下方扩散粒子涟漪，每份附件最多一条 |
 
 除 wake 外，坐标以外框左上角为原点。x、y 为 −512 至 512，left、right 为 0–512，w、h 为 1–512。align 的 0、1、2 表示左对齐、居中、右对齐，3 仅用于 image 平铺。layer 为 1–16，精确引用已在静态皮肤和清单登记的 `layer-N.png`。时长和周期为 50–60000 毫秒。threshold、steps、radius、amplitude 为 1–128，speed 为 1–256。gather、sparkle、ripple 的 count 为 1–1024，整份附件所有指令的 count 合计最多 2048。
+
+### 常驻光晕
+
+`halo 61 45 25 1400 32 92` 在中心点 (61, 45) 周围绘制半径为 25 个逻辑像素的动态光晕。曲线围成的光带发光，内圈透明，保留底图。空闲时轮廓仍会浮动，基础亮度为 32%。连续键入时亮度逐渐累积，最高为 92%。停键后用 1400 毫秒回落到基础亮度。
+
+`halo` 要求恰好六个整数。x、y 为 −512 至 512，radius 为 1–128，releaseMs 为 50–60000 毫秒。亮度须满足 `1 ≤ basePercent < peakPercent ≤ 100`。每份附件可使用多条 `halo`，不占用粒子预算。原有 `pulse` 仍按四参数格式触发单次脉冲。旧版解析器会拒绝含 `halo` 的整份声明。
 
 ### 波形上的音符
 
