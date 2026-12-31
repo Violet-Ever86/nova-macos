@@ -1,5 +1,7 @@
 # NOVAFX 1 · 皮肤动效
 
+v2-pre 还支持独立附件 [NOVASTAGE 1](stage.md)。它与本文的图集动效共存，插件仍使用 API 1 和 `type: theme`。
+
 这是可选的数据附件。皮肤仍是 v1 主题，保留 theme.yaml 的基本配色和可读性。静态框体和各部件的图片继续使用 skin.yaml v1 或 v2。动效保存在插件根目录的 motion.novafx，清单 files 记录整个文件的 SHA-256。未实现该附件的客户端可以忽略它。
 
 ## 存储

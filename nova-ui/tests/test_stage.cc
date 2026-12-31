@@ -1,0 +1,62 @@
+// c++ -std=c++17 tests/test_stage.cc -o build/test_stage
+#include "../include/nova_stage.h"
+
+#include <cassert>
+#include <iostream>
+
+int main() {
+  using nova_stage::Parse;
+  nova_stage::Spec spec;
+  const std::string intro = "NOVASTAGE 1\nheight 107\n";
+  const std::string pulse = "pulse 8 -1 30 650";
+  assert(Parse(intro +
+      "image 1 3 -512 512 1 512\n"
+      "blink 16 2 0 0 1 1 60000 60000\n"
+      "gather 8 1 0 4 300 42 128 50 1024\n"
+      "pulse -512 512 128 50\n"
+      "wave 512 0 0 1 256\n"
+      "emit 0 512 50 20 1 32 1\n"
+      "sparkle 0 0 -2 512 1023\n"
+      "ripple 0 0 0 1 1\n"
+      "meter -2 0 512 1 1 0", spec));
+  assert(spec.height == 107 && spec.ops.size() == 9);
+  assert(nova_stage::UsesLayer(spec.ops[1]) && !nova_stage::UsesLayer(spec.ops[3]));
+  assert(nova_stage::LayerName(spec.ops[1].args[0]) == "layer-16.png");
+  assert(spec.ops.back().args[0] == -2 && spec.ops[0].args[2] == -512);
+  assert(Parse("NOVASTAGE 1\r\nheight 512\r\nmeter 0 0 1 1 128 1\r\n", spec));
+  assert(Parse("NOVASTAGE 1\nheight 1\nemit 0 0 0 0 0 1 1\n", spec));
+  assert(!Parse(intro + pulse + "\nunknown 1", spec));
+  assert(spec.height == 0 && spec.ops.empty());
+  assert(!Parse("", spec));
+  assert(!Parse("\xef\xbb\xbf" + intro + pulse, spec));
+  assert(!Parse("NOVASTAGE 2\nheight 2\n" + pulse, spec));
+  assert(!Parse("NOVASTAGE 1\nheight 513\n" + pulse, spec));
+  assert(!Parse("NOVASTAGE 1\nheight 0\n" + pulse, spec));
+  assert(!Parse("NOVASTAGE 1\n" + pulse, spec));
+  assert(!Parse(intro + pulse + '\0', spec));
+  assert(!Parse(intro + pulse + "\r", spec));
+  assert(!Parse(intro + pulse + "\n\n", spec));
+  for (const char* invalid : {
+      "", "\npulse 0 0 1 50", "pulse 0 0 1 50 #", "pulse\t0 0 1 50",
+      "pulse 0 0 1.0 50", "pulse 0 0 1 2147483648", "pulse -2147483649 0 1 50",
+      "pulse 513 0 1 50", "pulse 0 0 0 50", "pulse 0 0 1 49", "pulse 0 0 1 50 1",
+      "image 0 0 0 0 1 1", "image 17 0 0 0 1 1", "image 1 4 0 0 1 1",
+      "image 1 0 0 0 0 1", "image 1 0 0 0 1", "image 1 0 0 0 1 513",
+      "blink 1 3 0 0 1 1 100 50", "blink 1 1 0 0 1 1 100 101",
+      "gather 1 1 0 0 1 1 0 50 2", "gather 1 1 0 0 1 1 1 50 1025",
+      "gather 1 1 0 0 1 1 1 60001 1", "gather 1 3 0 0 1 1 1 50 1",
+      "wave 0 -1 0 1 1", "wave 0 0 0 129 1", "wave 0 0 0 1 257",
+      "emit 0 0 0 3 1 2 50", "emit 0 0 0 0 2 1 1", "emit 0 0 0 0 1 33 1",
+      "emit 0 0 0 21 0 32 1", "emit 0 0 0 1 1 4 1\nemit 0 0 0 1 1 4 1",
+      "sparkle 0 0 0 1 0", "ripple 0 0 0 1 1025", "meter 0 0 1 1 129 1",
+      "meter 0 0 1 1 10 2", "ripple 0 0 1 4 1024\nsparkle 1 1 1 4 1024\ngather 1 0 1 1 1 1 1 50 1"}) {
+    assert(!Parse(intro + invalid, spec));
+  }
+  std::string full = intro;
+  for (int i = 0; i < 32; ++i) full += pulse + "\n";
+  assert(Parse(full, spec) && !Parse(full + pulse, spec));
+  std::string padded = intro + pulse;
+  padded.insert(intro.size() + 6, nova_stage::kMaxBytes - padded.size(), ' ');
+  assert(Parse(padded, spec) && !Parse(padded + "\n", spec));
+  std::cout << "PASS NOVASTAGE syntax, bounds and budgets\n";
+}

@@ -25,9 +25,14 @@ $(BUILD)/test_nova_ui: tests/test_nova_ui.cc $(BUILD)/libnova_ui.a include/nova_
 $(BUILD)/test_fx: tests/test_fx.cc $(BUILD)/libnova_ui.a
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/libnova_ui.a -o $@
 
-test: $(BUILD)/test_nova_ui $(BUILD)/test_fx
+$(BUILD)/test_stage: tests/test_stage.cc include/nova_stage.h
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test: $(BUILD)/test_nova_ui $(BUILD)/test_fx $(BUILD)/test_stage
 	$(BUILD)/test_nova_ui
 	$(BUILD)/test_fx
+	$(BUILD)/test_stage
 
 rime-syntax:
 	$(CXX) $(CXXFLAGS) -I$(RIME_INC) -fsyntax-only src/rime_glue.cc
