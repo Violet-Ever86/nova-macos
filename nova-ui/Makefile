@@ -7,22 +7,27 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -ffp-contract=off
 RIME_INC ?= ../librime/src
 BUILD ?= build
 
-CORE := src/model.cc src/layout.cc src/theme.cc src/skin_plan.cc
+CORE := src/model.cc src/layout.cc src/theme.cc src/skin_plan.cc src/fx.cc
 
-$(BUILD)/libnova_ui.a: $(CORE)
+$(BUILD)/libnova_ui.a: $(CORE) include/nova_ui.h include/nova_fx.h include/nova_skin.h src/model.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -c src/model.cc -o $(BUILD)/model.o
 	$(CXX) $(CXXFLAGS) -c src/layout.cc -o $(BUILD)/layout.o
 	$(CXX) $(CXXFLAGS) -c src/theme.cc -o $(BUILD)/theme.o
 	$(CXX) $(CXXFLAGS) -c src/skin_plan.cc -o $(BUILD)/skin_plan.o
-	ar rcs $@ $(BUILD)/model.o $(BUILD)/layout.o $(BUILD)/theme.o $(BUILD)/skin_plan.o
+	$(CXX) $(CXXFLAGS) -c src/fx.cc -o $(BUILD)/fx.o
+	ar rcs $@ $(BUILD)/model.o $(BUILD)/layout.o $(BUILD)/theme.o $(BUILD)/skin_plan.o $(BUILD)/fx.o
 
 $(BUILD)/test_nova_ui: tests/test_nova_ui.cc $(BUILD)/libnova_ui.a include/nova_ui.h include/nova_skin.h
 	$(CXX) $(CXXFLAGS) tests/test_nova_ui.cc $(BUILD)/libnova_ui.a -o $@
 
 .PHONY: test rime-syntax clean
-test: $(BUILD)/test_nova_ui
+$(BUILD)/test_fx: tests/test_fx.cc $(BUILD)/libnova_ui.a
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/libnova_ui.a -o $@
+
+test: $(BUILD)/test_nova_ui $(BUILD)/test_fx
 	$(BUILD)/test_nova_ui
+	$(BUILD)/test_fx
 
 rime-syntax:
 	$(CXX) $(CXXFLAGS) -I$(RIME_INC) -fsyntax-only src/rime_glue.cc
