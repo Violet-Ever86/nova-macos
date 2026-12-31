@@ -1160,6 +1160,71 @@ static double FakeMeasureV2(const char* text, NovaUIFont font, double font_size,
   return chars * per[font];
 }
 
+static void TestPreeditFace() {
+  NovaUITheme* theme = nova_ui_theme_parse("version: 1\nfont:\n  mono: Consolas\n");
+  CHECK_STR(nova_ui_theme_get(theme, "font/preedit_face"), "");
+  CHECK(std::strstr(nova_ui_theme_dump(theme), "preedit_face:") == nullptr);
+  CHECK(nova_ui_theme_set(theme, "font/preedit_face", "华文行楷"));
+  NovaUITheme* saved = nova_ui_theme_parse(nova_ui_theme_dump(theme));
+  CHECK_STR(nova_ui_theme_get(saved, "font/preedit_face"), "华文行楷");
+  CHECK_STR(nova_ui_theme_get(saved, "font/mono"), "Consolas");
+  CHECK(nova_ui_theme_set(saved, "font/preedit_face", ""));
+  CHECK(std::strstr(nova_ui_theme_dump(saved), "preedit_face:") == nullptr);
+  nova_ui_theme_free(saved);
+
+  // 模拟比例字体。每个字形独立绘制并向上取整，w + i 宽 15，撇号宽 2。
+  auto measure = [](const char* text, NovaUIFont role, double, void*) {
+    if (role != NOVA_FONT_LETTER) return FakeMeasure(text, role, nullptr);
+    return *text == 'w' ? 11.8 : *text == 'i' ? 2.6 : *text == '\'' ? 2.0 : 10.0;
+  };
+  NovaUITree* tree = nova_ui_tree_parse(Line("0f", 0, 4, "wiiw", "文").c_str());
+  NovaUIContent c = ContentFromTree(tree);
+  int boundary = 2;
+  c.letters = "wiiw";
+  c.cursor = 2;
+  c.letter_breaks = &boundary;
+  c.letter_break_count = 1;
+  CHECK(nova_ui_theme_set(theme, "style/syllable_separator", "apostrophe"));
+  NovaUILayoutOptions opts = {0, 0, 300, 0, 1.0};
+  auto* layout = nova_ui_layout_create_v2(&c, theme, &opts, measure, nullptr);
+  const auto* v = nova_ui_layout_view(layout);
+  CHECK_NEAR(v->boxes[0].rect.width, 16 + 15 + 2 + 15);
+  CHECK_NEAR(v->boxes[1].rect.width, 30);
+  CHECK_NEAR(v->boxes[2].rect.x, 33);  // 光标在音节间隔中央
+  int hits = 0;
+  const double x[] = {18, 30, 35, 38}, widths[] = {12, 3, 3, 12};
+  for (int i = 0; i < v->hit_count; ++i) {
+    const auto& hit = v->hits[i];
+    if (hit.action != NOVA_ACTION_LETTER) continue;
+    CHECK(hit.value == hits + 1);
+    if (hits < 4) {
+      CHECK_NEAR(hit.rect.x, x[hits]);
+      CHECK_NEAR(hit.rect.width, widths[hits]);
+    }
+    ++hits;
+  }
+  CHECK(hits == 4);
+  nova_ui_layout_free(layout);
+
+  // 可用宽度 15。音节边界折行或单个超长音节拆行时都应分为 wi 和 iw。
+  opts.max_width = 51;
+  c.cursor = 4;
+  for (int breaks : {1, 0}) {
+    c.letter_break_count = breaks;
+    layout = nova_ui_layout_create_v2(&c, theme, &opts, measure, nullptr);
+    v = nova_ui_layout_view(layout);
+    CHECK_NEAR(v->boxes[0].rect.height, 46);
+    CHECK_NEAR(v->boxes[0].rect.width, 31);
+    CHECK_NEAR(v->boxes[1].rect.width, 13);
+    CHECK_NEAR(v->boxes[2].rect.width, 13);
+    CHECK_NEAR(v->boxes[3].rect.x, 32);
+    CHECK_NEAR(v->boxes[3].rect.y, 36);
+    nova_ui_layout_free(layout);
+  }
+  nova_ui_tree_free(tree);
+  nova_ui_theme_free(theme);
+}
+
 static void TestThemeV1AndAliases() {
   NovaUITheme* t = nova_ui_theme_new();
   // 默认可选色未设置，get 返回空串，color 回退基础语义色。
@@ -1988,6 +2053,7 @@ static void TestLayoutModesAndVectorStyling() {
   {
     NovaUITheme* th = nova_ui_theme_load("themes/inputbox-dark.yaml");
     CHECK(th != nullptr);
+    CHECK(nova_ui_theme_set(th, "font/preedit_face", "华文行楷"));
     // 即使显式设为 backdrop=auto，input_box 也强制 panel 底板
     nova_ui_theme_set(th, "layout/backdrop", "auto");
     std::string ib_tree = Line("0f", 0, 4, "dian", "点", {"店", "电"});
@@ -2008,12 +2074,16 @@ static void TestLayoutModesAndVectorStyling() {
     // 顶栏暂存前文「今天3」与词块「点」同行顺排，divider 位于顶栏与候选栏之间
     const NovaUIRun* run_pre = nullptr;
     const NovaUIRun* run_chip = nullptr;
+    int codes = 0;
     for (int i = 0; i < v->run_count; i++) {
       if (std::string(v->runs[i].text) == "今天3") run_pre = &v->runs[i];
       if (std::string(v->runs[i].text) == "点") run_chip = &v->runs[i];
+      if (v->runs[i].font == NOVA_FONT_LETTER) ++codes;
     }
+    CHECK(codes == 4);
     CHECK(run_pre != nullptr && run_chip != nullptr);
     if (run_pre && run_chip) {
+      CHECK(run_pre->font == NOVA_FONT_BODY && run_chip->font == NOVA_FONT_BODY);
       CHECK_NEAR(run_pre->baseline, run_chip->baseline);
       CHECK(run_chip->x > run_pre->x);
     }
@@ -2182,6 +2252,7 @@ int main() {
   TestLayoutOverviewAndPage();
   TestLayoutSelectedChar();
   TestLayoutLetters();
+  TestPreeditFace();
   TestLetterBreaks();
   TestLongLettersAndPreeditWrap();
   TestLayoutList();

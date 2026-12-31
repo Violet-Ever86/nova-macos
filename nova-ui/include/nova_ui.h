@@ -57,7 +57,7 @@ typedef enum {
   NOVA_FONT_BODY = 0, /* 正文，字号由平台传入 */
   NOVA_FONT_LABEL,    /* 序号、页码、注释：等宽数字，字号 round(正文 * 0.68) */
   NOVA_FONT_SHARE,    /* 词频比例：等宽数字，字号 round(正文 * 0.62) */
-  NOVA_FONT_LETTER    /* 原始字母行：等宽，字号 round(正文 * 0.9) */
+  NOVA_FONT_LETTER    /* 拼音和编码行：font/preedit_face，留空沿用 font/mono */
 } NovaUIFont;
 
 /* 某个角色的字号（点）。 */

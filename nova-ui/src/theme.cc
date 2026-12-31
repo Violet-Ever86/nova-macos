@@ -50,6 +50,9 @@ const Field kFields[] = {
     {{"font/mono", "字体", "等宽字体", "序号、词频比例、编码/字母行用；空为系统等宽字体", NOVA_THEME_TEXT, 0, 0, 0,
       nullptr},
      NOVA_COLOR_COUNT, nullptr, false, false, 0},
+    {{"font/preedit_face", "字体", "编码行字体", "拼音和编码字母使用的字体，留空沿用等宽字体", NOVA_THEME_TEXT, 0, 0, 0,
+      nullptr},
+     NOVA_COLOR_COUNT, nullptr, false, false, 0},
     {{"font/size", "字体", "候选字号", "候选与正文基准字号（点）", NOVA_THEME_NUMBER, 10, 40, 1, nullptr},
      NOVA_COLOR_COUNT, nullptr, false, false, 0},
     {{"font/preedit_size", "字体", "编码行字号", "编码/拼音行字号（点）；0 跟随候选字号，非 0 范围 8..40",
@@ -310,6 +313,7 @@ struct NovaUITheme {
     text["font/face"] = "";
     text["font/latin"] = "";
     text["font/mono"] = "";
+    text["font/preedit_face"] = "";
     number["font/size"] = 15;
     number["font/preedit_size"] = 0;
 
@@ -500,6 +504,8 @@ const char* nova_ui_theme_dump(NovaUITheme* theme) {
     if (field.reserved) continue;
     if (field.optional_color && !theme->color_set[field.color]) continue;
     const std::string key = field.f.key;
+    // 保持旧主题的输出兼容，不为未使用的扩展字段引入版本要求。
+    if (key == "font/preedit_face" && theme->text.at(key).empty()) continue;
     const size_t slash = key.find('/');
     const std::string group = slash == std::string::npos ? "" : key.substr(0, slash);
     if (group != section) {

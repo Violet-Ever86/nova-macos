@@ -79,6 +79,16 @@
       "status": "active"
     },
     {
+      "key": "font/preedit_face",
+      "group": "字体",
+      "label": "编码行字体",
+      "note": "拼音和编码字母使用的字体，留空沿用等宽字体",
+      "kind": "text",
+      "default": "",
+      "since": "1.0.6.3-beta.15.v2-pre",
+      "status": "active"
+    },
+    {
       "key": "font/size",
       "group": "字体",
       "label": "候选字号",
