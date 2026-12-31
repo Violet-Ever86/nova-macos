@@ -1,6 +1,7 @@
 #include "../include/nova_fx.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -67,6 +68,46 @@ void Playback() {
   assert(nova_fx_sample(cropped.get(), &s, &f) && f.src.y == 13 && f.src.height == 15);
   auto still = Open("NOVAFX 1\nanchor=background\ncolumns=1\ndurations=100\n\n" + Atlas());
   assert(nova_fx_sample(still.get(), &s, &f) && !f.next_ms && f.dst.width == 80);
+}
+void Layout() {
+  auto bg = Open("NOVAFX 1\nanchor=background\ncolumns=2\ndurations=30,30\ncover=94\n\n" + Atlas(656,82));
+  auto vp = Open("NOVAFX 1\nanchor=background\ncolumns=2\ndurations=30,30\nviewport=1\nband_height=60\n\n" + Atlas(1088,544));
+  auto dock = Open("NOVAFX 1\nanchor=right\ncolumns=1\ndurations=80\nwidth=74\n\n" + Atlas(160,144));
+  assert(bg && vp && dock);
+  for (const int up : {0, 1}) {
+    NovaFxScene s{{4, 5, 324, 84}, 30, 0};
+    NovaFxFrame a{}, b{};
+    for (const auto* spec : {bg.get(), dock.get(), vp.get()}) {
+      s.panel.height = 84;
+      assert(nova_fx_sample_layout(spec, &s, up, &a));
+      s.panel.height = 254;
+      assert(nova_fx_sample_layout(spec, &s, up, &b));
+      assert(a.dst.x == b.dst.x && a.dst.width == b.dst.width && a.src.x == b.src.x);
+      assert(a.next_ms == b.next_ms);
+      if (spec == vp.get()) {
+        assert(a.src.x == 544 && b.dst.height == 254 && b.src.height == 254);
+        assert(b.src.y == (up ? 48 : 242) && a.src.y == (up ? 218 : 242));
+      } else {
+        assert(a.src.y == b.src.y && a.dst.height == b.dst.height);
+        assert(std::abs((b.dst.y - a.dst.y) - (up ? 170. : 0.)) < 1e-5);
+        if (spec == dock.get()) assert(b.dst.x == 328 && b.dst.width == 74);
+        else assert(b.dst.height == 84 && b.src.x >= 328 && b.src.x + b.src.width <= 656);
+      }
+    }
+    s.panel = {4, 5, 670, 820};
+    assert(nova_fx_sample_layout(vp.get(), &s, up, &b));
+    assert(b.dst.width == 544 && b.dst.height == 302 && b.src.width == 544);
+    assert(b.dst.y == (up ? 523 : 5));
+    assert(nova_fx_sample_layout(bg.get(), &s, up, &b));
+    assert(b.dst.width == 336 && b.dst.height == 84);
+    s.panel = {4, 5, 140, 40};
+    assert(nova_fx_sample_layout(bg.get(), &s, up, &b));
+    assert(b.dst.height == 40 && b.src.height < 40 && b.dst.y == 5);
+  }
+  for (const auto* fields : {"anchor=background\nviewport=0", "anchor=background\nviewport=1\ncover=30",
+                             "anchor=left\nwidth=60\nviewport=1", "anchor=glide\nband_height=44",
+                             "anchor=background\nband_height=0", "anchor=background\nband_height=513"})
+    assert(!Open(std::string("NOVAFX 1\n") + fields + "\ncolumns=1\ndurations=50\n\n" + Atlas()));
 }
 void Focus() {
   auto glide = Open("NOVAFX 1\nanchor=glide\ncolumns=1\ndurations=80\ntravel_ms=300\n\n" + Atlas());
@@ -146,6 +187,7 @@ void Malformed() {
 
 int main() {
   Playback();
+  Layout();
   Focus();
   Malformed();
   std::puts("nova-ui effects passed");

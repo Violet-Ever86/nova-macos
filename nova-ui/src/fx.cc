@@ -13,6 +13,7 @@ struct NovaFx {
   NovaFxAnchor anchor = NOVA_FX_BACKGROUND;
   int columns = 0, width = 0, tile_w = 0, tile_h = 0;
   int plays = 0, idle_from = 0, idle_ms = 0, cover = -1, travel_ms = 0;
+  int band_height = 84, viewport = 0;
   std::vector<uint32_t> ends;
 };
 
@@ -44,7 +45,8 @@ bool Parse(View header, NovaFx& fx) {
   constexpr View magic = "NOVAFX 1\n";
   if (header.substr(0, magic.size()) != magic) return false;
   header.remove_prefix(magic.size());
-  constexpr View keys[] = {"anchor", "columns", "durations", "width", "plays", "idle_from", "idle_ms", "cover", "travel_ms"};
+  constexpr View keys[] = {"anchor", "columns", "durations", "width", "plays", "idle_from", "idle_ms", "cover", "travel_ms",
+                           "band_height", "viewport"};
   unsigned seen = 0;
   while (!header.empty()) {
     const auto end = header.find('\n');
@@ -77,10 +79,14 @@ bool Parse(View header, NovaFx& fx) {
       case 6: if (!Number(value, 100, 60000, fx.idle_ms)) return false; break;
       case 7: if (!Number(value, 0, 100, fx.cover)) return false; break;
       case 8: if (!Number(value, 80, 1200, fx.travel_ms)) return false; break;
+      case 9: if (!Number(value, 1, 512, fx.band_height)) return false; break;
+      case 10: if (!Number(value, 1, 1, fx.viewport)) return false; break;
     }
   }
   if ((seen & 7u) != 7u || fx.columns > int(fx.ends.size())) return false;
   if (fx.cover >= 0 && fx.anchor != NOVA_FX_BACKGROUND) return false;
+  if (fx.viewport && (fx.anchor != NOVA_FX_BACKGROUND || fx.cover >= 0)) return false;
+  if ((seen & (1u << 9)) && fx.anchor >= NOVA_FX_STAMP) return false;
   const bool sized = fx.anchor == NOVA_FX_RIGHT || fx.anchor == NOVA_FX_LEFT || fx.anchor == NOVA_FX_FLIGHT;
   if (sized != (fx.width > 0)) return false;
   if (fx.anchor >= NOVA_FX_STAMP && fx.idle_from) return false;
@@ -231,7 +237,61 @@ NovaFx* nova_fx_open(const uint8_t* bytes, size_t size, NovaFxInfo* info) {
 
 void nova_fx_free(NovaFx* fx) { delete fx; }
 
+int nova_fx_sample_layout(const NovaFx* fx, const NovaFxScene* scene, int upward, NovaFxFrame* out) {
+  if (!out) return 0;
+  *out = {};
+  if (!fx || fx->anchor >= NOVA_FX_STAMP || !scene || !Valid(scene->panel)) return 0;
+  const auto& p = scene->panel;
+  auto& src = out->src;
+  auto& dst = out->dst;
+  src = Source(*fx, *scene, out->next_ms);
+  const double band = fx->band_height;
+  dst = p;
+  if (fx->viewport) {
+    // The same central band meets the caret from either side. Reveal water
+    // below it or sky above it, without mirroring or rescaling the scene.
+    const double edge = std::max(0., std::floor((src.height - band) / 2.));
+    src.width = dst.width = std::min(p.width, src.width);
+    const double visible = std::min(p.height, src.height - edge);
+    src.y += upward ? src.height - edge - visible : edge;
+    dst.y += upward ? p.height - visible : 0.;
+    src.height = dst.height = visible;
+    return 1;
+  }
+  if (fx->anchor == NOVA_FX_BACKGROUND) {
+    // The backing card, not the animation, covers the expanded area.
+    // Only horizontal extension is allowed. With cover, lock scale to the
+    // design height and stop at the image edge rather than zooming in.
+    dst.height = std::min(band, p.height);
+    dst.y += upward ? p.height - dst.height : 0.;
+    const double scale = band / src.height;
+    if (fx->cover >= 0) {
+      const double w = std::min(src.width, p.width / scale);
+      src.x += (src.width - w) * fx->cover / 100.;
+      src.width = w;
+      dst.width = std::min(p.width, w * scale);
+    }
+    const double h = std::min(src.height, dst.height / scale);
+    src.y += upward ? src.height - h : 0.;
+    src.height = h;
+    return 1;
+  }
+  const double scale = std::min(double(fx->width) / src.width, band / src.height);
+  const double w = src.width * scale;
+  const double full_h = src.height * scale;
+  const double h = std::min(full_h, p.height);
+  const double gap = std::min(p.height - h, (band - full_h) / 2.);
+  dst = {fx->anchor == NOVA_FX_RIGHT ? p.x + p.width : p.x - w,
+         p.y + (upward ? p.height - h - gap : gap), w, h};
+  if (full_h > h) {
+    src.y += upward ? (full_h - h) / scale : 0.;
+    src.height = h / scale;
+  }
+  return 1;
+}
+
 int nova_fx_sample(const NovaFx* fx, const NovaFxScene* scene, NovaFxFrame* out) {
+  if (fx && fx->viewport) return nova_fx_sample_layout(fx, scene, 0, out);
   if (!out) return 0;
   *out = {};
   if (!fx || fx->anchor >= NOVA_FX_STAMP || !scene || !Valid(scene->panel)) return 0;

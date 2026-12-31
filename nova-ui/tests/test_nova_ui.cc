@@ -1785,6 +1785,40 @@ static void TestLayoutModesAndVectorStyling() {
 
   NovaUILayoutOptions opt = {0, 0, 900, 0, 1.0};
 
+  // The focus anchor follows actual layout, not a tint or indicator box.
+  for (const char* mode : {"segmented", "classic", "horizontal", "input_box"}) {
+    NovaUITheme* th = nova_ui_theme_new();
+    CHECK(nova_ui_theme_set(th, "layout/mode", mode));
+    NovaUILayoutOptions narrow = {0, 0, 152, 1, 1.0};
+    for (const char* fill : {"solid", "tint", "none"}) {
+      CHECK(nova_ui_theme_set(th, "style/chip_fill", fill));
+      NovaUILayout* l = nova_ui_layout_create_v2(&c, th, &narrow, FakeMeasureV2, nullptr);
+      const auto* focus = nova_ui_layout_focus_box(l);
+      int n = 0;
+      const auto* chips = nova_ui_layout_chips(l, &n);
+      CHECK(focus && chips && n == 5 && chips[4].focused &&
+            focus->rect.x == chips[4].rect.x && focus->rect.y == chips[4].rect.y &&
+            focus->rect.width == chips[4].rect.width && focus->rect.height == chips[4].rect.height);
+      nova_ui_layout_free(l);
+    }
+    NovaUICandidate candidates[] = {{"1", "夏风", ""}, {"2", "下风", ""}, {"3", "霞峰", ""}};
+    NovaUIContent plain{};
+    plain.candidates = candidates;
+    plain.candidate_count = 3;
+    plain.highlighted = 2;
+    for (const char* highlight : {"fill", "indicator", "border", "text"}) {
+      CHECK(nova_ui_theme_set(th, "style/highlight", highlight));
+      NovaUILayout* l = nova_ui_layout_create_v2(&plain, th, &narrow, FakeMeasureV2, nullptr);
+      const auto* focus = nova_ui_layout_focus_box(l);
+      const auto* view = nova_ui_layout_view(l);
+      CHECK(focus && view && view->hit_count == 3 && focus->rect.x == view->hits[2].rect.x &&
+            focus->rect.y == view->hits[2].rect.y && focus->rect.width == view->hits[2].rect.width &&
+            focus->rect.height == view->hits[2].rect.height);
+      nova_ui_layout_free(l);
+    }
+    nova_ui_theme_free(th);
+  }
+
   // 1. Segmented 模式：chip_regions 含全部 5 态、box_roles 完整、candidate_list_rect 有效
   {
     NovaUITheme* th = nova_ui_theme_new();

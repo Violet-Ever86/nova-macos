@@ -16,6 +16,7 @@ extern "C" {
 
 #define NOVA_FX_VERSION 1
 #define NOVA_FX_FOCUS_VERSION 1
+#define NOVA_FX_LAYOUT_VERSION 1
 #define NOVA_FX_MAX_BYTES (4u * 1024u * 1024u)
 #define NOVA_FX_MAX_EDGE 4096
 #define NOVA_FX_MAX_PIXELS 4194304
@@ -52,7 +53,11 @@ typedef struct {
  * result and exact pixel dimensions before painting. */
 NovaFx* nova_fx_open(const uint8_t* bytes, size_t size, NovaFxInfo* info);
 void nova_fx_free(NovaFx* fx);
-/* Pure function. The host stops scheduling frames while hidden. */
+/* Direction-aware sampling for beta.15+ hosts. scene.panel always covers
+ * the full content, including candidates. Only the image is clipped to dst.
+ * The host draws the base theme first and stops scheduling while hidden. */
+int nova_fx_sample_layout(const NovaFx* fx, const NovaFxScene* scene, int upward, NovaFxFrame* out);
+/* Legacy whole-panel sampler, kept for beta.14 callers. */
 int nova_fx_sample(const NovaFx* fx, const NovaFxScene* scene, NovaFxFrame* out);
 
 /* One zero-initialized state per view, separate from the immutable asset.
