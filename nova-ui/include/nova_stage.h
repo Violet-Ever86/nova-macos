@@ -44,6 +44,7 @@ inline bool Time(int n) { return In(n, 50, 60000); }
 struct Budget {
   int particles = 0;
   bool emitter = false;
+  bool wake = false;
   bool Add(int count) {
     if (!In(count, 1, 1024)) return false;
     particles += count;
@@ -65,8 +66,16 @@ inline bool Valid(const Op& op, Budget& budget) {
   if (op.name == "pulse")
     return a.size() == 4 && Position(a[0]) && Position(a[1]) && In(a[2], 1, 128) && Time(a[3]);
   if (op.name == "meter")
-    return a.size() == 6 && Position(a[0]) && Position(a[1]) && Size(a[2]) && Size(a[3]) &&
+    return (a.size() == 6 || (a.size() == 7 && In(a[6], 0, 1))) &&
+           Position(a[0]) && Position(a[1]) && Size(a[2]) && Size(a[3]) &&
            In(a[4], 1, 128) && In(a[5], 0, 1);
+  if (op.name == "wake") {
+    if (budget.wake) return false;
+    budget.wake = true;
+    return a.size() == 8 && Position(a[0]) && Position(a[1]) && In(a[2], 10, 300) &&
+           In(a[3], 1, 64) && In(a[4], 100, 3000) && In(a[5], 1, 96) &&
+           In(a[6], 0, 0xffffff) && In(a[7], 0, 0xffffff) && budget.Add(a[5]);
+  }
 
   // The remaining commands start with left and right insets and a y coordinate.
   if (a.size() < 5 || !In(a[0], 0, 512) || !In(a[1], 0, 512) || !Position(a[2]))

@@ -24,7 +24,19 @@ int main() {
   assert(nova_stage::LayerName(spec.ops[1].args[0]) == "layer-16.png");
   assert(spec.ops.back().args[0] == -2 && spec.ops[0].args[2] == -512);
   assert(Parse("NOVASTAGE 1\r\nheight 512\r\nmeter 0 0 1 1 128 1\r\n", spec));
+  assert(spec.ops[0].args.size() == 6);
+  assert(Parse(intro + "meter -512 512 1 512 128 1 0\nmeter 512 -512 512 1 1 0 1\nmeter 0 0 68 7 16 1 1", spec));
+  assert(spec.ops[0].args[6] == 0 && spec.ops[1].args[6] == 1 && spec.ops[2].args[6] == 1);
   assert(Parse("NOVASTAGE 1\nheight 1\nemit 0 0 0 0 0 1 1\n", spec));
+  const std::string wake = "wake -512 512 10 1 100 1 0 16777215";
+  assert(Parse(intro + wake, spec));
+  assert(!nova_stage::UsesLayer(spec.ops[0]) && spec.ops[0].args[7] == 0xffffff);
+  assert(Parse(intro + "sparkle 0 0 0 1 1024\nripple 0 0 0 1 928\n"
+      "wake 512 -512 300 64 3000 96 16777215 0\r\n", spec));
+  assert(!Parse(intro + wake + "\n" + wake, spec));
+  assert(!Parse(intro + wake + "\nripple 0 0 0 1 1024\nsparkle 0 0 0 1 1024", spec));
+  assert(!Parse(intro + "sparkle 0 0 0 1 1024\nripple 0 0 0 1 1024\n" + wake, spec));
+  assert(spec.height == 0 && spec.ops.empty());
   assert(!Parse(intro + pulse + "\nunknown 1", spec));
   assert(spec.height == 0 && spec.ops.empty());
   assert(!Parse("", spec));
@@ -46,9 +58,19 @@ int main() {
       "gather 1 1 0 0 1 1 0 50 2", "gather 1 1 0 0 1 1 1 50 1025",
       "gather 1 1 0 0 1 1 1 60001 1", "gather 1 3 0 0 1 1 1 50 1",
       "wave 0 -1 0 1 1", "wave 0 0 0 129 1", "wave 0 0 0 1 257",
+      "wake -513 0 100 8 500 6 0 0", "wake 0 513 100 8 500 6 0 0",
+      "wake 0 0 9 8 500 6 0 0", "wake 0 0 301 8 500 6 0 0",
+      "wake 0 0 100 0 500 6 0 0", "wake 0 0 100 65 500 6 0 0",
+      "wake 0 0 100 8 99 6 0 0", "wake 0 0 100 8 3001 6 0 0",
+      "wake 0 0 100 8 500 0 0 0", "wake 0 0 100 8 500 97 0 0",
+      "wake 0 0 100 8 500 6 -1 0", "wake 0 0 100 8 500 6 16777216 0",
+      "wake 0 0 100 8 500 6 0 -1", "wake 0 0 100 8 500 6 0 16777216",
+      "wake 0 0 100 8 500 6 0", "wake 0 0 100 8 500 6 0 0 0", "wake 0 0 100 8 500 6 0 #abcdef",
       "emit 0 0 0 3 1 2 50", "emit 0 0 0 0 2 1 1", "emit 0 0 0 0 1 33 1",
       "emit 0 0 0 21 0 32 1", "emit 0 0 0 1 1 4 1\nemit 0 0 0 1 1 4 1",
       "sparkle 0 0 0 1 0", "ripple 0 0 0 1 1025", "meter 0 0 1 1 129 1",
+      "meter 0 0 68 7 16", "meter 0 0 68 7 16 1 -1", "meter 0 0 68 7 16 1 2",
+      "meter 0 0 68 7 16 1 0 1", "meter 0 0 68 7 16 2 1", "meter 0 513 68 7 16 1 1",
       "meter 0 0 1 1 10 2", "ripple 0 0 1 4 1024\nsparkle 1 1 1 4 1024\ngather 1 0 1 1 1 1 1 50 1"}) {
     assert(!Parse(intro + invalid, spec));
   }
