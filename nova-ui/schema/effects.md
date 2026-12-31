@@ -19,6 +19,7 @@ plays=0
 | 字段 | 约定 |
 | --- | --- |
 | anchor | 必填。background 绘制面板背景。left 和 right 停靠在正文以外，保持宽高比。 |
+| target | 可选。仅 background 可指定 main_row 或 candidate_list，选框附件可指定 current。省略时沿用原定位。 |
 | width | 侧边动效必填，逻辑像素上限，范围 1 到 256。背景禁止使用。 |
 | cover | 仅固定背景可用。省略时可横向拉伸。填写时按固定高度等比缩放，再沿水平方向裁切，0 到 100 从最左到最右。素材宽度不足时露出基础皮肤。 |
 | band_height | 可选，范围 1 到 512，默认 84，单位为逻辑像素。指定固定背景的高度、挂件的高度上限，或大图视窗的输入行参考高度。 |
@@ -48,12 +49,24 @@ band_height=60
 
 ~~~
 
+## 选择动效目标
+
+支持 `NOVA_FX_TARGET_VERSION` 的宿主用 `nova_fx_target` 获取目标。每个附件最多指定一个目标，每份皮肤仍只有一份面板动效和一份选框装饰。旧组件会忽略含未知字段的附件。
+
+| 附件与锚点 | 可选字段 | 取景或定位范围 |
+| --- | --- | --- |
+| motion.novafx 的 background | `target=main_row` | 以 `main_row_rect` 取景，底板圆角裁切。包含编码行和全部主词块，主词块自身折行时区域会增高。没有主词块时内核返回整窗。 |
+| motion.novafx 的 background | `target=candidate_list` | 以 `candidate_list_rect` 取景，词块圆角裁切。绘制在整组备选项的图片与普通底色之上，悬停、高亮、文字之下。备选栏收起时跳过。 |
+| focus.novafx 的 stamp、glide 或 flight | `target=current` | 使用 `nova_ui_layout_current_rect`。分词树中取焦点主词块展开栏的当前项，普通列表取 highlighted 项。仅有预测列或当前项缺失时隐藏，清空过渡。 |
+
+例如给背景写 `target=candidate_list`，给滑框写 `target=current`，即可让背景只出现在备选栏，滑框在备选项之间移动。指定目标只改变取景矩形或装饰定位，原有的固定高度、上下展开方向、视窗和动画时序仍然生效。省略 `viewport` 时，超过固定带高度的备选项照常显示，动效不随展开拉高。
+
 ## 渲染约定
 
 1. 宿主验证包内文件名、长度和摘要，调用 nova_fx_open。失败时只忽略相关附件。
 2. 宿主从 png_offset 开始解码一次，核对实际像素尺寸。共享内核只做结构预检，不替代 PNG 解码。
-3. 将 nova_ui_layout_regions 的完整 panel_rect 赋给 scene.panel，传入同一布局的 upward 和单调毫秒时钟，调用 nova_fx_sample_layout。可用 NOVA_FX_LAYOUT_VERSION 判断接口是否可用。旧版 nova_fx_sample 保留全窗算法以兼容早期调用方，不提供展开方向。elapsed_ms 从显示开始，quiet_ms 从最近一次输入活动开始。接口不接收按键、拼音或候选文本。
-4. src 使用图集像素，dst 使用布局逻辑坐标。侧边超出的部分可扩展窗口，空间不足时裁边，不改变文字布局和命中区。先画基础面板，再画背景动效、连接线、部件底图、选框装饰和文字。圆角遮罩以整个面板为准。
+3. 默认将 nova_ui_layout_regions 的完整 panel_rect 赋给 scene.panel，指定背景目标时改用该目标的排版矩形。无目标时跳过绘制并停止该附件的定时刷新。传入同一布局的 upward 和单调毫秒时钟，调用 nova_fx_sample_layout。可用 NOVA_FX_LAYOUT_VERSION 判断接口是否可用。旧版 nova_fx_sample 保留全窗算法以兼容早期调用方，不提供展开方向。elapsed_ms 从显示开始，quiet_ms 从最近一次输入活动开始。接口不接收按键、拼音或候选文本。
+4. src 使用图集像素，dst 使用布局逻辑坐标。侧边超出的部分可扩展窗口，空间不足时裁边，不改变文字布局和命中区。先画基础面板，再画背景动效、连接线、部件底图、选框装饰和文字。备选栏动效位于普通备选底色之后。圆角遮罩以所选取景区域为准。
 5. next_ms 为 0 时无需定时刷新。隐藏、关闭系统动画、切换主题和销毁时停止计时。宿主可限制帧率，迟到时按当前时间采样，跳过未显示的帧。不要把重绘当作新的输入活动。
 
 附件没有着色器源代码、脚本、外部路径或插件入口。外部工具可以离线渲染复杂效果，再输出图集。
@@ -79,7 +92,7 @@ travel_ms=280
 
 ~~~
 
-1. 由 nova_ui_layout_focus_box 获取布局最终选中的词块或列表项。该指针随布局释放。不要从底色、鼠标位置或文字反推选区。
+1. 默认由 nova_ui_layout_focus_box 获取布局最终选中的词块或列表项，指定 target=current 时使用 nova_ui_layout_current_rect。无论选框定位在哪，scene.panel 均取整窗。上述指针随布局释放。不要从底色、鼠标位置或文字反推选区。
 2. 每个视图单独持有零初始化的 NovaFxFocus，调用 nova_fx_focus_sample。传入逻辑坐标中的选框和同一个时间基准。没有选框时传空指针，清空过渡。隐藏或更换附件时也要清空状态。
 3. 连续切词时从当前姿态重新定向。装饰限制在面板内，不扩展布局或命中区。在选中底色之后绘制，再画 nova_ui_layout_selected_char_box 对应的选字标记以及文字，保持反色和下划线可见。
 4. 同时使用两个附件时，取两个 next_ms 中最小的非零值。关闭系统动画时，reduced_motion 置 1，直接定位到目标，有限播放停在末帧，循环播放停在首帧。

@@ -1785,6 +1785,7 @@ static void TestLayoutModesAndVectorStyling() {
 
   NovaUILayoutOptions opt = {0, 0, 900, 0, 1.0};
 
+  CHECK(!nova_ui_layout_current_rect(nullptr));
   // The focus anchor follows actual layout, not a tint or indicator box.
   for (const char* mode : {"segmented", "classic", "horizontal", "input_box"}) {
     NovaUITheme* th = nova_ui_theme_new();
@@ -1808,12 +1809,47 @@ static void TestLayoutModesAndVectorStyling() {
     plain.highlighted = 2;
     for (const char* highlight : {"fill", "indicator", "border", "text"}) {
       CHECK(nova_ui_theme_set(th, "style/highlight", highlight));
+      for (const char* dir : {"vertical", "horizontal"}) {
+        CHECK(nova_ui_theme_set(th, "layout/candidate_direction", dir));
+        for (const auto* options : {&opt, &narrow}) {
+          auto shifted = c;
+          shifted.alt_label_start = 2;  // current remains 1-based despite the displayed labels.
+          NovaUILayout* l = nova_ui_layout_create_v2(&shifted, th, options, FakeMeasureV2, nullptr);
+          const auto* v = nova_ui_layout_view(l);
+          const auto* current = nova_ui_layout_current_rect(l);
+          const auto* focus = nova_ui_layout_focus_box(l);
+          int pin = 0;
+          for (int i = 0; i < v->hit_count; ++i) {
+            if (v->hits[i].action == NOVA_ACTION_PIN && ++pin == 2)
+              CHECK(current == &v->hits[i].rect && v->hits[i].value == 3);
+          }
+          CHECK(pin == 3 && current && focus && (current->x != focus->rect.x || current->y != focus->rect.y));
+          nova_ui_layout_free(l);
+        }
+      }
       NovaUILayout* l = nova_ui_layout_create_v2(&plain, th, &narrow, FakeMeasureV2, nullptr);
       const auto* focus = nova_ui_layout_focus_box(l);
       const auto* view = nova_ui_layout_view(l);
+      CHECK(nova_ui_layout_current_rect(l) == &view->hits[2].rect);
       CHECK(focus && view && view->hit_count == 3 && focus->rect.x == view->hits[2].rect.x &&
             focus->rect.y == view->hits[2].rect.y && focus->rect.width == view->hits[2].rect.width &&
             focus->rect.height == view->hits[2].rect.height);
+      nova_ui_layout_free(l);
+    }
+    for (int scenario = 0; scenario < 4; ++scenario) {
+      auto block = c.blocks[4];
+      if (scenario == 0) block.alt_count = 0;
+      if (scenario == 1) block.has_current = 0;
+      if (scenario == 2) block.current = block.alt_count + 1;
+      if (scenario == 3) {
+        block.focused = 0;
+        block.overview = 1;
+      }
+      auto missing = c;
+      missing.blocks = &block;
+      missing.block_count = 1;
+      NovaUILayout* l = nova_ui_layout_create_v2(&missing, th, &narrow, FakeMeasureV2, nullptr);
+      CHECK(!nova_ui_layout_current_rect(l));
       nova_ui_layout_free(l);
     }
     nova_ui_theme_free(th);

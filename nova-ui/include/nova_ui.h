@@ -453,6 +453,9 @@ const NovaUIRegions* nova_ui_layout_regions(const NovaUILayout* layout);
 /* 当前选中的候选格或焦点词块。排版持有；无可见实底时返回同尺寸定位框，无焦点时为空。
  * 不含光标、拼音下划线、单字反色底或悬停项。 */
 const NovaUIBox* nova_ui_layout_focus_box(const NovaUILayout* layout);
+/* 焦点词块展开栏中的当前备选项，或普通列表的 highlighted 项。返回排版持有的实际命中矩形，
+ * 与高亮样式无关。无当前项、仅预测列或索引越界时返回 NULL。 */
+const NovaUIRect* nova_ui_layout_current_rect(const NovaUILayout* layout);
 /* 焦点块内的单字下划线或反色底。装饰不能盖住此标记。 */
 const NovaUIBox* nova_ui_layout_selected_char_box(const NovaUILayout* layout);
 /* 返回本次排版生成的全部词块区域（只读，生命周期同 layout）；调用方应按值拷贝后再 free layout。 */

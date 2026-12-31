@@ -17,6 +17,7 @@ extern "C" {
 #define NOVA_FX_VERSION 1
 #define NOVA_FX_FOCUS_VERSION 1
 #define NOVA_FX_LAYOUT_VERSION 1
+#define NOVA_FX_TARGET_VERSION 1
 #define NOVA_FX_MAX_BYTES (4u * 1024u * 1024u)
 #define NOVA_FX_MAX_EDGE 4096
 #define NOVA_FX_MAX_PIXELS 4194304
@@ -30,6 +31,15 @@ typedef enum {
   NOVA_FX_GLIDE,          /* stretch towards the selected box */
   NOVA_FX_FLIGHT          /* sprite follows the top corner along an arc */
 } NovaFxAnchor;
+
+/* Optional target selector. The anchor still determines the attachment,
+ * playback and movement. Never substitute the whole panel for a missing list. */
+typedef enum {
+  NOVA_FX_TARGET_DEFAULT = 0,
+  NOVA_FX_TARGET_MAIN_ROW,
+  NOVA_FX_TARGET_CANDIDATE_LIST,
+  NOVA_FX_TARGET_CURRENT
+} NovaFxTarget;
 
 typedef struct NovaFx NovaFx;
 typedef struct {
@@ -53,15 +63,18 @@ typedef struct {
  * result and exact pixel dimensions before painting. */
 NovaFx* nova_fx_open(const uint8_t* bytes, size_t size, NovaFxInfo* info);
 void nova_fx_free(NovaFx* fx);
-/* Direction-aware sampling for beta.15+ hosts. scene.panel always covers
- * the full content, including candidates. Only the image is clipped to dst.
- * The host draws the base theme first and stops scheduling while hidden. */
+NovaFxTarget nova_fx_target(const NovaFx* fx);
+/* Direction-aware sampling for beta.15+ hosts. Pass panel_rect by default,
+ * main_row_rect or candidate_list_rect for an explicitly targeted background.
+ * Skip absent regions. Fixed-height and viewport crops apply in all cases. */
 int nova_fx_sample_layout(const NovaFx* fx, const NovaFxScene* scene, int upward, NovaFxFrame* out);
 /* Legacy whole-panel sampler, kept for beta.14 callers. */
 int nova_fx_sample(const NovaFx* fx, const NovaFxScene* scene, NovaFxFrame* out);
 
 /* One zero-initialized state per view, separate from the immutable asset.
  * Clear on hide or replacement. No focus returns 0 and clears the state.
+ * For TARGET_CURRENT use nova_ui_layout_current_rect instead of the focus
+ * box. Keep scene.panel equal to panel_rect for all focus effects.
  * reduced_motion selects the resting pose without a timer. */
 typedef struct {
   NovaUIRect from, to;

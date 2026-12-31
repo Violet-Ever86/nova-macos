@@ -109,6 +109,37 @@ void Layout() {
                              "anchor=background\nband_height=0", "anchor=background\nband_height=513"})
     assert(!Open(std::string("NOVAFX 1\n") + fields + "\ncolumns=1\ndurations=50\n\n" + Atlas()));
 }
+void Targets() {
+  auto make = [](std::string args) {
+    return Open("NOVAFX 1\n" + args + "\ncolumns=1\ndurations=50\n\n" + Atlas());
+  };
+  auto panel = make("anchor=background");
+  auto main = make("anchor=background\ntarget=main_row");
+  auto list = make("target=candidate_list\nanchor=background\nviewport=1\nband_height=20");
+  assert(panel && nova_fx_target(panel.get()) == NOVA_FX_TARGET_DEFAULT);
+  assert(main && nova_fx_target(main.get()) == NOVA_FX_TARGET_MAIN_ROW);
+  assert(list && nova_fx_target(list.get()) == NOVA_FX_TARGET_CANDIDATE_LIST);
+  assert(nova_fx_target(nullptr) == NOVA_FX_TARGET_DEFAULT);
+  for (const auto* args : {"anchor=stamp", "anchor=glide", "anchor=flight\nwidth=30"}) {
+    auto current = make(std::string(args) + "\ntarget=current");
+    assert(current && nova_fx_target(current.get()) == NOVA_FX_TARGET_CURRENT);
+  }
+  for (const auto* args : {"anchor=background\ntarget=unknown", "anchor=background\ntarget=current",
+                           "anchor=background\ntarget=main_row\ntarget=main_row",
+                           "anchor=left\nwidth=40\ntarget=candidate_list", "anchor=right\nwidth=40\ntarget=main_row",
+                           "anchor=stamp\ntarget=main_row", "anchor=glide\ntarget=candidate_list"})
+    assert(!make(args));
+  for (int up : {0, 1}) {
+    NovaFxScene scene{{7, 81, 204, 105}, 0, 0};
+    NovaFxFrame f{};
+    assert(nova_fx_sample_layout(main.get(), &scene, up, &f));
+    assert(f.dst.x == 7 && f.dst.y == (up ? 102 : 81) && f.dst.width == 204 && f.dst.height == 84);
+    assert(nova_fx_sample_layout(list.get(), &scene, up, &f));
+    assert(f.dst.x == 7 && f.dst.y == (up ? 156 : 81) && f.dst.width == 60 && f.dst.height == 30);
+    scene.panel = {};
+    assert(!nova_fx_sample_layout(list.get(), &scene, up, &f) && !f.next_ms);
+  }
+}
 void Focus() {
   auto glide = Open("NOVAFX 1\nanchor=glide\ncolumns=1\ndurations=80\ntravel_ms=300\n\n" + Atlas());
   auto stamp = Open("NOVAFX 1\nanchor=stamp\ncolumns=2\ndurations=55,60\nplays=1\n\n" + Atlas());
@@ -188,6 +219,7 @@ void Malformed() {
 int main() {
   Playback();
   Layout();
+  Targets();
   Focus();
   Malformed();
   std::puts("nova-ui effects passed");

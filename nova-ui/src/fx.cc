@@ -11,6 +11,7 @@
 
 struct NovaFx {
   NovaFxAnchor anchor = NOVA_FX_BACKGROUND;
+  NovaFxTarget target = NOVA_FX_TARGET_DEFAULT;
   int columns = 0, width = 0, tile_w = 0, tile_h = 0;
   int plays = 0, idle_from = 0, idle_ms = 0, cover = -1, travel_ms = 0;
   int band_height = 84, viewport = 0;
@@ -46,7 +47,7 @@ bool Parse(View header, NovaFx& fx) {
   if (header.substr(0, magic.size()) != magic) return false;
   header.remove_prefix(magic.size());
   constexpr View keys[] = {"anchor", "columns", "durations", "width", "plays", "idle_from", "idle_ms", "cover", "travel_ms",
-                           "band_height", "viewport"};
+                           "band_height", "viewport", "target"};
   unsigned seen = 0;
   while (!header.empty()) {
     const auto end = header.find('\n');
@@ -81,9 +82,18 @@ bool Parse(View header, NovaFx& fx) {
       case 8: if (!Number(value, 80, 1200, fx.travel_ms)) return false; break;
       case 9: if (!Number(value, 1, 512, fx.band_height)) return false; break;
       case 10: if (!Number(value, 1, 1, fx.viewport)) return false; break;
+      case 11:
+        if (value == "main_row") fx.target = NOVA_FX_TARGET_MAIN_ROW;
+        else if (value == "candidate_list") fx.target = NOVA_FX_TARGET_CANDIDATE_LIST;
+        else if (value == "current") fx.target = NOVA_FX_TARGET_CURRENT;
+        else return false;
+        break;
     }
   }
   if ((seen & 7u) != 7u || fx.columns > int(fx.ends.size())) return false;
+  if (fx.target == NOVA_FX_TARGET_CURRENT) {
+    if (fx.anchor < NOVA_FX_STAMP) return false;
+  } else if (fx.target != NOVA_FX_TARGET_DEFAULT && fx.anchor != NOVA_FX_BACKGROUND) return false;
   if (fx.cover >= 0 && fx.anchor != NOVA_FX_BACKGROUND) return false;
   if (fx.viewport && (fx.anchor != NOVA_FX_BACKGROUND || fx.cover >= 0)) return false;
   if ((seen & (1u << 9)) && fx.anchor >= NOVA_FX_STAMP) return false;
@@ -236,6 +246,8 @@ NovaFx* nova_fx_open(const uint8_t* bytes, size_t size, NovaFxInfo* info) {
 }
 
 void nova_fx_free(NovaFx* fx) { delete fx; }
+
+NovaFxTarget nova_fx_target(const NovaFx* fx) { return fx ? fx->target : NOVA_FX_TARGET_DEFAULT; }
 
 int nova_fx_sample_layout(const NovaFx* fx, const NovaFxScene* scene, int upward, NovaFxFrame* out) {
   if (!out) return 0;

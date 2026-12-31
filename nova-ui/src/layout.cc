@@ -323,7 +323,7 @@ class Layout {
   std::vector<int> box_roles_;
   std::vector<NovaUIStroke> strokes_;
   std::vector<NovaUIChipRegion> chip_regions_;
-  int focus_box_ = -1, selected_char_box_ = -1;
+  int focus_box_ = -1, selected_char_box_ = -1, current_hit_ = -1;
   NovaUIBox focus_region_{};
   std::vector<NovaUIPathSeg> path_;
   std::vector<NovaUIHit> hits_;
@@ -499,7 +499,10 @@ class Layout {
     });
   }
 
-  void AddHit(const Rect& rect, NovaUIActionKind action, int value) { hits_.push_back({rect.C(), action, value}); }
+  void AddHit(const Rect& rect, NovaUIActionKind action, int value, bool current = false) {
+    if (current) current_hit_ = static_cast<int>(hits_.size());
+    hits_.push_back({rect.C(), action, value});
+  }
 
   void AddPreedit(const NovaUIContent& content, double max_width) {
     const std::string preedit = content.preedit ? content.preedit : "";
@@ -1013,7 +1016,7 @@ class Layout {
       } else if (is_cur) {
         EmitHighlight(rect, s_.chip_radius, false, NOVA_COLOR_CHIP_TEXT, &text_color, &label_color);
       }
-      AddHit(rect, NOVA_ACTION_PIN, column.first_label + static_cast<int>(row));
+      AddHit(rect, NOVA_ACTION_PIN, column.first_label + static_cast<int>(row), column.block->focused && is_cur);
       const double line = Baseline(rect, NOVA_FONT_BODY);
       double cursor = cell_x + kAltPadding;
       if (!cell.label.empty()) {
@@ -1087,7 +1090,7 @@ class Layout {
       } else if (is_cur) {
         EmitHighlight(rect, s_.chip_radius, true, NOVA_COLOR_CHIP_TEXT, &text_color, &label_color);
       }
-      AddHit(rect, NOVA_ACTION_PIN, column.first_label + static_cast<int>(i));
+      AddHit(rect, NOVA_ACTION_PIN, column.first_label + static_cast<int>(i), column.block->focused && is_cur);
       const double line = Baseline(rect, NOVA_FONT_BODY);
       double cursor = rect.x + kAltPadding;
       if (!cell.label.empty()) {
@@ -1320,7 +1323,7 @@ class Layout {
         } else if (is_cur) {
           EmitHighlight(rect, s_.chip_radius, false, NOVA_COLOR_CHIP_TEXT, &text_color, &label_color);
         }
-        AddHit(rect, NOVA_ACTION_PIN, first_label + static_cast<int>(i));
+        AddHit(rect, NOVA_ACTION_PIN, first_label + static_cast<int>(i), block.focused && is_cur);
         const double line = Baseline(rect, NOVA_FONT_BODY);
         double cursor = rect.x + kAltPadding;
         if (!cell.label.empty()) {
@@ -1419,7 +1422,7 @@ class Layout {
       } else if (is_cur) {
         EmitHighlight(rect, s_.chip_radius, true, NOVA_COLOR_CHIP_TEXT, &text_color, &label_color);
       }
-      AddHit(rect, NOVA_ACTION_PIN, first_label + static_cast<int>(i));
+      AddHit(rect, NOVA_ACTION_PIN, first_label + static_cast<int>(i), block.focused && is_cur);
       const double line = Baseline(rect, NOVA_FONT_BODY);
       double cursor = rect.x + kAltPadding;
       if (!cell.label.empty()) {
@@ -1515,7 +1518,7 @@ class Layout {
         focus_box_ = s_.highlight == NOVA_HIGHLIGHT_FILL ? static_cast<int>(boxes_.size()) : -1;
         EmitHighlight(rect, s_.chip_radius, horiz, NOVA_COLOR_CHIP_TEXT, &text_color, &label_color);
       }
-      AddHit(rect, NOVA_ACTION_SELECT, static_cast<int>(index));
+      AddHit(rect, NOVA_ACTION_SELECT, static_cast<int>(index), is_hl);
       const double line = Baseline(rect, NOVA_FONT_BODY);
       double cursor = x + kRowPadding;
       if (!entry.label.empty()) {
@@ -1691,6 +1694,12 @@ const NovaUIBox* nova_ui_layout_focus_box(const NovaUILayout* layout) {
   if (index >= 0 && index < layout->view.box_count) return &layout->view.boxes[index];
   const auto& box = layout->layout->focus_region_;
   return box.rect.width > 0 && box.rect.height > 0 ? &box : nullptr;
+}
+
+const NovaUIRect* nova_ui_layout_current_rect(const NovaUILayout* layout) {
+  if (!layout || !layout->layout) return nullptr;
+  const int index = layout->layout->current_hit_;
+  return index >= 0 && index < layout->view.hit_count ? &layout->view.hits[index].rect : nullptr;
 }
 
 const NovaUIBox* nova_ui_layout_selected_char_box(const NovaUILayout* layout) {
